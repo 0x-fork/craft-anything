@@ -1116,6 +1116,9 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
         server_form(app, ui);
         return;
     }
+    if !app.detecting {
+        crate::detect_tabs::left_out_line(ui, &app.detect_left_out);
+    }
     if detected.is_empty() && !app.detecting {
         ui.label(
             RichText::new(tr("Nothing found yet. We look for coding agents (Claude Code, Codex, Gemini CLI: many need no API key once you sign in), API keys and local model servers (llama.cpp, LM Studio). One on another port or computer can be added on the Custom endpoint tab."))

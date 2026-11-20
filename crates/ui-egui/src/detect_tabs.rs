@@ -3,8 +3,10 @@
 //! API provider (a key, billed per token, or a model server). Without the split, eight more
 //! providers push the coding agents off the screen. Coding agents come first: people went looking
 //! for a key they didn't need (#186). A third tab holds the form for an endpoint Detect can't find.
+//! The line naming the searches a scan left out is here too, for every screen that lists results.
 
 use craft_anything_ai::Detected;
+use craft_anything_ai::detect::{LeftOut, Part};
 
 /// Which half of the detected list is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,6 +95,28 @@ pub fn blurb(ui: &mut egui::Ui, tab: DetectTab) {
         let t = crate::theme::Tokens::get(ui.ctx());
         ui.add(egui::Label::new(egui::RichText::new(line).color(t.text_dim).size(crate::theme::SMALL)).wrap());
     }
+}
+
+/// One line naming the searches the last scan left out, so a short list isn't taken for all there
+/// is. It is a live region: it appears when the scan ends, away from keyboard focus. Nothing is
+/// drawn when every part answered.
+pub(crate) fn left_out_line<'a>(ui: &mut egui::Ui, left_out: impl IntoIterator<Item = &'a LeftOut>) {
+    use crate::i18n::{tr, trf};
+    let searches: Vec<String> = left_out
+        .into_iter()
+        .map(|d| match &d.part {
+            Part::AgentSearch => tr("coding agents other than OpenCode"),
+            Part::OpenCodeSearch => "OpenCode".to_string(),
+            Part::LocalServer { base, .. } => trf("the server at {address}", &[("address", base)]),
+        })
+        .collect();
+    if searches.is_empty() {
+        return;
+    }
+    let line = trf("Some searches didn't finish, so this list may be incomplete: {searches}. Search again to retry.", &[("searches", &searches.join(", "))]);
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let shown = ui.add(egui::Label::new(egui::RichText::new(line).color(t.text_dim)).wrap());
+    shown.ctx.accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
 }
 
 /// Draw the tab buttons in the caller's layout, so adjacent actions share its spacing and wrapping.

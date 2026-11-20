@@ -4726,6 +4726,52 @@ fn only_the_claude_desktop_app_is_named_when_nothing_can_build() {
     assert!(h.query_by_label("The Claude desktop app is installed, but building needs Claude Code, its separate command-line tool. Install Claude Code, sign in to it once in a terminal, then look again.").is_none());
 }
 
+/// A scan that left a part out says so where its list is shown, as a live region, so the list isn't
+/// taken for all there is. The builder dialog lists coding agents, so only their searches count there.
+#[test]
+fn a_search_that_was_left_out_is_named_beside_the_list() {
+    use craft_anything_ai::detect::{LeftOut, Part, Why};
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.backends.clear();
+        a.detected = Some(Vec::new());
+        a
+    });
+    h.run_steps(3);
+    h.state_mut().state.make.request = "A notes app".into();
+    h.state_mut().start_make();
+    // The dialog looks on this computer when it opens; let that finish before standing in for it.
+    assert!(wait(&mut h, |a| !a.detecting));
+    h.state_mut().detected = Some(Vec::new());
+    let server = LeftOut { part: Part::LocalServer { label: "A".into(), base: "http://127.0.0.1:1/v1".into() }, why: Why::TimedOut };
+    let prefix = "Some searches didn't finish, so this list may be incomplete:";
+    h.state_mut().detect_left_out = vec![server.clone()];
+    h.run_steps(2);
+    assert!(h.query_by_label_contains(prefix).is_none(), "a local server isn't a coding agent");
+
+    h.state_mut().detect_left_out = vec![server, LeftOut { part: Part::OpenCodeSearch, why: Why::TimedOut }];
+    h.run_steps(2);
+    let line = h.get_by_label_contains(prefix);
+    assert!(
+        line.accesskit_node().label().or_else(|| line.accesskit_node().value()).is_some_and(|text| text.contains("OpenCode") && !text.contains("127.0.0.1"))
+    );
+    assert_eq!(line.accesskit_node().live(), egui::accesskit::Live::Polite);
+
+    // Settings → AI lists servers too, so it names both.
+    h.state_mut().state.modal = None;
+    h.state_mut().state.settings_open = true;
+    h.state_mut().state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+    h.run_steps(3);
+    let line = h.get_by_label_contains(prefix);
+    assert!(
+        line.accesskit_node()
+            .label()
+            .or_else(|| line.accesskit_node().value())
+            .is_some_and(|text| text.contains("OpenCode") && text.contains("http://127.0.0.1:1/v1"))
+    );
+}
+
 /// The discovery tabs and Detect action stay separate and evenly spaced in Settings → AI.
 #[test]
 fn ai_discovery_controls_have_even_spacing() {

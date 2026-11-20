@@ -199,6 +199,9 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
     }
     ui.add_space(theme::space::SM);
     if tab != crate::detect_tabs::DetectTab::Custom {
+        if !app.detecting {
+            crate::detect_tabs::left_out_line(ui, &app.detect_left_out);
+        }
         let mut shown = 0;
         for d in detected.iter().filter(|d| crate::detect_tabs::tab_of(d) == tab) {
             brain_card(app, ui, d);
