@@ -3604,6 +3604,10 @@ Owner: open · Status: in progress
       "lazy cache variable for type metadata for RealityKit.__RKEntityTriggerSpecification" where
       `swift-demangle` prints `type metadata singleton initialization cache for …`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-singleton-cache
+- [x] Swift metadata instantiation caches for nested generic types decode. A symbol such as
+      `$sSD4KeysVyxq__GSlsMcMK` reads "metadata instantiation cache for protocol conformance
+      descriptor for [A : B].Keys : Swift.Collection in Swift" instead of "expected a type".
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-metadata-instantiation-cache-expected-a-
 - [x] Swift one-time initialization symbols name the variable. `WZ` and `Wz` were invalid; they now
       read "one-time initialization function for" and "one-time initialization token for" followed
       by the variable's name, as `swift-demangle` prints them. For example
