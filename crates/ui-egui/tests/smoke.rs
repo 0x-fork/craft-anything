@@ -2558,6 +2558,30 @@ fn ui_scale_settings_have_a_keyboard_reachable_reset() {
     h.run_steps(3);
     assert_eq!(h.ctx.pixels_per_point(), 2.25);
 
+    h.get_by_label("UI scale percentage").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("UI scale percentage").focus();
+    h.run_steps(2);
+    let input = h.get_by_label("UI scale percentage");
+    assert!(input.is_focused(), "the actual percentage editor keeps its name after entering edit mode");
+    assert!(h.ctx.content_rect().contains_rect(input.rect()), "the named value fits at the narrow combined scale");
+    assert!(
+        h.query_all_by_role(egui::accesskit::Role::Slider).any(|node| node.accesskit_node().label().as_deref() == Some("UI scale")),
+        "the track keeps its name while its percentage is edited"
+    );
+    input.type_text("143");
+    h.run_steps(3);
+    assert_eq!(h.state().settings.ui_scale, Some(1.4), "typing a percentage retains ten-point stepping");
+    assert_eq!(h.ctx.zoom_factor(), 1.4);
+    assert!(h.get_by_label("UI scale percentage").is_focused());
+
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(3);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25, "step up returns to 150% while keeping the 150% native display scale");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.query_by_label("UI scale percentage").is_some(), "the value has the same name after editing");
+
     h.get_by_label("Reset UI scale").scroll_to_me();
     h.run_steps(3);
     h.get_by_label("Reset UI scale").focus();

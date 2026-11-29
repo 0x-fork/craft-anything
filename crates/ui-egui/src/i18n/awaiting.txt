@@ -68,4 +68,5 @@ at least {n}
 Counted again since an unreadable usage record was set aside (usage.unreadable.json): earlier builds aren't included.
 Count a project's usage again
 UI scale
+UI scale percentage
 Reset UI scale
