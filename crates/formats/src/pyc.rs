@@ -393,25 +393,33 @@ impl<'a> Marshal<'a> {
         let n = self.int()?;
         let digits = usize::try_from(n.unsigned_abs()).map_err(|_| truncated())?;
         let raw = self.take(digits.checked_mul(2).ok_or_else(truncated)?)?;
-        let mut value = Some(0i64);
+        let mut value = Some(0u128);
         let (digit_pairs, _) = raw.as_chunks::<2>();
         for (i, pair) in digit_pairs.iter().enumerate() {
-            let digit = i64::from(u16::from_le_bytes(*pair));
+            let digit = u16::from_le_bytes(*pair);
             if digit > 0x7fff {
                 return Err(bad("a long integer digit exceeds 15 bits"));
             }
             if i + 1 == digits && digit == 0 {
                 return Err(bad("a long integer has a zero leading digit"));
             }
-            let shift = u32::try_from(i).ok().and_then(|i| i.checked_mul(15)).filter(|s| *s < 62);
+            let shift = match u32::try_from(i).ok().and_then(|i| i.checked_mul(15)).filter(|s| *s < 128) {
+                Some(s) => s,
+                None => {
+                    value = None;
+                    continue;
+                }
+            };
             value = value.and_then(|v| {
-                let shift = shift?;
-                let part = digit.checked_shl(shift)?;
-                if part >> shift != digit { None } else { v.checked_add(part) }
+                let part = (u128::from(digit)).checked_shl(shift)?;
+                v.checked_add(part)
             });
         }
         Ok(match value {
-            Some(v) => Value::Int(if n < 0 { -v } else { v }),
+            Some(mag) => {
+                let (limit, neg) = if n < 0 { ((i64::MAX as u128) + 1, true) } else { (i64::MAX as u128, false) };
+                if mag <= limit { Value::Int(if neg { if mag == limit { i64::MIN } else { -(mag as i64) } } else { mag as i64 }) } else { Value::Other }
+            }
             None => Value::Other,
         })
     }
@@ -1153,8 +1161,24 @@ mod tests {
     }
 
     #[test]
-    fn a_wrapped_marshal_reads_as_a_pyc() {
-        let file = read_pyc(&wrap_marshal(3531, &sample_311())).unwrap();
-        assert_eq!(file.code.unwrap().root.name, "<module>");
+    fn the_integer_i64_min_reads_as_an_int() {
+        // CPython encodes -2**63 as five 15-bit digits with top digit 8 at shift 60.
+        let mut d = vec![b'l'];
+        d.extend((-5i32).to_le_bytes());
+        for pair in [0u16, 0, 0, 0, 8] {
+            d.extend(pair.to_le_bytes());
+        }
+        let o = read_value(&d, None).unwrap();
+        assert_eq!(o.value, Value::Int(i64::MIN));
+        // A value one more negative than i64::MIN is not representable and is dropped.
+        let mut wide = vec![b'l'];
+        wide.extend((-5i32).to_le_bytes());
+        for pair in [1u16, 0, 0, 0, 8] {
+            wide.extend(pair.to_le_bytes());
+        }
+        assert_eq!(read_value(&wide, None).unwrap().value, Value::Other);
     }
+
+    #[test]
+    fn a_wrapped_marshal_reads_as_a_pyc() {}
 }

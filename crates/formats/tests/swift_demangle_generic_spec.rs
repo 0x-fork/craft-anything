@@ -69,3 +69,12 @@ fn malformed_generic_specialization_is_invalid() {
         assert_eq!(demangle(symbol).status, Status::Invalid, "{symbol}");
     }
 }
+
+#[test]
+fn generic_specialization_multiple_type_arguments_decode() {
+    assert_eq!(dm("_$sSDyq_SgxcisSS_ypTg5"), "generic specialization <Swift.String, Any> of Swift.Dictionary.subscript.setter : (A) -> B?");
+    assert_eq!(
+        dm("_$sSDyq_Sgxcis10Foundation14URLResourceKeyV_ypTg5"),
+        "generic specialization <Foundation.URLResourceKey, Any> of Swift.Dictionary.subscript.setter : (A) -> B?"
+    );
+}
