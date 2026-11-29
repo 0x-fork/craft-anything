@@ -102,7 +102,50 @@ const OPENROUTER_KEY_HELP: &str = "OpenRouter takes its own key, which starts wi
 #[derive(Default)]
 pub(crate) struct ModelCatalog {
     pub(crate) ids: Vec<String>,
+    /// What the list says about each id, in the same order.
+    pub(crate) models: Vec<ListedModel>,
     pub(crate) rapid_mlx: bool,
+}
+
+/// One model a service lists, with what its entry says about price, tool calls and context.
+/// OpenRouter's list says all three; most servers say none, and then nothing is assumed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ListedModel {
+    pub id: String,
+    /// Asking it costs nothing: its prompt and answer prices are both zero, or (with no prices
+    /// listed) its id ends in OpenRouter's `:free`. Free models have their own request limits.
+    #[serde(default)]
+    pub free: bool,
+    /// Whether it takes tool calls, when its entry lists its parameters; `None`: not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+    /// Its context window in tokens, when listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+}
+
+impl ListedModel {
+    /// An id whose entry said nothing more.
+    pub fn plain(id: String) -> Self {
+        Self { id, ..Self::default() }
+    }
+
+    /// Read one list entry: OpenRouter's `pricing` (prices as decimal text), `supported_parameters`
+    /// and `context_length`.
+    fn from_entry(id: &str, m: &Value) -> Self {
+        let price = |k: &str| {
+            let v = m.get("pricing")?.get(k)?;
+            v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).or_else(|| v.as_f64())
+        };
+        let free = match (price("prompt"), price("completion")) {
+            (Some(p), Some(c)) => p == 0.0 && c == 0.0,
+            // A price missing or unreadable says nothing; the id's suffix is OpenRouter's own mark.
+            _ => m.get("pricing").is_none() && id.ends_with(":free"),
+        };
+        let tools = m.get("supported_parameters").and_then(Value::as_array).map(|p| p.iter().any(|v| v.as_str() == Some("tools")));
+        let context_length = m.get("context_length").and_then(Value::as_u64).filter(|n| *n > 0);
+        Self { id: id.to_string(), free, tools, context_length }
+    }
 }
 
 impl OpenAi {
@@ -284,6 +327,11 @@ impl OpenAi {
         self.model_catalog(connect, wait).map(|catalog| catalog.ids)
     }
 
+    /// [`OpenAi::list_models`] with what each entry says about price, tool calls and context.
+    pub fn list_model_details(&self, timeout: std::time::Duration) -> Result<Vec<ListedModel>, ToolError> {
+        self.model_catalog(timeout, timeout).map(|catalog| catalog.models)
+    }
+
     pub(crate) fn model_catalog(&self, connect: std::time::Duration, wait: std::time::Duration) -> Result<ModelCatalog, ToolError> {
         let agent = http::agent(connect, wait, wait);
         let deadline = std::time::Instant::now() + wait;
@@ -305,6 +353,7 @@ impl OpenAi {
             catalog.rapid_mlx |= m.get("owned_by").and_then(Value::as_str) == Some("rapid-mlx");
             if !catalog.ids.iter().any(|seen| seen == id) {
                 catalog.ids.push(id.to_string());
+                catalog.models.push(ListedModel::from_entry(id, &m));
             }
         }
         Ok(catalog)

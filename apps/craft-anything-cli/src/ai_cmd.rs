@@ -539,9 +539,12 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
                 Ok(k) => k,
                 Err(m) => return crate::usage_error(&m),
             };
-            match hub.list_models_at(kind, base_url.as_deref(), key) {
-                Ok(models) => {
-                    emit(&json!({"kind": kind, "models": models}), f);
+            match hub.list_model_details_at(kind, base_url.as_deref(), key) {
+                Ok(details) => {
+                    // `models` stays the plain ids; `details` adds what the service said about
+                    // each (OpenRouter: free, tool calls, context window).
+                    let models: Vec<&str> = details.iter().map(|m| m.id.as_str()).collect();
+                    emit(&json!({"kind": kind, "models": models, "details": details}), f);
                     0
                 }
                 Err(e) => fail(&e, f),
