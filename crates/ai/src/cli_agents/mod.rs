@@ -1577,7 +1577,10 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         }
         // It said why already, and there's nothing more in its output to keep.
         Ok(_) if p.session_missing => {}
-        Ok(out) if !out.success && !p.saw_result => {
+        // An agent that said nothing of why gets the exit code and the end of its output as the
+        // error. One that already sent an error (ZCode's "no model yet" with its fix) keeps it: a
+        // run takes the turn's last error, so a later generic one would hide the fix.
+        Ok(out) if !out.success && !p.saw_result && !p.said_error => {
             let _ = tx.send(shown.exit_event(&agent, &out));
         }
         Ok(out) if !out.success => {

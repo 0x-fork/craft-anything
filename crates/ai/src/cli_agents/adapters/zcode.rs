@@ -19,7 +19,19 @@
 //! - Our tool server isn't handed over: ZCode reads servers from `~/.zcode/cli/config.json`
 //!   (where Setup can register ours), but nothing names this run's project there and no run has
 //!   confirmed a headless turn reads it.
-//! - Nothing in `-p` asks us before an edit or a command; the mode decides alone.
+//! - Nothing in `-p` asks us before an edit or a command; the mode decides alone. So a Clean room
+//!   run is refused before anything starts ([`validate_access`](AgentAdapter::validate_access)):
+//!   nothing could keep ZCode out of the original's files.
+//! - `ELECTRON_RUN_AS_NODE=1` is set on ZCode's own process, and ZCode passes its environment on,
+//!   so every shell and program it starts in a run sees it too. An Electron app started from there
+//!   runs as Node rather than opening a window.
+//!
+//! What is run: only the app's own executable is run as Node, and only `ZCode.exe` on Windows, the
+//! one layout seen on a real install (`%LOCALAPPDATA%\Programs\ZCode\ZCode.exe` with
+//! `resources\glm\zcode.cjs` beneath it). A chosen script runs under that executable only when it
+//! is exactly that `resources\glm\zcode.cjs` of an app folder holding `ZCode.exe`; any other
+//! script runs under Node, and no other executable near a script is ever run. No layout is known on
+//! macOS or Linux, so there the desktop app is refused rather than guessed at.
 //!
 //! Questions about a build aren't sent to it ([`answers_questions`](AgentAdapter::answers_questions)
 //! stays false): `--mode plan` has not been seen to keep it to reading.
@@ -32,6 +44,16 @@ const RUNTIME: [&str; 3] = ["resources", "glm", "zcode.cjs"];
 /// Makes Electron's executable run a script as Node does, with no window.
 pub const AS_NODE: (&str, &str) = ("ELECTRON_RUN_AS_NODE", "1");
 
+/// The desktop app's own executable, the only program run as Node: known on Windows only (#1781).
+#[cfg(windows)]
+const APP_EXE: Option<&str> = Some("ZCode.exe");
+#[cfg(not(windows))]
+const APP_EXE: Option<&str> = None;
+
+/// How much of ZCode's stderr a run keeps (the start, and the last 16 KiB after it): a failed
+/// start can print a stack of 150 KB or more, and the end is what says why.
+const STDERR_CAP: usize = 64 * 1024;
+
 /// The longest command line we hand ZCode, in the units the system counts: Windows holds 32,767
 /// UTF-16 units for the whole line (some go to quoting); Linux holds 131,072 bytes in one argument.
 #[cfg(windows)]
@@ -40,7 +62,22 @@ const COMMAND_LINE_LIMIT: usize = 32_000;
 const COMMAND_LINE_LIMIT: usize = 131_000;
 
 /// ZCode run as a coding agent: one prompt in, its answer as text out.
-pub struct ZCode;
+pub struct ZCode {
+    /// The file name of the desktop app's executable on this system, if one is known.
+    app_exe: Option<&'static str>,
+}
+
+impl ZCode {
+    pub const fn new() -> Self {
+        ZCode { app_exe: APP_EXE }
+    }
+}
+
+impl Default for ZCode {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// How to start ZCode for a chosen program: what to run, the script it runs first (if any), and
 /// whether that program is Electron's executable to be run as Node.
@@ -51,40 +88,79 @@ pub struct Launch {
     pub as_node: bool,
 }
 
-/// The desktop app's executable beside a runtime script at `resources/glm/zcode.cjs`.
-fn app_beside(script: &Path) -> Option<std::path::PathBuf> {
-    let dir = script.parent()?.parent()?.parent()?;
-    ["ZCode.exe", "ZCode", "zcode"].iter().map(|n| dir.join(n)).find(|p| p.is_file())
+/// Whether `path` names a file the system finds by itself (absolute, with no `.` or `..`): a
+/// relative one would be read from the folder the run starts in, which is the project.
+fn plain_absolute(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|c| matches!(c, std::path::Component::CurDir | std::path::Component::ParentDir))
 }
 
-/// Whether `program` is the desktop app's executable: named ZCode, and either a Windows program
-/// or one with the app's `resources` folder beside it. A `zcode` command with neither is run as
-/// it is.
-fn is_app(program: &Path) -> bool {
-    let named = program.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("zcode"));
-    let exe = program.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-    let beside = program.parent().is_some_and(|d| !d.as_os_str().is_empty() && d.join(RUNTIME[0]).is_dir());
-    named && (exe || beside)
+fn named(path: &Path, name: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name))
 }
 
-/// How the chosen `program` starts ZCode's headless runtime. The desktop app is always run as Node
-/// with its runtime script first, even when that script is missing (an older ZCode): Node then
-/// fails to find it and nothing opens a window, and the app never reads our `-p` as its own.
-pub fn launch(program: &str) -> Launch {
+/// The app executable `exe` whose runtime `script` is: only when `script` is exactly
+/// `<root>/resources/glm/zcode.cjs` and `<root>/<exe>` is a file. Nothing else near it is looked at.
+fn app_for_runtime(script: &Path, exe: &str) -> Option<std::path::PathBuf> {
+    if !plain_absolute(script) || !named(script, RUNTIME[2]) {
+        return None;
+    }
+    let glm = script.parent().filter(|d| named(d, RUNTIME[1]))?;
+    let resources = glm.parent().filter(|d| named(d, RUNTIME[0]))?;
+    let app = resources.parent()?.join(exe);
+    app.is_file().then_some(app)
+}
+
+/// The runtime script of `program` when it is the app executable `exe` itself.
+fn runtime_of_app(program: &Path, exe: &str) -> Option<std::path::PathBuf> {
+    if !plain_absolute(program) || !named(program, exe) {
+        return None;
+    }
+    let root = program.parent()?;
+    Some(RUNTIME.iter().fold(root.to_path_buf(), |p, part| p.join(part)))
+}
+
+/// How the chosen `program` starts ZCode's headless runtime, where `app_exe` is the desktop app's
+/// executable on this system, if known. The app is always run as Node with its runtime script
+/// first, even when that script is missing (an older ZCode): Node then fails to find it and nothing
+/// opens a window, and the app never reads our `-p` as its own.
+fn launch_with(program: &str, app_exe: Option<&str>) -> Launch {
     let path = Path::new(program);
     let script_named = path.extension().is_some_and(|e| ["cjs", "js", "mjs"].iter().any(|x| e.eq_ignore_ascii_case(x)));
     if script_named {
-        return match app_beside(path) {
+        return match app_exe.and_then(|exe| app_for_runtime(path, exe)) {
             Some(app) => Launch { program: app.display().to_string(), script: Some(path.to_path_buf()), as_node: true },
             None => Launch { program: "node".into(), script: Some(path.to_path_buf()), as_node: false },
         };
     }
-    if is_app(path) {
-        let dir = path.parent().unwrap_or(Path::new(""));
-        let script = RUNTIME.iter().fold(dir.to_path_buf(), |p, part| p.join(part));
-        return Launch { program: program.to_string(), script: Some(script), as_node: true };
+    match app_exe.and_then(|exe| runtime_of_app(path, exe)) {
+        Some(script) => Launch { program: program.to_string(), script: Some(script), as_node: true },
+        None => Launch { program: program.to_string(), script: None, as_node: false },
     }
-    Launch { program: program.to_string(), script: None, as_node: false }
+}
+
+/// Why `program` can't be run, when it is the desktop app in a form we don't run: its executable
+/// named without its folder (the runtime would be looked for in the project), or, where no app
+/// layout is known, an app bundle or a program with ZCode's runtime beside it.
+fn refused_program(program: &str, app_exe: Option<&str>) -> Option<ToolError> {
+    let path = Path::new(program);
+    let bare_app = app_exe.is_some_and(|exe| named(path, exe)) && !plain_absolute(path);
+    let unknown_app = app_exe.is_none()
+        && (path.components().any(|c| c.as_os_str().to_str().is_some_and(|c| c.to_ascii_lowercase().ends_with(".app")))
+            || path.parent().is_some_and(|d| RUNTIME.iter().fold(d.to_path_buf(), |p, part| p.join(part)).is_file()));
+    if bare_app {
+        return Some(
+            ToolError::new(ErrorCode::BadSettings, format!("ZCode's program is set to \"{program}\" without its folder.")).with_remediation(
+                "Choose the full path of ZCode.exe in Settings → AI (it is usually in %LOCALAPPDATA%\\Programs\\ZCode), or run Detect again.",
+            ),
+        );
+    }
+    if unknown_app {
+        return Some(
+            ToolError::new(ErrorCode::BadSettings, format!("{program} looks like ZCode's desktop app, which is only run headless on Windows here."))
+                .with_remediation("Choose ZCode's resources/glm/zcode.cjs as the program in Settings → AI to run it under Node, or use another coding agent."),
+        );
+    }
+    None
 }
 
 /// The length of the command line that starts `launch` with `args`, as the system counts it, with
@@ -121,6 +197,25 @@ const NO_MODEL: &str = "select a model before sending a message";
 impl AgentAdapter for ZCode {
     fn ids(&self) -> &'static [&'static str] {
         &["zcode"]
+    }
+
+    /// Nothing in a `-p` run asks before ZCode reads a file, edits one or runs a command, and
+    /// `--mode build` does all three, so a Clean room run can't keep it out of the original.
+    fn validate_access(&self, access: Access) -> Result<(), ToolError> {
+        match access {
+            Access::CleanRoomAnalyse | Access::CleanRoomBuild | Access::CleanRoomQuestion => {
+                Err(ToolError::invalid("ZCode reads, edits and runs commands without asking, so a Clean room run can't hold it back.")
+                    .with_remediation("Use a deep build for ZCode. Its reads and commands aren't checked, so it can't be kept out of the original's files."))
+            }
+            Access::Build | Access::Analyse | Access::Question => Ok(()),
+        }
+    }
+
+    fn check_native_options(&self, options: &BackendOptions, _cwd: Option<&Path>) -> Result<(), ToolError> {
+        match options.command.as_deref().and_then(|program| refused_program(program, self.app_exe)) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn args(&self, cx: &ArgsCx) -> Vec<String> {
@@ -163,8 +258,8 @@ impl AgentAdapter for ZCode {
     /// The desktop app runs as Node with its runtime script first; a script chosen by itself runs
     /// under the app beside it, else under Node.
     fn process(&self, program: &str) -> Process {
-        let l = launch(program);
-        let mut p = Process::new(&l.program);
+        let l = launch_with(program, self.app_exe);
+        let mut p = Process::new(&l.program).stderr_cap(STDERR_CAP);
         if l.as_node {
             p = p.env(AS_NODE.0, AS_NODE.1);
         }
@@ -175,7 +270,7 @@ impl AgentAdapter for ZCode {
     }
 
     fn check_argv(&self, program: &str, args: &[String]) -> Result<(), ToolError> {
-        fits(&launch(program), args, COMMAND_LINE_LIMIT)
+        fits(&launch_with(program, self.app_exe), args, COMMAND_LINE_LIMIT)
     }
 
     /// Its runtime lives inside the desktop app on this computer; a run over SSH would start that
@@ -206,12 +301,19 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// The app executable of the Windows layout, used by the launch tests on every system.
+    const EXE: Option<&str> = Some("ZCode.exe");
+
     fn mcp() -> McpCommand {
         McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None }
     }
 
     fn args_of(options: &BackendOptions, access: Access, prompt: &str) -> Vec<String> {
-        build_args(&ZCode, options, prompt, "PRE ", &mcp(), None, access)
+        build_args(&ZCode::new(), options, prompt, "PRE ", &mcp(), None, access)
+    }
+
+    fn launch_of(program: &Path) -> Launch {
+        launch_with(&program.display().to_string(), EXE)
     }
 
     /// A desktop app layout in a temp folder: the executable, and its runtime unless `runtime` is false.
@@ -238,11 +340,24 @@ mod tests {
         assert_eq!(display_for("zcode"), "ZCode");
     }
 
+    /// `--mode build` edits and runs commands with no approvals or read limits, so no Clean room
+    /// mode is accepted; the deep ones are.
+    #[test]
+    fn a_clean_room_run_is_refused_and_deep_runs_are_not() {
+        for access in [Access::CleanRoomAnalyse, Access::CleanRoomBuild, Access::CleanRoomQuestion] {
+            let err = ZCode::new().validate_access(access).expect_err("a clean room can't hold ZCode back");
+            assert!(err.message.contains("Clean room"), "{}", err.message);
+            assert!(err.remediation.unwrap_or_default().contains("deep build"));
+        }
+        for access in [Access::Build, Access::Analyse, Access::Question] {
+            assert!(ZCode::new().validate_access(access).is_ok(), "{access:?}");
+        }
+    }
+
     #[test]
     fn a_builder_builds_and_anything_else_plans() {
         let o = BackendOptions::default();
         assert_eq!(args_of(&o, Access::Build, "make a game"), ["--mode", "build", "-p", "PRE make a game"]);
-        assert_eq!(args_of(&o, Access::CleanRoomBuild, "make a game"), ["--mode", "build", "-p", "PRE make a game"]);
         assert_eq!(args_of(&o, Access::Analyse, "what is it?"), ["--mode", "plan", "-p", "PRE what is it?"]);
         // A leading dash isn't read as a flag.
         assert_eq!(args_of(&o, Access::Analyse, "-x"), ["--mode", "plan", "-p", "PRE  -x"]);
@@ -259,12 +374,18 @@ mod tests {
         }
     }
 
+    /// The real layout teenel confirmed on Windows: `ZCode.exe` with `resources\glm\zcode.cjs`
+    /// beneath it. Choosing either file runs the runtime under the app as Node.
     #[test]
-    fn the_desktop_app_runs_its_runtime_as_node() {
+    fn the_real_layout_runs_its_runtime_under_the_app_as_node() {
         let d = tempfile::tempdir().unwrap();
         let (exe, script) = app(d.path(), "ZCode.exe", true);
-        let l = launch(&exe.display().to_string());
-        assert_eq!(l, Launch { program: exe.display().to_string(), script: Some(script), as_node: true });
+        let want = Launch { program: exe.display().to_string(), script: Some(script.clone()), as_node: true };
+        assert_eq!(launch_of(&exe), want);
+        assert_eq!(launch_of(&script), want);
+        // Windows compares names without case.
+        let upper = d.path().join("Resources").join("GLM").join("ZCODE.CJS");
+        assert_eq!(app_for_runtime(&upper, "ZCode.exe"), Some(exe), "the same names, other case");
     }
 
     /// An app without its runtime still runs as Node with the missing script first: Node fails to
@@ -273,33 +394,86 @@ mod tests {
     fn an_app_without_its_runtime_still_runs_as_node() {
         let d = tempfile::tempdir().unwrap();
         let (exe, script) = app(d.path(), "ZCode.exe", false);
-        let l = launch(&exe.display().to_string());
+        let l = launch_of(&exe);
         assert!(l.as_node && l.script.as_deref() == Some(script.as_path()) && !script.exists(), "{l:?}");
     }
 
+    /// A script anywhere else never runs under an executable found near it: an executable planted
+    /// three folders up (named as the app, or as the old lookup's other names) is not run.
     #[test]
-    fn a_chosen_runtime_runs_under_the_app_beside_it_or_node() {
+    fn a_planted_executable_near_another_script_is_not_run() {
         let d = tempfile::tempdir().unwrap();
-        let (exe, script) = app(d.path(), "ZCode.exe", true);
-        let l = launch(&script.display().to_string());
-        assert_eq!(l, Launch { program: exe.display().to_string(), script: Some(script.clone()), as_node: true });
-        // Copied somewhere on its own: plain Node.
-        let alone = tempfile::tempdir().unwrap();
-        let copy = alone.path().join("zcode.cjs");
-        std::fs::write(&copy, b"").unwrap();
-        assert_eq!(launch(&copy.display().to_string()), Launch { program: "node".into(), script: Some(copy), as_node: false });
+        for planted in ["ZCode.exe", "ZCode", "zcode"] {
+            std::fs::write(d.path().join(planted), b"").unwrap();
+        }
+        // The old lookup climbed three folders from any .cjs/.js/.mjs and ran what it found there.
+        for script in [["project", "src", "build.cjs"], ["a", "b", "index.js"], ["a", "b", "zcode.mjs"]] {
+            let script = script.iter().fold(d.path().to_path_buf(), |p, part| p.join(part));
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            std::fs::write(&script, b"").unwrap();
+            assert_eq!(launch_of(&script), Launch { program: "node".into(), script: Some(script.clone()), as_node: false });
+        }
     }
 
-    /// A `zcode` command (on PATH, or a wrapper) with no app folder beside it runs as it is.
+    /// The runtime's own name in the wrong place is not the app's runtime.
     #[test]
-    fn a_zcode_command_runs_as_it_is() {
-        assert_eq!(launch("zcode"), Launch { program: "zcode".into(), script: None, as_node: false });
+    fn a_runtime_at_the_wrong_path_is_not_run_under_the_app() {
         let d = tempfile::tempdir().unwrap();
-        let wrapper = d.path().join("zcode");
-        std::fs::write(&wrapper, b"").unwrap();
-        assert!(!launch(&wrapper.display().to_string()).as_node);
-        let other = d.path().join("other.exe");
-        assert!(!launch(&other.display().to_string()).as_node, "only ZCode's executable");
+        std::fs::write(d.path().join("ZCode.exe"), b"").unwrap();
+        for wrong in [["resources", "other", "zcode.cjs"], ["other", "glm", "zcode.cjs"], ["resources", "glm", "zcode.js"]] {
+            let script = wrong.iter().fold(d.path().to_path_buf(), |p, part| p.join(part));
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            std::fs::write(&script, b"").unwrap();
+            assert!(!launch_of(&script).as_node, "{script:?}");
+        }
+        // Deeper or shallower than the app root.
+        let deep = d.path().join("x").join("resources").join("glm").join("zcode.cjs");
+        std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
+        std::fs::write(&deep, b"").unwrap();
+        assert!(!launch_of(&deep).as_node, "ZCode.exe is two folders above resources, not beside it");
+        // A relative path, or one through `..`, is never resolved to an app.
+        assert!(!launch_with("resources/glm/zcode.cjs", EXE).as_node);
+        let dotted = d.path().join("x").join("..").join("resources").join("glm").join("zcode.cjs");
+        assert!(!launch_of(&dotted).as_node);
+    }
+
+    /// Only the app's own executable runs as Node; elsewhere, where no layout is known, nothing does.
+    #[test]
+    fn only_the_apps_own_executable_runs_as_node() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, script) = app(d.path(), "ZCode.exe", true);
+        for other in ["zcode", "ZCode", "zcode.cmd", "other.exe"] {
+            let p = d.path().join(other);
+            std::fs::write(&p, b"").unwrap();
+            assert_eq!(launch_of(&p), Launch { program: p.display().to_string(), script: None, as_node: false }, "{other}");
+        }
+        assert_eq!(launch_with("zcode", APP_EXE), Launch { program: "zcode".into(), script: None, as_node: false });
+        assert!(!launch_with(&d.path().join("ZCode.exe").display().to_string(), None).as_node, "no app is known");
+        assert!(!launch_with(&script.display().to_string(), None).as_node);
+    }
+
+    /// The app named without its folder would look for its runtime in the project; an app where
+    /// no layout is known is refused rather than started with a window and our `-p`.
+    #[test]
+    fn an_app_we_dont_run_is_refused_before_it_starts() {
+        let e = refused_program("ZCode.exe", EXE).expect("bare executable");
+        assert!(e.remediation.as_deref().is_some_and(|r| r.contains("full path")), "{e:?}");
+        assert!(refused_program("resources/../ZCode.exe", EXE).is_some());
+        let d = tempfile::tempdir().unwrap();
+        let (exe, script) = app(d.path(), "ZCode.exe", true);
+        assert!(refused_program(&exe.display().to_string(), EXE).is_none());
+        assert!(refused_program(&script.display().to_string(), EXE).is_none());
+        assert!(refused_program("zcode", EXE).is_none(), "a zcode command runs as it is");
+        // No app layout known (macOS, Linux).
+        let bundle = d.path().join("ZCode.app").join("Contents").join("MacOS").join("ZCode");
+        assert!(refused_program(&bundle.display().to_string(), None).is_some_and(|e| e.message.contains("only run headless on Windows")));
+        let beside = d.path().join("zcode");
+        assert!(refused_program(&beside.display().to_string(), None).is_some(), "ZCode's runtime is beside it");
+        assert!(refused_program("zcode", None).is_none());
+        assert!(refused_program(&script.display().to_string(), None).is_none(), "the runtime itself runs under Node");
+        let options = BackendOptions { command: Some(bundle.display().to_string()), ..Default::default() };
+        assert!(ZCode { app_exe: None }.check_native_options(&options, None).is_err());
+        assert!(ZCode { app_exe: None }.check_native_options(&BackendOptions::default(), None).is_ok());
     }
 
     #[test]
@@ -314,25 +488,29 @@ mod tests {
         assert!(e.remediation.as_deref().is_some_and(|r| r.contains("stdin")), "{e:?}");
         // The real limit: a 40,000-character brief is refused on Windows, where #402 happened.
         let brief = args_of(&BackendOptions::default(), Access::Build, &"x".repeat(40_000));
-        assert_eq!(ZCode.check_argv("ZCode.exe", &brief).is_err(), cfg!(windows));
-        assert!(ZCode.check_argv("ZCode.exe", &short).is_ok());
+        assert_eq!(ZCode::new().check_argv("ZCode.exe", &brief).is_err(), cfg!(windows));
+        assert!(ZCode::new().check_argv("ZCode.exe", &short).is_ok());
     }
 
     #[test]
     fn no_model_yet_says_how_to_pick_one() {
-        let mut p = StreamParser::new(Arc::new(ZCode));
-        let events = ZCode.parse_stderr(&mut p, "Error: Select a model before sending a message");
+        let mut p = StreamParser::new(Arc::new(ZCode::new()));
+        let events = ZCode::new().parse_stderr(&mut p, "Error: Select a model before sending a message");
         assert!(
             matches!(events.as_slice(), [AgentEvent::Error { message, remediation: Some(fix), .. }] if message.contains("model") && fix.contains("pick a model")),
             "{events:?}"
         );
-        assert!(ZCode.parse_stderr(&mut p, "warning: something else").is_empty());
+        assert!(ZCode::new().parse_stderr(&mut p, "warning: something else").is_empty());
     }
 
     #[test]
     fn ssh_is_refused() {
-        let e = ZCode.check_remote_options(&BackendOptions::default(), "box", &Stop::default()).unwrap_err();
+        let e = ZCode::new().check_remote_options(&BackendOptions::default(), "box", &Stop::default()).unwrap_err();
         assert!(e.message.contains("box"), "{}", e.message);
+    }
+
+    fn config() -> BackendConfig {
+        BackendConfig { name: "ZCode".into(), kind: crate::BackendKind::AgentCli, model: "zcode".into(), base_url: None, ssh_host: None, enabled: true }
     }
 
     /// A missing program is an error with a fix, not a hang or a crash.
@@ -340,10 +518,10 @@ mod tests {
     fn a_missing_program_is_an_error() {
         let d = tempfile::tempdir().unwrap();
         let missing = d.path().join("ZCode.exe");
-        let config =
-            BackendConfig { name: "ZCode".into(), kind: crate::BackendKind::AgentCli, model: "zcode".into(), base_url: None, ssh_host: None, enabled: true };
         let options = BackendOptions { command: Some(missing.display().to_string()), ..Default::default() };
-        let mut c = CliConversation::new(CliSpec::new(config, options, false, None));
+        let mut spec = CliSpec::new(config(), options, false, None);
+        spec.deep = true;
+        let mut c = CliConversation::new(spec);
         let all = turn(&mut c, "hello");
         assert!(all.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{all:?}");
         assert!(all.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{all:?}");
@@ -358,6 +536,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         all
+    }
+
+    fn errors(all: &[AgentEvent]) -> Vec<(&str, Option<&str>)> {
+        all.iter()
+            .filter_map(|e| match e {
+                AgentEvent::Error { message, remediation, .. } => Some((message.as_str(), remediation.as_deref())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// A stand-in desktop app: its executable is a script named `ZCode` with the runtime beside it.
@@ -375,12 +562,15 @@ mod tests {
         exe
     }
 
+    /// A conversation with the stand-in, whose executable is named `ZCode` (the Windows layout's
+    /// `ZCode.exe` can't be run here), in Deep mode unless `deep` is false.
     #[cfg(unix)]
-    fn conversation(exe: &Path) -> CliConversation {
-        let config =
-            BackendConfig { name: "ZCode".into(), kind: crate::BackendKind::AgentCli, model: "zcode".into(), base_url: None, ssh_host: None, enabled: true };
+    fn conversation(exe: &Path, deep: bool) -> CliConversation {
         let options = BackendOptions { command: Some(exe.display().to_string()), ..Default::default() };
-        CliConversation::new(CliSpec::new(config, options, false, None))
+        let mut spec = CliSpec::new(config(), options, false, None);
+        spec.adapters.register(Arc::new(ZCode { app_exe: Some("ZCode") }));
+        spec.deep = deep;
+        CliConversation::new(spec)
     }
 
     /// One turn through the real runner: the app starts as Node with its runtime first, the help
@@ -390,11 +580,11 @@ mod tests {
     fn a_turn_runs_the_runtime_as_node_and_reads_its_answer() {
         let d = tempfile::tempdir().unwrap();
         let exe = stand_in(d.path(), "echo 'It is a game.'");
-        let mut c = conversation(&exe);
+        let mut c = conversation(&exe, true);
         let all = turn(&mut c, "What does this program do?");
         let text: String = all.iter().filter_map(|e| if let AgentEvent::TextDelta { text } = e { Some(text.clone()) } else { None }).collect();
         assert_eq!(text, "It is a game.\n", "{all:?}");
-        assert!(!all.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{all:?}");
+        assert!(errors(&all).is_empty(), "{all:?}");
         let argv = std::fs::read_to_string(d.path().join("argv")).unwrap();
         let lines: Vec<&str> = argv.lines().collect();
         assert_eq!(lines[0], "ELECTRON_RUN_AS_NODE=1", "{argv}");
@@ -403,32 +593,66 @@ mod tests {
         assert!(argv.contains("What does this program do?"), "{argv}");
     }
 
-    /// A turn that fails because no model was picked says how to pick one, and still ends.
+    /// In Clean room the run is refused before ZCode starts at all, help probe included.
     #[cfg(unix)]
     #[test]
-    fn a_failed_turn_says_why_and_ends() {
+    fn a_clean_room_turn_never_starts_zcode() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = stand_in(d.path(), "true");
+        std::fs::write(&exe, "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\n").unwrap();
+        let mut c = conversation(&exe, false);
+        let all = turn(&mut c, "hello");
+        assert!(errors(&all).iter().any(|(m, _)| m.contains("Clean room")), "{all:?}");
+        assert!(all.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{all:?}");
+        assert!(!d.path().join("ran").exists(), "ZCode was started: {all:?}");
+    }
+
+    /// A turn that fails because no model was picked says how to pick one, and that is the turn's
+    /// last error: a run keeps the last one, so a generic exit error after it would hide the fix.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_turn_ends_on_the_no_model_fix() {
         let d = tempfile::tempdir().unwrap();
         let exe = stand_in(d.path(), "echo 'Error: Select a model before sending a message' >&2\nexit 1");
-        let mut c = conversation(&exe);
+        let mut c = conversation(&exe, true);
         let all = turn(&mut c, "hello");
-        assert!(all.iter().any(|e| matches!(e, AgentEvent::Error { remediation: Some(fix), .. } if fix.contains("pick a model"))), "{all:?}");
+        let errs = errors(&all);
+        assert!(errs.last().is_some_and(|(_, fix)| fix.is_some_and(|f| f.contains("pick a model"))), "{all:?}");
+        assert_eq!(errs.len(), 1, "{all:?}");
         assert!(all.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{all:?}");
     }
 
-    /// A help without `--prompt` (a ZCode with no headless mode) stops the run with the fix, and
-    /// never falls back to starting the app with the message.
+    /// A failure that says nothing of its own still gets the exit code and the end of its output.
     #[cfg(unix)]
     #[test]
-    fn a_zcode_without_headless_mode_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_failure_without_its_own_error_still_says_how_it_ended() {
         let d = tempfile::tempdir().unwrap();
-        let (exe, _) = app(d.path(), "ZCode", true);
-        std::fs::write(&exe, "#!/bin/sh\nd=$(dirname \"$0\")\nif [ \"$2\" = --help ]; then echo 'Usage: zcode [options]'; exit 0; fi\ntouch \"$d/ran\"\n")
-            .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut c = conversation(&exe);
+        let exe = stand_in(d.path(), "echo 'TypeError: boom' >&2\nexit 3");
+        let mut c = conversation(&exe, true);
         let all = turn(&mut c, "hello");
-        assert!(all.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("no headless mode"))), "{all:?}");
-        assert!(!d.path().join("ran").exists(), "{all:?}");
+        let errs = errors(&all);
+        assert_eq!(errs.len(), 1, "{all:?}");
+        assert!(format!("{errs:?}").contains("boom"), "{errs:?}");
+    }
+
+    /// A start that prints a stack of hundreds of KB keeps only a bounded part of it, and still
+    /// the end, which says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_long_stack_on_stderr_is_capped() {
+        let d = tempfile::tempdir().unwrap();
+        let stack = "i=0; while [ $i -lt 4000 ]; do echo \"    at frame$i (file:///resources/glm/zcode.cjs:1:1)\" >&2; i=$((i+1)); done\necho 'Error: THE END' >&2\nexit 1";
+        let exe = stand_in(d.path(), stack);
+        let out = ZCode { app_exe: Some("ZCode") }.process(&exe.display().to_string()).arg("go").timeout(Duration::from_secs(30)).run().unwrap();
+        assert!(!out.success);
+        assert!(out.stderr_truncated, "about 200 KB were printed");
+        assert!(out.stderr.len() <= STDERR_CAP, "{}", out.stderr.len());
+        assert!(out.stderr.len() + out.stderr_tail.len() <= STDERR_CAP + 16 * 1024);
+        assert!(out.end_text().trim_end().ends_with("Error: THE END"), "the end is kept");
+        // Through the runner the turn still ends with one error that names how it ended.
+        let mut c = conversation(&exe, true);
+        let all = turn(&mut c, "hello");
+        assert_eq!(errors(&all).len(), 1, "{:?}", errors(&all));
+        assert!(format!("{:?}", errors(&all)).contains("THE END"), "{:?}", errors(&all));
     }
 }

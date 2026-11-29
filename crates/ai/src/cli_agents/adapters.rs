@@ -354,7 +354,7 @@ impl AgentAdapters {
                 Arc::new(DeepSeekHarness),
                 Arc::new(Devin),
                 Arc::new(KimiCode),
-                Arc::new(ZCode),
+                Arc::new(ZCode::new()),
             ],
         }
     }
