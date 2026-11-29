@@ -383,7 +383,7 @@ mod tests {
         old["version"] = 5.into();
         old.as_object_mut().unwrap().remove("website_language");
         let upgraded = craft_anything_engine::workspace::read_manifest(&serde_json::to_vec(&old).unwrap()).unwrap();
-        assert_eq!(upgraded.version, 6);
+        assert_eq!(upgraded.version, craft_anything_engine::workspace::MANIFEST_VERSION);
         assert_eq!(upgraded.website_language, None);
     }
 }
