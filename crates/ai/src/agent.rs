@@ -784,9 +784,6 @@ impl AgentLoop {
 
     /// The system prompt and tools for the backend now in use, its tool list chosen afresh.
     fn offer(&mut self) -> (String, Vec<ToolDef>) {
-        if self.cfg.detach_workspace_investigation {
-            self.host.detach_workspace_investigation();
-        }
         self.fit_system();
         (self.system.clone().unwrap_or_default(), self.tool_defs())
     }

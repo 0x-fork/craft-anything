@@ -165,10 +165,14 @@ pub enum Done {
         params: Value,
         route: Route,
         result: Result<ToolOutput, ToolError>,
+        detach_workspace: bool,
+        /// Detaching a build workspace closed the only open target before a chat overview tool ran.
+        detached_no_target: bool,
     },
     Opened {
         path: PathBuf,
         result: Result<Value, ToolError>,
+        detach_workspace: bool,
     },
     /// What a scan found, and why an expected coding agent may be missing.
     Detected(Vec<Detected>, Vec<craft_anything_ai::detect::DetectHint>),
@@ -503,6 +507,8 @@ pub struct CraftApp {
     #[cfg(target_os = "macos")]
     pub menu_bar: Option<menu::MenuBar>,
     pub view: SessionView,
+    /// Root path of the project last snapshotted into `view` (to detect same-name project switches).
+    view_project_root: Option<PathBuf>,
     pub jobs: jobs::Jobs<Done>,
     pub conversation: Option<Box<dyn Conversation>>,
     /// Whether `conversation` was started with workspace detachment (Beginner Ask vs workbench).
@@ -645,7 +651,7 @@ pub struct CraftApp {
     /// read from disk once, not every frame, and read again after any job or chat tool ends.
     sign_in_known: Option<(String, bool)>,
     /// Tools the UI started that wait for the person's consent, by the id on their card.
-    pending_consent: std::collections::HashMap<u64, (String, Value, Route)>,
+    pending_consent: std::collections::HashMap<u64, (String, Value, Route, bool)>,
     next_consent: u64,
     /// Projects whose build is waiting for the person's answer (a question or approval).
     pub asking: std::collections::HashSet<PathBuf>,
@@ -693,6 +699,7 @@ impl CraftApp {
             #[cfg(target_os = "macos")]
             menu_bar: None,
             view: SessionView::default(),
+            view_project_root: None,
             jobs: jobs::Jobs::default(),
             conversation: None,
             conversation_detaches: false,
@@ -1035,10 +1042,11 @@ impl CraftApp {
                 bytes: t.target.bytes.clone(),
             })
             .collect();
+        let project_root = s.project.as_ref().map(|p| p.root.clone());
         let ledger_changed = self.view_dirty
             || self.view.ledger_len != s.ledger_len()
             || self.view.ledger.first().map(|e| &e.id) != s.ledger().next().map(|e| &e.id)
-            || self.view.project.as_deref() != s.project.as_ref().map(|p| p.meta.name.as_str());
+            || self.view_project_root != project_root;
         let view = SessionView {
             targets,
             active: s.active_id().cloned(),
@@ -1052,6 +1060,7 @@ impl CraftApp {
         };
         drop(s);
         self.view = view;
+        self.view_project_root = project_root;
         self.view_dirty = false;
         self.last_view = Some(Instant::now());
         self.resolve_chat_evidence();
@@ -1121,13 +1130,22 @@ impl CraftApp {
         self.log(false, format!("Running {id}"));
         let chat = matches!(route, Route::Chat { .. });
         let job = self.jobs.spawn(title, true, move |j| {
-            if detach_workspace {
-                engine.session().detach_workspace_investigation();
+            let detached_no_target = if detach_workspace {
+                let mut s = engine.session();
+                s.detach_workspace_investigation()
+                    && s.active_id().is_none()
+                    && chat
+                    && matches!(id.as_str(), "core_target_triage" | "core_overview_show" | "native_overview")
+            } else {
+                false
+            };
+            if detached_no_target {
+                return Ok(Done::Tool { tool: id, params, route, result: Ok(ToolOutput::Value(Value::Null)), detach_workspace, detached_no_target: true });
             }
             let progress = j.reporter();
             let opts = CallOptions::new(Caller::Ui).with_consent(consent).with_cancel(j.cancel.clone()).with_progress(&progress);
             let result = engine.call(&id, params.clone(), opts);
-            Ok(Done::Tool { tool: id, params, route, result })
+            Ok(Done::Tool { tool: id, params, route, result, detach_workspace, detached_no_target: false })
         });
         if chat {
             self.chat_jobs.push(job);
@@ -1370,7 +1388,7 @@ impl CraftApp {
                 ToolOutput::Value(v) => v,
                 ToolOutput::Evidence(e) => serde_json::to_value(*e).unwrap_or(Value::Null),
             });
-            Ok(Done::Opened { path, result })
+            Ok(Done::Opened { path, result, detach_workspace })
         });
     }
 
@@ -1720,8 +1738,8 @@ impl CraftApp {
         if let Some(rest) = call_id.strip_prefix("ui:") {
             // A tool the UI started: run it again with consent.
             let call = rest.parse().ok().and_then(|id| self.pending_consent.remove(&id));
-            if allow && let Some((tool, params, route)) = call {
-                self.run_tool(&tool, params, route, Consent::Granted);
+            if allow && let Some((tool, params, route, detach_workspace)) = call {
+                self.run_tool_with(&tool, params, route, Consent::Granted, detach_workspace);
             }
         } else if let Some(c) = self.conversation.as_mut() {
             c.answer_consent(call_id, allow);
@@ -1880,9 +1898,20 @@ impl CraftApp {
             Done::Created { ws, request, backend, pictures, attached } => self.created(*ws, request, backend, pictures, attached),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
             Done::Preview { path, image } => self.preview_ready(path, image),
-            Done::Tool { tool, params, route, result } => self.tool_done(tool, params, route, result),
+            Done::Tool { tool, params, route, result, detach_workspace, detached_no_target } => {
+                if detached_no_target && matches!(route, Route::Chat { .. }) {
+                    self.view_dirty = true;
+                    self.state.chat.push(ChatItem::Assistant {
+                        text: tr("Open something first: drop a file or app here, or choose \"Just look inside\" on New project. Then I can look inside it."),
+                        backend: None,
+                        streaming: false,
+                    });
+                } else {
+                    self.tool_done(tool, params, route, result, detach_workspace);
+                }
+            }
             Done::Acted { tool, params, result } => self.acted(job, tool, &params, result),
-            Done::Opened { path, result } => match result {
+            Done::Opened { path, result, detach_workspace } => match result {
                 Ok(v) => {
                     // Another target: a new conversation, so answers about two things don't mix. The
                     // engine keeps one target per content, so compare with the path it kept.
@@ -1907,7 +1936,7 @@ impl CraftApp {
                     if self.beginner() {
                         self.state.screen = Screen::Ask;
                         self.state.chat.push(ChatItem::Status(i18n::trf("Opened {name}. Taking a first look…", &[("name", &name)])));
-                        self.first_look(&tr("Here's a first look:"), false);
+                        self.first_look_with(&tr("Here's a first look:"), false, detach_workspace);
                     } else {
                         self.state.screen = Screen::Workbench;
                         self.state.rail = if self.state.rail == RailKind::Targets { RailKind::Functions } else { self.state.rail };
@@ -2054,7 +2083,7 @@ impl CraftApp {
             Done::Picked { pick, path } => {
                 if let Some(path) = path {
                     match pick {
-                        Pick::OpenFile | Pick::OpenFolder => self.open_path(path),
+                        Pick::OpenFile | Pick::OpenFolder => self.open_path_with(path, self.state.screen != Screen::Workbench),
                         Pick::GhidraDir => {
                             self.settings.engines.ghidra.install_dir = Some(path);
                             self.settings_changed();
@@ -2109,7 +2138,7 @@ impl CraftApp {
         }
     }
 
-    fn tool_done(&mut self, tool: String, params: Value, route: Route, result: Result<ToolOutput, ToolError>) {
+    fn tool_done(&mut self, tool: String, params: Value, route: Route, result: Result<ToolOutput, ToolError>, detach: bool) {
         self.view_dirty = true;
         let fill = match &result {
             Ok(ToolOutput::Evidence(e)) => Fill::Ready(e.clone()),
@@ -2148,7 +2177,7 @@ impl CraftApp {
                         // The card carries a short id; the call it stands for waits here.
                         let id = self.next_consent;
                         self.next_consent += 1;
-                        self.pending_consent.insert(id, (tool.clone(), params, Route::Chat { intro, cta }));
+                        self.pending_consent.insert(id, (tool.clone(), params, Route::Chat { intro, cta }, detach));
                         self.state.chat.push(ChatItem::Consent { call_id: format!("ui:{id}"), tool, title, explanation: e.message, answer: None });
                         return;
                     }
@@ -2234,7 +2263,7 @@ impl CraftApp {
             Screen::Home if pictures => self.add_pictures(dropped),
             _ => {
                 if let Some(p) = dropped.into_iter().next() {
-                    self.open_path(p);
+                    self.open_path_with(p, self.state.screen != Screen::Workbench);
                 }
             }
         }
@@ -3023,39 +3052,6 @@ mod backend_snapshot_tests {
             drain_jobs(&mut app, &follow_up);
         }
 
-        // 1b. Opening a build project's own target in the workbench (`open_path_with(..., false)`)
-        //     keeps project A attached on the open worker (verified before `handle_done` can
-        //     trigger Beginner `first_look`).
-        attach();
-        let chat_before = app.chat_jobs.len();
-        app.open_path_with(file_b.clone(), false);
-        let wb_open_job = app.jobs.list.last().expect("open_path_with spawned a job").id;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut wb_opened = None;
-        while wb_opened.is_none() && std::time::Instant::now() < deadline {
-            for f in app.jobs.poll() {
-                if f.job == wb_open_job {
-                    wb_opened = Some(f);
-                } else {
-                    app.handle_done(f);
-                }
-            }
-            if wb_opened.is_none() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        let wb_opened = wb_opened.expect("open_path_with job finished");
-        assert_eq!(
-            engine.session().project.as_ref().map(|p| p.root.clone()),
-            Some(inv_a.clone()),
-            "open_path_with(..., false) keeps build workspace A attached for Open in the workbench"
-        );
-        app.handle_done(wb_opened);
-        let follow_up: Vec<u64> = app.chat_jobs[chat_before..].to_vec();
-        if !follow_up.is_empty() {
-            drain_jobs(&mut app, &follow_up);
-        }
-
         // 2. `run_tool("web_site_open", ..., Route::Chat)` detaches build workspace A.
         attach();
         app.run_tool("web_site_open", json!({"url": "not-a-valid-url"}), Route::Chat { intro: String::new(), cta: false }, Consent::NotAsked);
@@ -3063,11 +3059,12 @@ mod backend_snapshot_tests {
         drain_jobs(&mut app, &[web_job]);
         assert!(engine.session().project.is_none(), "web_site_open chat entry detached build workspace A");
 
-        // 3. With no AI backend configured, `send()` falls back to `first_look` (`Route::Chat` ->
-        //    `core_target_triage`), which must detach build workspace A (and close A's target)
-        //    before running so A's journal does not record `core_target_triage`.
+        // 3a. With no AI backend configured, `send(..., true)` while build project A and A's target
+        //     are attached detaches A, closes A's target, avoids leaking `core_target_triage` into
+        //     A's journal, and shows the "Open something first" guidance instead of an error card.
         app.state.backend = None;
         app.conversation = None;
+        app.state.chat.clear();
         attach();
         engine.session().add_target(craft_anything_engine::Target::from_bytes(file_b.clone(), "other.bin".into(), b"unrelated target B".to_vec()));
         app.mark_dirty();
@@ -3080,8 +3077,36 @@ mod backend_snapshot_tests {
         drain_jobs(&mut app, &first_look_jobs);
         assert!(engine.session().project.is_none(), "no-AI first_look chat detached build workspace A");
         assert!(engine.session().active_id().is_none(), "detaching A also cleared A's target");
+        assert!(
+            !app.state.chat.iter().any(|item| matches!(item, ChatItem::Error { .. })),
+            "detaching build workspace A must not show a No-target error card: {:?}",
+            app.state.chat
+        );
+        assert!(
+            app.state.chat.iter().any(|item| matches!(item, ChatItem::Assistant { text, .. } if text.contains("Open something first"))),
+            "detaching build workspace A must guide the user to open something first: {:?}",
+            app.state.chat
+        );
         let journal = journal_of_a();
         assert!(!journal.contains("core_target_triage"), "no-AI first_look must not leak core_target_triage into A's journal: {journal}");
+
+        // 3b. After detaching A and opening an unrelated target B, no-AI `send(..., true)` runs
+        //     `core_target_triage` on B and shows a Proof card without error.
+        app.state.chat.clear();
+        engine.session().add_target(craft_anything_engine::Target::from_bytes(file_b.clone(), "other.bin".into(), b"unrelated target B".to_vec()));
+        app.mark_dirty();
+        app.refresh_view();
+        let chat_before = app.chat_jobs.len();
+        app.send("Inspect B", true);
+        let b_jobs: Vec<u64> = app.chat_jobs[chat_before..].to_vec();
+        assert!(!b_jobs.is_empty());
+        drain_jobs(&mut app, &b_jobs);
+        assert!(
+            app.state.chat.iter().any(|item| matches!(item, ChatItem::Proof { .. })),
+            "no-AI Ask on an already-detached target B must show a proof card: {:?}",
+            app.state.chat
+        );
+        assert!(!app.state.chat.iter().any(|item| matches!(item, ChatItem::Error { .. })));
 
         // 4. "A game's files": each GameFiles action re-attaches A first, drains its own job(s),
         //    and asserts A was detached and its tool was not journaled into A.
@@ -3131,6 +3156,67 @@ mod backend_snapshot_tests {
         }
     }
 
+    /// #2341 review: opening a project's own target in the workbench (`open_path_with(..., false)`)
+    /// and opening additional targets from `Screen::Workbench` (`Done::Picked` for `Pick::OpenFile`)
+    /// keep build project A attached and preserve previously opened workbench targets.
+    #[test]
+    fn workbench_open_path_keeps_build_project_and_existing_targets() {
+        use craft_anything_engine::project::{Project, Purpose};
+        use craft_anything_engine::workspace::{TargetRef, Workspace};
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = demo::engine(Mode::Experienced, true);
+        let ws = Workspace::create(&dir.path().join("projects"), "ProjectA", "Build A", TargetRef::None).unwrap();
+        let inv_a = ws.investigation_dir();
+        let p = Project::open(&inv_a).or_else(|_| Project::create(&inv_a, "ProjectA", Purpose::default())).unwrap();
+        engine.session().open_project(p).unwrap();
+
+        let mut app = demo::app(engine.clone());
+        demo::deep(&mut app);
+        app.state.screen = Screen::Workbench;
+        let drain_jobs = |app: &mut CraftApp, targets: &[u64]| {
+            let mut pending: std::collections::HashSet<u64> = targets.iter().copied().collect();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !pending.is_empty() && std::time::Instant::now() < deadline {
+                for f in app.jobs.poll() {
+                    pending.remove(&f.job);
+                    app.handle_done(f);
+                }
+                if !pending.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            assert!(pending.is_empty(), "background jobs did not finish: {pending:?}");
+        };
+
+        let file_a = dir.path().join("project-a.bin");
+        let file_c = dir.path().join("helper.bin");
+        std::fs::write(&file_a, b"project A target").unwrap();
+        std::fs::write(&file_c, b"companion helper").unwrap();
+
+        // 1. "Open in the workbench" opens the project's own target without detaching project A.
+        app.open_path_with(file_a.clone(), false);
+        let open_job = app.jobs.list.last().expect("open_path_with spawned a job").id;
+        drain_jobs(&mut app, &[open_job]);
+        assert_eq!(engine.session().project.as_ref().map(|p| p.root.clone()), Some(inv_a.clone()), "open_path_with(..., false) keeps build project A attached");
+        assert!(engine.session().targets().any(|t| t.target.path == file_a), "project A's target is open");
+
+        // 2. Opening another target from `Screen::Workbench` (`+` / Open file picker) keeps A and
+        //    both targets open together.
+        let before_jobs = app.jobs.list.len();
+        app.handle_done(jobs::Finished { job: 9999, result: Ok(Done::Picked { pick: Pick::OpenFile, path: Some(file_c.clone()) }) });
+        let pick_jobs: Vec<u64> = app.jobs.list[before_jobs..].iter().map(|j| j.id).collect();
+        assert_eq!(pick_jobs.len(), 1, "workbench OpenFile spawned an open job");
+        drain_jobs(&mut app, &pick_jobs);
+        assert_eq!(
+            engine.session().project.as_ref().map(|p| p.root.clone()),
+            Some(inv_a.clone()),
+            "opening another target in Screen::Workbench keeps build project A attached"
+        );
+        assert!(engine.session().targets().any(|t| t.target.path == file_a), "existing workbench target stays open");
+        assert!(engine.session().targets().any(|t| t.target.path == file_c), "second workbench target is added");
+    }
+
     /// #2341 review: `refresh_view` must reload the cached evidence ledger after detaching a build
     /// project even when the new session records the same number of entries as the detached one.
     #[test]
@@ -3175,6 +3261,16 @@ mod backend_snapshot_tests {
         assert_eq!(app.view.ledger.len(), 1);
         assert_eq!(app.view.ledger[0].id, ev_b.id, "refreshed view shows new evidence instead of detached project A's");
         assert!(app.view.project.is_none());
+
+        // Same project (None) and same entry count (1), but a different head entry must also reload.
+        engine.session().clear_ledger();
+        let ev_c = make_ev("tool_after_clear");
+        engine.session().record(ev_c.clone()).unwrap();
+        assert!(!app.view_dirty);
+        app.last_view = Some(Instant::now() - Duration::from_secs(5));
+        app.refresh_view();
+        assert_eq!(app.view.ledger.len(), 1);
+        assert_eq!(app.view.ledger[0].id, ev_c.id, "refreshed view reloads when head id changes with the same project and count");
     }
 
     /// Local loopback HTTP server that answers every request with HTTP 500 so `ApiConversation`

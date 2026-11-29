@@ -280,11 +280,12 @@ mod tests {
         let spec_in_a = prepare(&engine, &keys, &entry, false, false).unwrap();
         assert_eq!(spec_in_a.project.as_ref(), Some(&inv_a), "explicitly chatting against project A keeps saving into project A");
 
-        // 2. Starting a "Just look inside" chat (`detach_workspace = true`) for an unrelated target B
-        //    must detach A and create its own `investigations/session-*.cany`.
-        let target_b = dir.path().join("app-b.bin");
-        std::fs::write(&target_b, b"binary B").unwrap();
-        engine.session().add_target(Target::load(&target_b).unwrap());
+        // 2a. Starting a "Just look inside" chat (`detach_workspace = true`) while build project A
+        //     and its build target are still attached detaches A, drops A's target, and creates a
+        //     fresh `investigations/session-*.cany`.
+        let target_a = dir.path().join("app-a.bin");
+        std::fs::write(&target_a, b"binary A").unwrap();
+        engine.session().add_target(Target::load(&target_a).unwrap());
 
         let spec = prepare(&engine, &keys, &entry, false, true).unwrap();
 
@@ -295,7 +296,18 @@ mod tests {
             "chat investigation should live under investigations/, got {}",
             chat_project.display()
         );
+        assert!(spec.targets.is_empty(), "detaching build project A must not pass A's target into the new chat");
         assert_eq!(std::fs::read_to_string(&brief_a).unwrap(), "Project A brief", "project A's brief stays intact");
+
+        // 2b. Opening an unrelated target B after detaching A (the desktop "Just look inside"
+        //     flow) keeps B in `spec.targets` and stays in the fresh session investigation.
+        let target_b = dir.path().join("app-b.bin");
+        std::fs::write(&target_b, b"binary B").unwrap();
+        engine.session().add_target(Target::load(&target_b).unwrap());
+        let spec_b = prepare(&engine, &keys, &entry, false, true).unwrap();
+        assert_eq!(spec_b.project.as_ref(), Some(chat_project), "subsequent Just look inside turn stays in its own session investigation");
+        assert_eq!(spec_b.targets.len(), 1, "unrelated target B stays shared with the coding agent");
+        assert_eq!(spec_b.targets[0].path, target_b);
 
         // 3. A standalone investigation opened directly (not inside a build workspace) stays shared.
         let standalone_root = dir.path().join("custom.cany");
