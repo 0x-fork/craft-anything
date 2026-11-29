@@ -272,6 +272,12 @@ impl<'a> Marshal<'a> {
         Ok(Value::Str(String::from_utf8_lossy(self.take(n)?).into_owned()))
     }
 
+    /// CPython's TYPE_ASCII / TYPE_SHORT_ASCII tags (a/A/z/Z) store one code point per byte
+    /// (Latin-1), not UTF-8: a reader that decodes them as UTF-8 turns 0xE9 into U+FFFD.
+    fn text_ascii(&mut self, n: usize) -> Result<Value, FormatError> {
+        Ok(Value::Str(self.take(n)?.iter().map(|&b| char::from(b)).collect()))
+    }
+
     /// Keep a slot in the reference table for a value about to be read, as CPython does for
     /// containers (their members refer to later slots).
     fn reserve(&mut self, flagged: bool) -> Option<usize> {
@@ -355,14 +361,19 @@ impl<'a> Marshal<'a> {
                 self.take(n)?;
                 Ok(self.simple(flagged, Value::Bytes(n)))
             }
-            b't' | b'u' | b'a' | b'A' => {
+            b't' | b'u' => {
                 let n = self.count()?;
                 let v = self.text(n)?;
                 Ok(self.simple(flagged, v))
             }
+            b'a' | b'A' => {
+                let n = self.count()?;
+                let v = self.text_ascii(n)?;
+                Ok(self.simple(flagged, v))
+            }
             b'z' | b'Z' => {
                 let n = usize::from(self.byte()?);
-                let v = self.text(n)?;
+                let v = self.text_ascii(n)?;
                 Ok(self.simple(flagged, v))
             }
             b'r' => {
@@ -1150,6 +1161,39 @@ mod tests {
         assert!(read.root.name.ends_with('…') && read.root.name.len() <= MAX_STRING + '…'.len_utf8());
         let mut walk = Walk { steps: MAX_WALK, text: MAX_TEXT, cut: false };
         assert!(matches!(walk.field(&leaf(Value::Str("name".into())), "name"), Err(FormatError::TooLarge(_))));
+    }
+
+    #[test]
+    fn type_ascii_short_ascii_decode_bytes_as_latin1() {
+        // CPython decodes TYPE_ASCII/TYPE_SHORT_ASCII (a/A/z/Z) one code point per byte
+        // (Latin-1), not as UTF-8. A 0xE9 byte must yield U+00E9, not U+FFFD.
+        for tag in *b"aAzZ" {
+            let bytes: Vec<u8> = if tag == b'z' || tag == b'Z' {
+                vec![tag, 1, 0xE9]
+            } else {
+                let mut v = vec![tag];
+                v.extend(1i32.to_le_bytes());
+                v.push(0xE9);
+                v
+            };
+            let obj = read_value(&bytes, None).unwrap();
+            assert_eq!(obj.value, Value::Str("\u{00e9}".into()), "tag {}", tag as char);
+        }
+        // Every byte 0x00..=0xFF round-trips to its code point for the short form.
+        let mut all = String::new();
+        let raw: Vec<u8> = (0u8..=255u8).collect();
+        for &b in &raw {
+            let stream = vec![b'z', 1, b];
+            let obj = read_value(&stream, None).unwrap();
+            assert_eq!(obj.value, Value::Str((b as char).to_string()), "byte {b:#04x}");
+            all.push(b as char);
+        }
+        // Long (4-byte count) form matches for a multi-byte Latin-1 string.
+        let mut stream = vec![b'a'];
+        stream.extend((raw.len() as i32).to_le_bytes());
+        stream.extend(&raw);
+        let obj = read_value(&stream, None).unwrap();
+        assert_eq!(obj.value, Value::Str(all));
     }
 
     #[test]
