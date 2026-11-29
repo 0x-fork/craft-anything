@@ -35,6 +35,7 @@ pub mod paste;
 pub mod pins;
 pub mod project;
 pub mod prompt_box;
+pub mod raw_view;
 pub mod report;
 pub mod schema_form;
 pub mod settings_ui;
@@ -530,6 +531,8 @@ pub struct CraftApp {
     view_project_root: Option<PathBuf>,
     pub jobs: jobs::Jobs<Done>,
     pub conversation: Option<Box<dyn Conversation>>,
+    /// Each agent's raw stream (#547), in memory only: the console's AI and every build's.
+    pub raw: craft_anything_ai::raw::RawStreams,
     /// Whether `conversation` was started with workspace detachment (Beginner Ask vs workbench).
     conversation_detaches: bool,
     pub backends: Vec<BackendConfig>,
@@ -725,6 +728,7 @@ impl CraftApp {
             view_project_root: None,
             jobs: jobs::Jobs::default(),
             conversation: None,
+            raw: Default::default(),
             conversation_detaches: false,
             backends: Vec::new(),
             backend_options: Default::default(),
@@ -1694,6 +1698,7 @@ impl CraftApp {
             } else {
                 text
             };
+            self.raw.record_sent(&raw_view::console_agent(self.state.backend.as_deref()), &sent);
             c.send(&sent);
             return;
         }
@@ -1734,6 +1739,7 @@ impl CraftApp {
         if events.is_empty() {
             return;
         }
+        self.raw.record(&raw_view::console_agent(self.state.backend.as_deref()), &events);
         for e in events {
             chat::apply_event(&mut self.state.chat, e.clone());
             match e {

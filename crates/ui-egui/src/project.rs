@@ -518,6 +518,7 @@ impl CraftApp {
         let mut events = std::mem::take(&mut self.conversation_jobs.bookkeeping);
         let already_displayed = events.len();
         events.extend(self.runs.poll(&self.hub));
+        crate::raw_view::record_runs(&mut self.raw, events.get(already_displayed..).unwrap_or_default());
         self.conversation_jobs.queued.retain(|root, queued| self.runs.get(root).map(RebuildRun::started) == queued.before);
         let open = self.workspace.as_ref().map(|w| w.root.clone());
         let mut refreshed = None;

@@ -62,6 +62,8 @@ pub fn apply(feed: &mut Vec<FeedItem>, e: &RunEvent) {
         },
         // For the activity log; it doesn't interrupt what the builder is saying.
         RunEvent::Agent(AgentEvent::Output { .. }) => {}
+        // For the raw stream only (#547).
+        RunEvent::Agent(AgentEvent::Raw { .. }) => {}
         RunEvent::Agent(AgentEvent::Error { message, remediation, log }) => {
             end_stream(feed);
             feed.push(FeedItem::Error { message: message.clone(), remediation: remediation.clone(), log: log.clone() });
