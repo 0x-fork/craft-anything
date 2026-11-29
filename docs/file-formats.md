@@ -104,14 +104,30 @@ times, so a changed retry cannot borrow an older staged submission's identity.
 
 The waiter takes the same sidecar lock before either consuming an answer or withdrawing the
 question. An accepted save finishes before cancellation: a published answer wins, while a
-failed save lets cancellation withdraw the request. A transient answer or receipt read failure
-keeps waiting within the existing budget. If cancellation or timeout ends an unreadable wait,
-the request is withdrawn before the error returns; its answer and receipt bytes are preserved
-for recovery. A failed withdrawal is reported as such, with no claim that the request ended.
-Before handing a decoded, matching answer to its caller, the waiter confirms and syncs its
-receipt. A confirmation or sync failure returns an error and retains publication evidence;
-an exact wait retry can complete the handoff, while changed replies remain refused. A
-successful wait removes or tombstones its request before returning the answer, so later waits
+failed save lets cancellation withdraw the request. Answer/receipt identity mismatches,
+invalid receipt content or file shape, unsupported receipt versions and size-limit failures
+end the wait immediately. Potentially transient file-access failures (`FileError` or `NoPermission`,
+including Windows sharing violations) get a separate two-second consecutive retry budget,
+bounded also by cancellation and the ask deadline. A healthy pending read clears that short
+budget, not the ask deadline. When an unreadable wait ends, the request is withdrawn before
+the error returns; its answer and receipt bytes are preserved for recovery. A failed
+withdrawal is reported as such, with no claim that the request ended.
+
+The receipt's `delivered` state is retained proof of publication, not acknowledgement that an
+agent received the answer. A readable matching answer already supplies that proof while its
+receipt is still `staged`. Before handing the answer to its caller, the waiter confirms and
+syncs the receipt, then removes or tombstones the request. Confirmation or sync failure,
+or a withdrawal failure that leaves the request live or unreadable, returns an error without
+handing out an answer. Publication evidence is retained;
+when the request remains live, an exact wait retry can complete the handoff, while changed
+replies remain refused. The request is not retired ahead of confirmation, because a failed
+confirmation would otherwise leave no live request for that recovery. If withdrawal reports
+an error after making the request absent or empty (for example, a tombstone sync failure),
+the waiter checks that terminal state again while holding its reservation, logs the failure,
+and returns the answer once; a later wait cannot recover it from the ended request.
+This guarantees the runtime handoff; it does not establish crash-atomic acknowledgement or
+durability for a failed sync.
+A successful wait removes or tombstones its request before returning the answer, so later waits
 cannot hand out that answer again even if answer-file cleanup fails. On Unix, receipt
 publication and saved-feed replacement sync their parent directories. A retry of the exact
 published submission succeeds without repeating persistence, including after consumption.

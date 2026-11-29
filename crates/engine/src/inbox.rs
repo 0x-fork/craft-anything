@@ -199,9 +199,17 @@ fn encode_answer(answer: &Answer) -> Result<Vec<u8>, ToolError> {
 // A second submitter should report a busy request instead of waiting indefinitely for the
 // first. The waiter itself must let an already accepted submission finish before withdrawing.
 const ANSWER_LOCK_WAIT: Duration = Duration::from_secs(2);
+const WAIT_READ_RETRY: Duration = Duration::from_secs(2);
 const LOCK_POLL: Duration = Duration::from_millis(5);
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const MAX_ANSWER_BYTES: u64 = 64 * 1024 * 1024;
+
+fn retry_wait_read(error: &ToolError, since: &mut Option<Instant>) -> bool {
+    // The shared file readers retain an error code, not its OS ErrorKind. Access failures
+    // may clear (including Windows sharing violations), but never get the whole ask budget.
+    // Content, identity, format and size failures require repair instead of another read.
+    matches!(error.code, ErrorCode::FileError | ErrorCode::NoPermission) && since.get_or_insert_with(Instant::now).elapsed() < WAIT_READ_RETRY
+}
 
 impl Inbox {
     pub fn new(dir: impl Into<PathBuf>) -> Inbox {
@@ -497,6 +505,39 @@ impl Inbox {
         delivery::sync_directory(&self.dir)
     }
 
+    fn finish_wait_using(
+        &self,
+        id: &str,
+        request: &std::fs::File,
+        answer: Answer,
+        receipt: Option<delivery::Receipt>,
+        mut sync: impl FnMut(&Path) -> Result<(), ToolError>,
+        withdraw: impl FnOnce(&Path, &std::fs::File) -> Result<(), ToolError>,
+    ) -> Result<Answer, ToolError> {
+        // This confirms publication evidence, not acknowledgement by the caller. Confirmation
+        // or sync errors retain the answer and request so the same wait can be retried.
+        receipt.map_or(Ok(()), |receipt| delivery::confirm(&self.dir, receipt))?;
+        sync(&self.dir)?;
+        // End the request before handing the answer to the caller. Even if answer cleanup
+        // fails, a later wait must not hand it out again. Do not withdraw before confirming:
+        // a failed confirmation would then leave no request for a successful wait retry.
+        if let Err(mut error) = withdraw(&self.path(id, "request")?, request) {
+            if matches!(self.request_withdrawn(id), Ok(true)) {
+                // Truncation may end the request before its sync reports an error. A later
+                // wait cannot recover this answer from a terminal request, so hand it out
+                // once now. Only this fresh path observation proves that runtime state.
+                log::warn!("The question ended, but completing its withdrawal failed: {}", error.for_people());
+            } else {
+                let guidance = "No answer was returned. Keep the saved answer and delivery record unchanged, restore access to the inbox, then retry waiting for this question.";
+                let guidance = error.remediation.take().map_or_else(|| guidance.to_string(), |previous| format!("{previous} {guidance}"));
+                return Err(error.with_remediation(guidance));
+            }
+        }
+        self.clear_request_lock(id);
+        let _ = std::fs::remove_file(self.path(id, "answer")?);
+        Ok(answer)
+    }
+
     /// Compatibility wrapper; callers that need to report a waiting failure use `try_wait`.
     pub fn wait(&self, id: &str, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Option<Answer> {
         match self.try_wait(id, timeout, cancelled) {
@@ -540,6 +581,7 @@ impl Inbox {
         }
         let (req, ans) = (self.path(id, "request")?, self.path(id, "answer")?);
         let start = Instant::now();
+        let mut read_error_since = None;
         loop {
             let request = match craft_anything_platform::fs::open_lock_file(&req, false) {
                 Ok(request) => request,
@@ -563,7 +605,7 @@ impl Inbox {
                                 self.clear_request_lock(id);
                                 return Ok(None);
                             }
-                            if cancelled() || start.elapsed() >= timeout {
+                            if !retry_wait_read(&error, &mut read_error_since) || cancelled() || start.elapsed() >= timeout {
                                 let request = craft_anything_platform::fs::open_lock_file(&req, false).map_err(|withdrawal| {
                                     ToolError::new(error.code, error.message.clone()).with_remediation(format!(
                                         "The question could not be withdrawn: {} Restore access to the inbox before answering it.",
@@ -599,18 +641,10 @@ impl Inbox {
                             return Ok(None);
                         }
                         Ok(Observation::Published(answer, receipt)) => {
-                            // Failed confirmation is not a handoff. Keep publication evidence
-                            // so a later wait can complete it, while changed replies stay refused.
-                            receipt.map_or(Ok(()), |receipt| delivery::confirm(&self.dir, receipt))?;
-                            sync(&self.dir)?;
-                            // End the request before handing the answer to the caller. Even if
-                            // answer cleanup fails, a later wait must not hand it out again.
-                            withdraw_request(&req, &request)?;
-                            self.clear_request_lock(id);
-                            let _ = std::fs::remove_file(&ans);
-                            return Ok(Some(answer));
+                            return self.finish_wait_using(id, &request, answer, receipt, &mut sync, withdraw_request).map(Some);
                         }
                         Ok(Observation::Pending) => {
+                            read_error_since = None;
                             if cancelled() || start.elapsed() >= timeout {
                                 withdraw_request(&req, &request)?;
                                 self.clear_request_lock(id);
@@ -618,9 +652,9 @@ impl Inbox {
                             }
                         }
                         Err(error) => {
-                            // A transient read can recover while this caller is still waiting.
-                            // Once it stops, its question must not accept an orphaned reply.
-                            if cancelled() || start.elapsed() >= timeout {
+                            // Give potentially transient access failures only their own short
+                            // budget. Permanent failures end now, even for a long-running ask.
+                            if !retry_wait_read(&error, &mut read_error_since) || cancelled() || start.elapsed() >= timeout {
                                 return Err(self.retire_failed_wait(id, &req, &request, error));
                             }
                         }
