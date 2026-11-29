@@ -2603,6 +2603,10 @@ Gaps found while using the app for real projects.
       loads the workbench list in Deep mode; it used to only switch screens, so the workbench showed nothing (#1107)
       A busy session retries its snapshot on a timer, including when no previous target was open.
       — claimed: Agapenordev, branch bugfix/r2.9-workbench-opens-project-target
+- [ ] A raw stream per agent (#547): what each AI is sent and sends back (messages, tool calls with
+      their JSON, tool results, summaries), capped and redacted as the journal redacts, in a Raw tab
+      of the Advanced console (one tab per agent, filters) that is off by default, and from the CLI
+      — claimed: ilijachrchev, branch feature/547-raw-agent-stream
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
