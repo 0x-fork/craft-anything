@@ -746,7 +746,7 @@ Nothing open yet	Пока ничего не открыто
 Nothing selected	Ничего не выбрано
 Nothing to show	Нечего показать
 Nothing uses it until it's on again; it keeps its key.	Пока оно снова не включено, ничего его не использует; ключ сохраняется.
-Nothing — start fresh	Ничего — начать заново
+Start fresh	Начать заново
 Now	Сейчас
 Now: {what} ({time})	Сейчас: {what} ({time})
 Objective-C classes	Классы Objective-C
@@ -1032,7 +1032,6 @@ Show the folder	Показать папку
 Show the ones that are met	Показать выполненные
 Show the sidebar	Показать боковую панель
 Show the welcome again	Показать приветствие снова
-Showing	Показано
 Sign in and add the Unity Editor	Войдите и добавьте Unity Editor
 Sign in and install Unreal Engine	Войдите и установите Unreal Engine
 Simple	Простой
@@ -1411,7 +1410,7 @@ your files there are the app, edited in place	ваши файлы там — э�
 {}: {state}	{}: {state}
 {}h {:02}m	{}ч {:02}м
 {}m {:02}s	{}м {:02}с
-— use the filter to find the rest.	— используйте фильтр, чтобы найти остальное.
+Showing {n}. Use the filter to find the rest.	Показано: {n}. Используйте фильтр, чтобы найти остальное.
 … {n} more	… ещё {n}
 … {n} older	… {n} старых
 … {} more	… ещё {}
@@ -1524,6 +1523,19 @@ Gemini API	API Gemini
 Coding agent	Кодовый агент
 Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Пока ничего не найдено. Мы ищем ключи API, локальные серверы моделей (llama.cpp, LM Studio) и приложения-агенты, которые у вас уже есть. Сервер на другом порту или компьютере можно добавить на вкладке «Свой адрес».
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	Ключ Claude, ChatGPT или OpenRouter, локальную модель (llama.cpp, LM Studio) или уже используемого агента можно добавить позже в Настройки → ИИ. Сервер по адресу добавляется на вкладке «Свой адрес».
+Checkpoint	Чекпойнт
+Workflow	Рабочий процесс
+ComfyUI address	Адрес ComfyUI
+ComfyUI workflow	Рабочий процесс ComfyUI
+e.g. http://192.168.1.20:8188	напр. http://192.168.1.20:8188
+API-format workflow JSON, optional	JSON рабочего процесса в формате API, необязательно
+on your server	на вашем сервере
+No key needed; pictures are made on your server.	Ключ не нужен; картинки создаются на вашем сервере.
+Test ComfyUI	Проверить ComfyUI
+Looking for checkpoints…	Поиск чекпойнтов…
+{n} checkpoints found	Найдено чекпойнтов: {n}
+1 checkpoint found	Найден 1 чекпойнт
+Needs a ComfyUI address and checkpoint in Settings → Builds. Until then the game is built without them.	Нужны адрес ComfyUI и чекпойнт в разделе Настройки → Сборки. До этого игра собирается без них.
 Forget a website sign-in	Забыть вход на сайт
 Sign in to a website	Войти на сайт
 Some shared files could not be hard-linked and were copied instead ({size}).	Некоторые общие файлы не удалось связать жёсткими ссылками, и они были скопированы ({size}).

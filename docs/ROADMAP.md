@@ -743,6 +743,9 @@ been run live.
 - [ ] An OpenRouter card that is ready because `OPENROUTER_API_KEY` is set adds the default model
       with no picker; offer the service's model list there too, read with the environment key
       (found in review of #845; the saved row's Change… picks one after adding)
+- [x] Pictures from your own ComfyUI server: pick it as the picture model, give its address, pick a
+      checkpoint from the server's list (or an API-format workflow file), and Test checks the server
+      before a build spends anything; no key, no cost (claimed: ghzgod, branch feature/r5.4-comfyui-pictures)
 - [ ] A chat sent while a llama.cpp router is still loading the model ended after 31 s with "The
       answer stream ended early." and no next step (seen once live, 27B model); say the server may
       still be loading it and to try again in a minute
@@ -784,6 +787,8 @@ been run live.
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
+- [x] Show the wait and attempt count during temporary builder failures, then explain how to
+      continue the saved project if all three retries fail (#2502)
 - [x] `rebuild --backend <an API backend>` still adds the first agent app it finds to the person's
       settings and prints "Using Claude Code (…)": `ensure_agent` (`rebuild_cmd.rs`) runs whenever no
       agent app is set up, though this run won't use one. Run it only when the build needs one
@@ -1876,10 +1881,20 @@ Owner: open · Status: in progress
 - [x] System-tool and media-player phrases keep the app target: "a low level disk tool",
       "an MPEG 2 player" and "a single player app for movies". Independent game cues still apply
       — claimed: Afloat16, branch bugfix/r2.7-media-and-system-apps
-- [ ] When the request names a language, check the page's declared language rather than the
-      original's words: the check lists missing words and the refine message tells the builder
-      to add them (`kinds/website.rs`), so a translated rebuild is told to put them back. A
-      matching declared language doesn't show the words were translated
+- [x] When the request names a different language, check the page's declared language rather
+      than the original's words. Same-language requests keep word and heading comparison, and
+      missing original-language evidence cannot turn it off. A matching declaration does not
+      show that the words were translated
+      — claimed: Afloat16, branch feature/r2.7-requested-website-language-20261120
+- [ ] Pair translated opened menu and pop-up states without assuming their labels are unchanged:
+      `pair_states` currently requires the original label even when the page language was
+      explicitly changed. Preserve evidence of which control opened; do not pair by guesswork.
+
+- [x] Keep an unreadable website study inventory from silently dropping captured pages or
+      opened controls from the rebuild check. Distinguish absent route and state inventories
+      from broken records, bound the reads, and preserve the recorded files on failure.
+      An interrupted state study without its final inventory does not block later checks
+      — claimed: Afloat16, branch bugfix/r2.7-website-capture-inventories
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
@@ -1898,16 +1913,29 @@ Owner: maintainers · Status: in progress
 ### R2.9 Everyday use: typing, projects, settings
 Owner: maintainers · Status: in progress
 Gaps found while using the app for real projects.
+- [x] Keep a failed check's recovery guidance after its automatic retry, using generic advice
+      only when none was supplied. Unavailable tools keep their setup instructions and Try
+      again; cancellation still returns unchanged. Split from PR #2218 for independent review
+      — claimed: Afloat16, branch bugfix/r2.9-check-recovery-guidance-20261129
 - [x] Keep a damaged saved conversation before replacing it, and keep a writer read-only when
       its original read failed. Bound saved-feed reads and show where the unchanged original
       was kept. First part split from PR #2183; background display reads remain a follow-up
       — claimed: Afloat16, branch bugfix/r2.9-damaged-feed-preservation-20261128
+- [x] Save a reply before publishing it, bind saved words to an exact delivery receipt, and
+      keep failed delivery visibly pending. Coordinate competing submissions and waiter
+      cancellation through the request file's OS lock; serialize receipt-bound feed saves.
+      Read receipt projections and send answers on UI workers. Second part split from PR
+      #2183; project create/copy/delete coordination remains the separate third part
+      — claimed: Afloat16, branch bugfix/r2.9-inbox-delivery-receipts-20261129
 - [x] The headless app the UI tests use builds its engine with `Session::new` (`ui-egui`'s
       `demo::engine`), not the isolated test session, so a UI test that reaches a tool which
       saves, or looks for an installed program, touches the real config folder and finds what
       this computer has. Build it from a session kept in a temp folder with
       `engines.only_configured`, as `engine::testing::session()` does
       — claimed: Plastic-time, branch bugfix/r2.9-isolate-demo-engine-session
+- [x] Reject oversized conversation saves, including the recovery-path notice, before creating
+      a recovery copy, so retrying a rejected save does not fill the project with copies
+      — claimed: Afloat16, branch bugfix/r2.9-check-size-before-recovery-20261129
 - [x] A start or rebuild dialog taller than the window could not scroll, so its choices or buttons
       were covered on a 1366 x 768 screen (#2470). The shared modal scrolls inside the window, so
       every choice and button stays reachable
@@ -2264,6 +2292,12 @@ Gaps found while using the app for real projects.
 - [x] A Traditional Chinese README (`README.zh-hant.md`) translated from `README.md` and linked
       from the language switcher in every README
       — claimed: monarchsofchaos004-gif, branch docs/readme-zh-hant; PR #926
+- [x] Choice tiles in a row keep every title on one line and the same height as their neighbours
+      (the start-fresh tile wrapped to two lines beside one-line tiles), in every language
+      (claimed: ghzgod, branch bugfix/r2.9-sibling-tiles-one-line)
+- [x] Every control (button, switch, drop-down, field, chip, link) is one height and one font, and
+      Settings rows line their title up with the control's middle; checked in both modes and German
+      (claimed: ghzgod, branch bugfix/r2.9-one-control-size)
 - [x] macOS: an Edit menu (Undo, Cut, Copy, Paste, Select All). The keys work in text boxes, but
       the system's Edit items need the text box to answer them, so they'd show greyed out today
       — claimed: rmsff, branch feature/r2.9-edit-menu; PR #2245
@@ -4000,6 +4034,8 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-gguf-duplicate-identities-20261111
 - [x] Calculate GGUF quantized tensor byte ranges from their block layout and diagnose invalid row widths.
       — claimed: Afloat16, branch bugfix/r3.12-gguf-quantized-extents-20261110
+- [x] Recognize GGUF TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0, Q2_0 and F8_E4M3 weights, their file-type hints and exact payload extents.
+      — claimed: Afloat16, branch feature/r3.12-gguf-current-weight-types ([#2360](https://github.com/storytold/craft-anything/issues/2360))
 
 - [x] Require complete sBPF symbol records and their declared string-table links before reporting symbol identities.
       — claimed: Afloat16, branch bugfix/r3.12-sbpf-symbol-framing-20261110
@@ -4077,6 +4113,9 @@ Owner: open · Status: in progress
       — claimed: FredApps, branch refactor/target-kind-craft-sniff
 - [x] Decode Swift `MS`/`WS`/`…TS` protocol self-conformance symbols: `_$ss5ErrorMS` reads `protocol self-conformance descriptor for Swift.Error`, `_$ss5ErrorWS` reads `protocol self-conformance witness table for Swift.Error`, and `_$ss5ErrorP5_codeSivgTS` reads `protocol self-conformance witness for Swift.Error._code.getter : Swift.Int`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-self-conformance
+- [x] Associated type paths (`A.Element.Iterator`, `A.Content.ID`, ...) decoded from multi-name
+      `QZ`/`QY` forms (and `qx`/`QX`/`Qa`), including nested-depth generic parameters.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-assoc-type-unsupported
 - [x] Swift local declarations decode: `L_` reads as a numbered local declaration (`f #1 … in main`), `Ll` as an anonymous file-discriminated one (`main.(in f)`), and `Le` as a related declaration (`related decl 'e' for …`).
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-local-decls
 - [x] Decode protocol conformance descriptors whose generic requirements were left as a signature node, and function-typed property descriptors whose empty label-list marker shifted the name, so symbols such as `_$s11TabularData6ColumnVyxGSQAASQRzlMc` now read like `swift-demangle`.

@@ -353,6 +353,30 @@ impl Session {
         self.project_evidence_root = None;
     }
 
+    /// Detach any open project and clear its loaded ledger, open questions, open targets and cached
+    /// investigation state so subsequent session work starts clean and old targets' annotations
+    /// cannot be saved into a new project.
+    pub fn close_project(&mut self) {
+        self.project = None;
+        self.clear_ledger();
+        self.targets.clear();
+        self.active = None;
+        crate::tools::investigation_tools::cache(self, crate::tools::investigation_tools::Investigation::default());
+    }
+
+    /// Detach the open project when it is a build workspace's `investigation.cany` store,
+    /// leaving standalone `.cany` projects untouched (#2341). Returns `true` if detached.
+    pub fn detach_workspace_investigation(&mut self) -> bool {
+        let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else {
+            return false;
+        };
+        if !crate::workspace::is_workspace_investigation(&root) {
+            return false;
+        }
+        self.close_project();
+        true
+    }
+
     // ---- unknowns ----
 
     pub fn unknowns(&self) -> impl Iterator<Item = &Unknown> {
@@ -518,6 +542,72 @@ mod tests {
         session.open_project(empty).unwrap();
         assert!(ledger_ids(&session).is_empty(), "a new project starts without evidence");
         assert_eq!(session.unknowns().count(), 0, "and without open questions");
+    }
+
+    /// #2341: detaching a build workspace's `investigation.cany` clears its loaded ledger,
+    /// unknowns, open targets/selection and cached investigation state so a later shared
+    /// investigation starts clean (and cannot receive the build target's annotations), while
+    /// standalone `.cany` projects (even one named `investigation.cany` without a sibling
+    /// `craft.json`) remain attached with their targets intact.
+    #[test]
+    fn detaching_a_workspace_investigation_clears_state_and_leaves_standalone_projects() {
+        use crate::workspace::{TargetRef, Workspace};
+
+        let dir = crate::testing::temp_dir();
+        let ws = Workspace::create(&dir.join("projects"), "AppA", "Build app A", TargetRef::None).unwrap();
+        let inv = Project::create(&ws.investigation_dir(), "AppA", Purpose::default()).unwrap();
+        let ev_a = evidence("from-build-a");
+        let q_a = Unknown::new("Build A question", "native", Severity::Medium);
+        let target_a = Target::from_bytes(dir.join("build-a.bin"), "build-a.bin".into(), b"\x7fELF\x02\x01".to_vec());
+        inv.store_evidence(&ev_a).unwrap();
+        inv.store_unknown(&q_a).unwrap();
+
+        let mut session = Session::isolated(&dir.join("cfg"));
+        session.open_project(inv.clone()).unwrap();
+        session.add_target(target_a.clone());
+        session.active_mut().unwrap().annotations.comments.insert(0x1000, "from build A".into());
+        session.save_annotations().unwrap();
+        let stale_inv = crate::tools::investigation_tools::Investigation { handoff: Some("Build A handoff".into()), ..Default::default() };
+        crate::tools::investigation_tools::cache(&mut session, stale_inv);
+
+        assert!(session.detach_workspace_investigation(), "build workspace investigation is detached");
+        assert!(session.project.is_none());
+        assert!(ledger_ids(&session).is_empty());
+        assert_eq!(session.unknowns().count(), 0);
+        assert_eq!(session.targets().count(), 0, "build targets are closed on detach");
+        assert!(session.active_id().is_none(), "active target selection is cleared on detach");
+        assert!(session.shared_targets().is_empty(), "build targets are not handed to a new chat");
+        assert!(crate::tools::investigation_tools::cached(&session).handoff.is_none(), "cached investigation state is cleared");
+
+        // Creating a shared project afterwards must not copy build A's evidence, unknowns, handoff
+        // or target annotations into the new `session-*.cany`.
+        let shared = session.ensure_shared_project().unwrap();
+        assert_ne!(shared, ws.investigation_dir());
+        assert!(shared.starts_with(dir.join("cfg").join("investigations")));
+        session.save_annotations().unwrap();
+        let new_project = Project::open(&shared).unwrap();
+        assert!(new_project.load_annotations(&target_a.sha256).is_err(), "build target's annotations must not be saved into the new session project");
+        assert_eq!(
+            inv.load_annotations(&target_a.sha256).unwrap().comments.get(&0x1000).map(String::as_str),
+            Some("from build A"),
+            "build A's own annotations stay intact"
+        );
+        let loaded = crate::tools::investigation_tools::load(&session);
+        assert!(loaded.handoff.is_none(), "new shared investigation starts clean");
+        assert!(ledger_ids(&session).is_empty());
+        assert_eq!(session.unknowns().count(), 0);
+
+        // Standalone `.cany` projects — including one beside `craft.json` with a different name
+        // and one named `investigation.cany` without `craft.json` — stay open with their targets.
+        for path in [dir.join("standalone.cany"), ws.root.join("other.cany"), dir.join("not-a-workspace").join("investigation.cany")] {
+            let p = Project::create(&path, "Standalone", Purpose::Education).unwrap();
+            session.open_project(p).unwrap();
+            let tid = session.add_target(target_a.clone());
+            assert!(!session.detach_workspace_investigation(), "standalone {} stays attached", path.display());
+            assert_eq!(session.project.as_ref().map(|p| &p.root), Some(&path));
+            assert_eq!(session.targets().count(), 1, "standalone {} keeps its target", path.display());
+            assert_eq!(session.active_id(), Some(&tid), "standalone {} keeps its active target", path.display());
+        }
     }
 
     /// A project switch must close the first project's open targets: a report for the new project

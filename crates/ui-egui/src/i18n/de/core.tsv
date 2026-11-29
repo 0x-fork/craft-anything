@@ -756,7 +756,7 @@ Nothing open yet	Noch nichts geöffnet
 Nothing selected	Nichts ausgewählt
 Nothing to show	Nichts anzuzeigen
 Nothing uses it until it's on again; it keeps its key.	Nichts nutzt es, bis es wieder an ist; der Schlüssel bleibt erhalten.
-Nothing — start fresh	Nichts: von vorn anfangen
+Start fresh	Von vorn anfangen
 Now	Jetzt
 Now: {what} ({time})	Jetzt: {what} ({time})
 Objective-C classes	Objective-C-Klassen
@@ -1035,7 +1035,6 @@ Show the folder	Den Ordner zeigen
 Show the ones that are met	Die erfüllten zeigen
 Show the sidebar	Die Seitenleiste zeigen
 Show the welcome again	Die Begrüßung noch einmal zeigen
-Showing	Angezeigt
 Sign in and add the Unity Editor	Melde dich an und füge den Unity Editor hinzu
 Sign in and install Unreal Engine	Melde dich an und installiere Unreal Engine
 Simple	Einfach
@@ -1411,7 +1410,7 @@ your files there are the app, edited in place	deine Dateien dort sind die App, d
 {}: {state}	{}: {state}
 {}h {:02}m	{}h {:02}m
 {}m {:02}s	{}m {:02}s
-— use the filter to find the rest.	— Nutze den Filter, um den Rest zu finden.
+Showing {n}. Use the filter to find the rest.	{n} angezeigt. Nutze den Filter, um den Rest zu finden.
 … {n} more	… {n} weitere
 … {n} older	… {n} ältere
 … {} more	… {} weitere
@@ -1524,6 +1523,19 @@ Gemini API	Gemini-API
 Coding agent	Coding-Agent
 Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Noch nichts gefunden. Wir suchen nach API-Schlüsseln, lokalen Modellservern (llama.cpp, LM Studio) und Agent-Apps, die Sie schon haben. Ein Server auf einem anderen Port oder Computer lässt sich im Tab Eigener Endpunkt hinzufügen.
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	Einen Claude-, ChatGPT- oder OpenRouter-Schlüssel, ein lokales Modell (llama.cpp, LM Studio) oder einen Agenten, den Sie schon nutzen, können Sie später unter Einstellungen → KI hinzufügen. Ein Server per Adresse gehört in den Tab Eigener Endpunkt.
+Checkpoint	Checkpoint
+Workflow	Workflow
+ComfyUI address	ComfyUI-Adresse
+ComfyUI workflow	ComfyUI-Workflow
+e.g. http://192.168.1.20:8188	z. B. http://192.168.1.20:8188
+API-format workflow JSON, optional	Workflow-JSON im API-Format, optional
+on your server	auf Ihrem Server
+No key needed; pictures are made on your server.	Kein Schlüssel nötig; die Bilder entstehen auf Ihrem Server.
+Test ComfyUI	ComfyUI testen
+Looking for checkpoints…	Suche Checkpoints…
+{n} checkpoints found	{n} Checkpoints gefunden
+1 checkpoint found	1 Checkpoint gefunden
+Needs a ComfyUI address and checkpoint in Settings → Builds. Until then the game is built without them.	Braucht eine ComfyUI-Adresse und einen Checkpoint unter Einstellungen → Builds. Bis dahin wird das Spiel ohne sie gebaut.
 Forget a website sign-in	Anmeldung bei einer Website vergessen
 Sign in to a website	Bei einer Website anmelden
 Some shared files could not be hard-linked and were copied instead ({size}).	Einige geteilte Dateien konnten nicht hart verlinkt werden und wurden kopiert ({size}).

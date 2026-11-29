@@ -71,6 +71,11 @@ fn wait(h: &mut Harness<'static, CraftApp>, done: impl Fn(&CraftApp) -> bool) ->
     false
 }
 
+/// Wait for the conversation read that opening or starting a project dispatches.
+fn wait_for_user(h: &mut Harness<'static, CraftApp>, text: &str) -> bool {
+    wait(h, |app| app.state.feed.iter().any(|item| matches!(item, craft_anything_ui_egui::state::FeedItem::User(user) if user.text() == text)))
+}
+
 /// First run goes from the welcome to the AI step, with the window controls there throughout.
 #[test]
 fn first_run_walks_through_four_screens() {
@@ -113,11 +118,15 @@ fn first_run_ai_step_can_add_a_server_by_its_address() {
     h.get_by_label("I'm new to this").click();
     h.run_steps(3);
     assert_eq!(h.state().state.first_run, FirstRunStep::Brain);
-    assert!(h.query_by_label("Server address").is_none(), "the form waits on its own tab");
+    // The shared form is inline, with all of its former controls still available.
+    for label in ["Look again", "Service", "Server address", "AI name", "Model", "Test"] {
+        h.get_by_label(label);
+    }
     h.get_by_label("Custom endpoint").click();
     h.run_steps(3);
-    let _ = h.get_by_label("Server address");
-    let _ = h.get_by_label("AI name");
+    for label in ["Service", "Server address", "Model", "Test"] {
+        h.get_by_label(label);
+    }
     // The demo already has an AI, so "we didn't find one" isn't said.
     assert!(h.query_by_label("We didn't find an AI on this computer yet").is_none());
 }
@@ -252,6 +261,30 @@ fn turning_on_generated_assets_without_a_fal_key_asks_for_one() {
     h.get_by_label("Generate custom pictures and models").click();
     h.run_steps(3);
     assert!(h.state().state.make.generate_assets && h.state().state.modal.is_none());
+    // ComfyUI chosen but with no checkpoint: Settings → Builds opens, not the fal.ai key.
+    h.get_by_label("Generate custom pictures and models").click();
+    h.run_steps(2);
+    {
+        let a = &mut h.state_mut().settings.assets;
+        a.image_model = Some(craft_anything_engines::assets::comfyui::ID.into());
+        a.comfyui.address = "http://127.0.0.1:9".into();
+    }
+    h.state_mut().asset_keys = Some(fal_key(false));
+    h.get_by_label("Generate custom pictures and models").click();
+    h.run_steps(3);
+    assert!(h.state().state.modal.is_none(), "a fal.ai key wouldn't fill in ComfyUI");
+    assert!(h.state().state.settings_open && h.state().state.settings_tab == craft_anything_ui_egui::state::SettingsTab::Builds);
+    h.get_by_label("Needs a ComfyUI address and checkpoint in Settings → Builds. Until then the game is built without them.");
+    h.state_mut().state.settings_open = false;
+    // No key, but a ComfyUI server makes the pictures: nothing is asked, and the note says so.
+    h.get_by_label("Generate custom pictures and models").click();
+    h.run_steps(2);
+    h.state_mut().settings.assets.comfyui.checkpoint = "a.safetensors".into();
+    h.get_by_label("Generate custom pictures and models").click();
+    h.run_steps(3);
+    assert!(h.state().state.make.generate_assets && h.state().state.modal.is_none(), "a ComfyUI server needs no key");
+    h.get_by_label("No key needed; pictures are made on your server.");
+    assert!(h.query_by_label_contains("Needs a fal.ai key").is_none());
 }
 
 #[test]
@@ -667,25 +700,34 @@ fn a_projects_conversation_and_place_come_back_after_a_restart() {
     let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
 
     // One session: a conversation on the project, then the app closes.
-    let mut first = demo::app(demo::engine(Mode::Beginner, true));
-    first.open_workspace(ws.clone());
-    first.state.feed.push(FeedItem::User(UserItem::Text("Make it faster".into())));
-    first.state.feed.push(FeedItem::Agent { text: "Done: the snake moves faster now.".into(), streaming: true });
+    let opening = ws.clone();
+    let mut first = harness(move || {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.open_workspace(opening);
+        app
+    });
+    assert!(wait_for_user(&mut first, "A snake game"), "the original conversation is loaded before editing it");
+    first.state_mut().state.feed.push(FeedItem::User(UserItem::Text("Make it faster".into())));
+    first.state_mut().state.feed.push(FeedItem::Agent { text: "Done: the snake moves faster now.".into(), streaming: true });
     // A run keeps the feed in the project folder (here, as one would have).
-    let root = first.workspace.as_ref().unwrap().root.clone();
+    let root = first.state().workspace.as_ref().unwrap().root.clone();
     let mut saved = craft_anything_ai::rebuild::feed::load_for_write(&ws);
     saved.clear();
-    saved.extend(first.state.feed.clone());
+    saved.extend(first.state().state.feed.clone());
     craft_anything_ai::rebuild::feed::save(&root, &mut saved).unwrap();
     let mut storage = Mem(Default::default());
-    eframe::App::save(&mut first, &mut storage);
+    eframe::App::save(first.state_mut(), &mut storage);
 
     // The next start reopens that project with everything in it.
-    let mut next = demo::app(demo::engine(Mode::Beginner, true));
-    next.load_prefs(Some(&storage));
-    assert_eq!(next.state.screen, Screen::Project);
-    assert_eq!(next.workspace.as_ref().map(|w| w.manifest.name.as_str()), Some("Snake"));
-    let feed = &next.state.feed;
+    let mut next = harness(move || {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.load_prefs(Some(&storage));
+        app
+    });
+    assert!(wait_for_user(&mut next, "Make it faster"), "the reopened conversation is loaded");
+    assert_eq!(next.state().state.screen, Screen::Project);
+    assert_eq!(next.state().workspace.as_ref().map(|w| w.manifest.name.as_str()), Some("Snake"));
+    let feed = &next.state().state.feed;
     assert!(feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text() == "Make it faster")), "{feed:?}");
     assert!(
         feed.iter().any(|f| matches!(f, FeedItem::Agent { text, streaming: false } if text.starts_with("Done:"))),
@@ -938,7 +980,7 @@ fn pictures_of_the_original_go_with_the_draft_then_into_the_project() {
 
     let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
     h.run_steps(3);
-    // "Nothing — start fresh" is picked: the request box offers pictures (not for websites).
+    // "Start fresh" is picked: the request box offers pictures (not for websites).
     h.get_by_label("Add pictures of the original (optional: screenshots help it look right)");
     h.state_mut().add_pictures(vec![pic.clone(), notes, pic.clone()]);
     // Their sizes are checked on a worker first (#720).
@@ -1364,7 +1406,7 @@ fn website_choice_stays_picked_while_the_address_is_empty() {
         // A website is looked at as a visitor sees it, or read in Deep mode: asked.
         h.get_by_label("How closely may Craft Anything look at it?");
     }
-    h.get_by_label("Nothing — start fresh").click();
+    h.get_by_label("Start fresh").click();
     h.run_steps(3);
     assert!(!h.state().state.make.editing_url);
     // Nothing to look at: the choice stays in view, dimmed, and says when it applies.
@@ -1445,7 +1487,7 @@ fn a_website_is_signed_in_to_from_make() {
     h.state_mut().state.make.url.clear();
     h.run_steps(2);
     h.get_by_label("Stop waiting");
-    h.get_by_label("Nothing — start fresh").click();
+    h.get_by_label("Start fresh").click();
     h.run_steps(2);
     h.get_by_label("Stop waiting");
     assert!(h.query_by_label("Sign in to this site").is_none());
@@ -1590,7 +1632,7 @@ fn simple_and_advanced_use_the_same_text_sizes() {
     // Larger text is zoom's job now, and the Mode row says how.
     h.state_mut().state.settings_open = true;
     h.run_steps(3);
-    h.get_by_label("Text bigger or smaller: Ctrl/⌘ + and Ctrl/⌘ −. Ctrl/⌘ 0 resets it.");
+    h.get_by_label_contains("Text bigger or smaller: Ctrl/⌘ + and Ctrl/⌘ −. Ctrl/⌘ 0 resets it.");
 }
 
 #[test]
@@ -1670,7 +1712,7 @@ fn asking_without_ai_runs_the_built_in_engines() {
         a
     });
     h.run_steps(3);
-    h.state_mut().send("What does this program do?");
+    h.state_mut().send("What does this program do?", true);
     // A first-look tool always exists (core_session_show at worst); its answer and the call to
     // action arrive without blocking the UI.
     assert!(wait(&mut h, |a| a.state.chat.iter().any(|i| matches!(i, ChatItem::AddBrain))));
@@ -1704,7 +1746,7 @@ fn asking_an_ai_that_is_turned_off_says_so_instead_of_looking_alone() {
         a
     });
     h.run_steps(3);
-    h.state_mut().send("What does this program do?");
+    h.state_mut().send("What does this program do?", true);
     h.run_steps(6);
     let (said, add) = {
         let chat = &h.state().state.chat;
@@ -2682,6 +2724,113 @@ fn zoom_stays_between_half_and_double() {
     assert_eq!(craft_anything_ui_egui::bounded_zoom(f32::NAN), 1.0);
 }
 
+#[test]
+fn saved_ui_scale_and_keyboard_reset_do_not_change_native_display_scale() {
+    // Physical 760×520 at a native 150%. The app independently loads a saved 150%.
+    let size = egui::vec2(760.0, 520.0) / 1.5;
+    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        let mut app = demo::app(demo::engine(Mode::Beginner, false));
+        app.settings.ui_scale = Some(1.5);
+        app.state.first_run = FirstRunStep::Brain;
+        app
+    });
+    h.run_steps(4);
+    assert_eq!(h.ctx.zoom_factor(), 1.5);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25);
+    let viewport = h.ctx.content_rect();
+    let back = h.get_by_label("Back").rect();
+    let next = h.get_by_label("Continue").rect();
+    assert!(viewport.contains_rect(back) && viewport.contains_rect(next));
+    assert!(back.right() < next.left(), "fixed navigation fits at the combined scale");
+
+    // A context zoom change is not run over on every frame by the saved preference.
+    h.ctx.set_zoom_factor(1.4);
+    h.run_steps(3);
+    assert_eq!(h.ctx.zoom_factor(), 1.4);
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+    h.run_steps(3);
+    assert_eq!(h.ctx.zoom_factor(), 1.0);
+    assert_eq!(h.ctx.pixels_per_point(), 1.5);
+    assert_eq!(h.state().settings.ui_scale, Some(1.0));
+}
+
+#[test]
+fn ui_scale_settings_have_a_keyboard_reachable_reset() {
+    use egui_kittest::kittest::NodeT;
+
+    let size = egui::vec2(760.0, 520.0) / 1.5;
+    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.settings.ui_scale = Some(1.5);
+        app.state.settings_open = true;
+        app.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::General;
+        app
+    });
+    h.run_steps(4);
+    assert_eq!(h.ctx.zoom_factor(), 1.5);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25);
+    h.query_all_by_role(egui::accesskit::Role::Slider)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("UI scale"))
+        .expect("named scale slider")
+        .scroll_to_me();
+    h.run_steps(3);
+    h.query_all_by_role(egui::accesskit::Role::Slider)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("UI scale"))
+        .expect("named scale slider")
+        .focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::ArrowLeft);
+    h.run_steps(3);
+    assert_eq!(h.state().settings.ui_scale, Some(1.4));
+    assert_eq!(h.ctx.zoom_factor(), 1.4);
+
+    h.query_all_by_role(egui::accesskit::Role::Slider)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("UI scale"))
+        .expect("named scale slider")
+        .focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(3);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25);
+
+    h.get_by_label("UI scale percentage").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("UI scale percentage").focus();
+    h.run_steps(2);
+    let input = h.get_by_label("UI scale percentage");
+    assert!(input.is_focused(), "the actual percentage editor keeps its name after entering edit mode");
+    assert!(h.ctx.content_rect().contains_rect(input.rect()), "the named value fits at the narrow combined scale");
+    assert!(
+        h.query_all_by_role(egui::accesskit::Role::Slider).any(|node| node.accesskit_node().label().as_deref() == Some("UI scale")),
+        "the track keeps its name while its percentage is edited"
+    );
+    input.type_text("143");
+    h.run_steps(3);
+    assert_eq!(h.state().settings.ui_scale, Some(1.4), "typing a percentage retains ten-point stepping");
+    assert_eq!(h.ctx.zoom_factor(), 1.4);
+    assert!(h.get_by_label("UI scale percentage").is_focused());
+
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(3);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25, "step up returns to 150% while keeping the 150% native display scale");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.query_by_label("UI scale percentage").is_some(), "the value has the same name after editing");
+
+    h.get_by_label("Reset UI scale").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("Reset UI scale").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.ctx.zoom_factor(), 1.0);
+    assert_eq!(h.ctx.pixels_per_point(), 1.5);
+    assert_eq!(h.state().settings.ui_scale, Some(1.0));
+}
+
 /// macOS keeps its own window buttons beside the title bar, and they don't zoom, so the bar
 /// doesn't either: at 50%, 100% and 150% its controls keep their size and place on screen (zoomed
 /// points times the zoom), while the body below does zoom.
@@ -2772,8 +2921,9 @@ fn settings_window_tabs_draw() {
     assert_eq!(h.state().settings.theme, "system");
 
     // At the same window size, the same tab keeps its content bounds with and without scrolling.
+    // 800 tall: the Safety tab's rows are control height and fill 700 without the extra tools.
     let content_bounds = |overflow: bool| {
-        let mut h = harness_sized(egui::vec2(1000.0, 700.0), move || {
+        let mut h = harness_sized(egui::vec2(1000.0, 800.0), move || {
             let mut a = demo::app(demo::engine(Mode::Beginner, true));
             a.state.settings_open = true;
             a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Safety;
@@ -2951,7 +3101,7 @@ fn a_check_shows_the_claims_that_dont_hold_and_the_rest_on_request() {
     });
     h.run_steps(3);
     h.get_by_label("2 of 3 requirements met");
-    h.get_by_label("/about doesn't scroll sideways at 390 px — it's 412 px wide");
+    h.get_by_label("/about doesn't scroll sideways at 390 px: it's 412 px wide");
     assert!(h.query_by_label("The start page loads every file it asks for").is_none(), "the ones that hold wait behind a click");
     h.get_by_label("Show the ones that are met").click();
     h.run_steps(3);
@@ -2989,6 +3139,7 @@ fn a_note_waiting_for_the_builder_can_be_taken_back_into_the_prompt_box() {
     h.run_steps(2);
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
+    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
     h.run_steps(2);
     // Waiting notes only join the saved conversation once the builder reads them.
     for note in ["Make them blue", "And sortable"] {
@@ -3031,6 +3182,7 @@ fn a_failed_run_shows_what_it_used_beside_try_again() {
     h.run_steps(2);
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
+    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
     h.run_steps(2);
     let turn = |cost_usd| {
         RunEvent::Agent(AgentEvent::TurnDone {
@@ -3088,6 +3240,7 @@ fn up_in_the_prompt_box_takes_back_the_last_waiting_note() {
     h.run_steps(2);
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
+    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
     h.run_steps(2);
     for note in ["Make them blue", "And sortable"] {
         h.state_mut().state.project_input = note.into();
@@ -3126,6 +3279,7 @@ fn up_and_down_in_the_prompt_box_go_through_earlier_prompts() {
     let mut h = harness(move || stand_in_app(dir, &runs));
     h.run_steps(2);
     h.state_mut().open_workspace(a);
+    assert!(wait_for_user(&mut h, "A notes app"), "the conversation is loaded before editing its presentation");
     h.run_steps(2);
     let user = |t: &str| FeedItem::User(UserItem::Text(t.into()));
     h.state_mut().state.feed = vec![user("A notes app"), user("Make it blue\n(1 picture attached)"), user("Make it blue"), user("First line\nSecond line")];
@@ -3215,6 +3369,7 @@ fn the_prompt_box_is_laid_out_with_its_new_height_in_the_frame_it_grows() {
     let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
     h.run_steps(2);
     h.state_mut().open_workspace(a);
+    assert!(wait_for_user(&mut h, "A notes app"), "the conversation is loaded before editing its presentation");
     h.run_steps(3);
     let field = |h: &Harness<'static, CraftApp>| h.get_by_label("Ask for a change").rect();
     let bottom = |h: &Harness<'static, CraftApp>| field(h).bottom();
@@ -3306,6 +3461,7 @@ fn nothing_blinks_over_the_text_while_typing() {
     let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
     h.run_steps(2);
     h.state_mut().open_workspace(a);
+    assert!(wait_for_user(&mut h, "A notes app"), "the conversation is loaded before editing its presentation");
     h.run_steps(3);
     h.get_by_label("Ask for a change").focus();
     h.run_steps(2);
@@ -3360,7 +3516,7 @@ fn builds_past_the_limit_wait_their_turn_on_screen() {
     let shows = |app: &CraftApp, text: &str| app.state.feed.iter().any(|f| matches!(f, FeedItem::Step { text: t, .. } if t == text));
     assert!(!shows(h.state(), "Writing the tag list"));
     h.state_mut().open_workspace(a.clone());
-    assert!(shows(h.state(), "Writing the tag list"), "opening a building project shows its own feed");
+    assert!(wait(&mut h, |app| shows(app, "Writing the tag list")), "opening a building project shows its own feed");
 
     // Alpha finishes: Beta starts in its place.
     assert!(runs.finish(&a.root));
@@ -3372,8 +3528,7 @@ fn builds_past_the_limit_wait_their_turn_on_screen() {
     assert!(h.query_by_label("Waiting for another build to finish: this one starts next.").is_none());
     h.state_mut().pause();
     assert!(runs.finish(&b.root));
-    h.run_steps(2);
-    assert!(!h.state().busy());
+    assert!(wait(&mut h, |app| !app.busy()), "the run and Beta's conversation read have finished");
 }
 
 #[test]
@@ -3567,6 +3722,7 @@ fn a_running_build_says_what_it_is_on_and_opens_up_into_its_activity() {
     h.run_steps(2);
     h.state_mut().open_workspace(ws.clone());
     h.state_mut().continue_build();
+    assert!(wait_for_user(&mut h, "A notes app"), "the running conversation is loaded");
     h.run_steps(2);
     let tool = |id: &str, name: &str, input: serde_json::Value| RunEvent::Agent(AgentEvent::ToolStarted { call_id: id.into(), tool: name.into(), input });
     assert!(runs.send(&ws.root, RunEvent::Step { step: Step::Build, text: "Building the first version…".into() }));
@@ -3629,6 +3785,7 @@ fn the_build_details_box_keeps_its_height_wraps_and_opens_in_its_own_window() {
     h.run_steps(2);
     h.state_mut().open_workspace(ws.clone());
     h.state_mut().continue_build();
+    assert!(wait_for_user(&mut h, "A notes app"), "the running conversation is loaded");
     h.run_steps(2);
     // A feed taller than the window, and more lines than the box shows.
     let said: String = (0..60).map(|i| format!("Paragraph {i} of what the builder said.\n\n")).collect();
@@ -3707,6 +3864,7 @@ fn a_long_waiting_note_leaves_the_live_activity_and_prompt_visible() {
     let mut h = harness_sized(size, move || stand_in_app(dir, &r));
     h.state_mut().open_workspace(ws.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
+    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
     assert!(runs.send(&ws.root, RunEvent::Step { step: Step::Build, text: "Building the first version…".into() }));
     assert!(runs.send(
         &ws.root,
@@ -3764,17 +3922,24 @@ fn a_build_that_stopped_part_way_offers_to_continue() {
     h.state_mut().refresh_projects();
     assert!(wait(&mut h, |app| app.projects.len() == 2), "both projects listed");
     h.state_mut().open_workspace(paused.clone());
+    assert!(wait_for_user(&mut h, "A notes app"), "the paused conversation is loaded");
     h.run_steps(3);
     // In the feed, and on the project's status pill.
     assert!(h.query_all_by_label("Paused").count() >= 1);
     // #210: "enough now". It's kept as it is and stops offering to carry on.
     h.get_by_label("It's done").click();
-    assert!(wait(&mut h, |app| app.workspace.as_ref().is_some_and(|w| w.manifest.status == Status::Ready)), "called done");
+    assert!(
+        wait(&mut h, |app| app.workspace.as_ref().is_some_and(|w| w.manifest.status == Status::Ready)
+            && app.state.feed.iter().any(|item| matches!(item, craft_anything_ui_egui::state::FeedItem::Step { text, .. }
+            if text == craft_anything_engine::tools::project_tools::CALLED_DONE))),
+        "called done and its saved conversation is loaded"
+    );
     h.run_steps(3);
     assert_eq!(Workspace::open(&paused.root).unwrap().manifest.status, Status::Ready);
     assert!(h.query_by_label("Continue").is_none(), "nothing left to carry on");
     h.get_by_label(craft_anything_engine::tools::project_tools::CALLED_DONE);
     h.state_mut().open_workspace(cut.clone());
+    assert!(wait_for_user(&mut h, "A timer app"), "the interrupted conversation is loaded");
     h.run_steps(3);
     h.get_by_label("Beta, Interrupted");
     h.get_by_label("This build stopped part-way");
@@ -4367,17 +4532,21 @@ fn ai_discovery_controls_have_even_spacing() {
             [providers, harnesses, custom].iter().all(|tab| !tab.intersects(detect)),
             "controls overlap at {width}: {providers:?}, {harnesses:?}, {custom:?}, {detect:?}"
         );
-        let tab_gap = harnesses.left() - providers.right();
-        let custom_gap = custom.left() - harnesses.right();
-        assert!(tab_gap > 0.0 && (tab_gap - custom_gap).abs() <= 1.0, "tab spacing differs at {width}: {tab_gap} vs {custom_gap}");
+        // The tabs are one segmented switch: its segments meet, and Detect follows the whole switch.
+        let seams = [harnesses.left() - providers.right(), custom.left() - harnesses.right()];
+        assert!(seams.iter().all(|gap| gap.abs() <= 0.5), "the switch's segments part at {width}: {seams:?}");
         if detect.top() < custom.bottom() {
-            // Detect fits on the tabs' row: the same gap after the last tab.
+            // Detect fits on the switch's row: a visible gap after it, centred on it.
             let action_gap = detect.left() - custom.right();
             assert!(action_gap > 0.0, "controls need a visible gap at {width}");
-            assert!((tab_gap - action_gap).abs() <= 1.0, "spacing differs at {width}: {tab_gap} vs {action_gap}");
+            assert!((detect.center().y - custom.center().y).abs() <= 0.5, "Detect {detect:?} is off the switch's middle {custom:?}");
         } else {
             // It wraps with them: the next row starts where the tabs do.
-            assert!((detect.left() - providers.left()).abs() <= 0.5, "Detect wrapped to {detect:?}, tabs start at {providers:?}");
+            // The switch sits in a tray a few points in from its row.
+            assert!(
+                (detect.left() - providers.left()).abs() <= craft_anything_ui_egui::theme::space::XS + 0.5,
+                "Detect wrapped to {detect:?}, tabs start at {providers:?}"
+            );
         }
         h.get_by_label(&format!("Harnesses ({count})")).click();
         h.run_steps(2);
@@ -4866,10 +5035,10 @@ fn a_long_status_note_in_the_work_rows_stays_in_the_window() {
 fn the_switches_under_the_prompt_box_never_overlap() {
     let d = tempfile::tempdir().unwrap();
     let ws = craft_anything_engine::workspace::Workspace::create(d.path(), "Notes", "A notes app", craft_anything_engine::workspace::TargetRef::None).unwrap();
-    for width in [1600.0, 1000.0, 700.0, 560.0] {
+    for (mode, width) in [(Mode::Experienced, 1600.0), (Mode::Beginner, 1600.0), (Mode::Beginner, 1000.0), (Mode::Beginner, 700.0), (Mode::Beginner, 560.0)] {
         let ws = ws.clone();
         let mut h = harness_sized(egui::vec2(width, 800.0), move || {
-            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            let mut a = demo::app(demo::engine(mode, true));
             a.workspace = Some(ws);
             a.state.screen = Screen::Project;
             a
@@ -4877,9 +5046,15 @@ fn the_switches_under_the_prompt_box_never_overlap() {
         h.run_steps(3);
         let sending = h.get_by_label("Just ask").rect();
         let (asking, title) = (h.get_by_label("Ask me").rect(), h.get_by_label("Builder's questions:").rect());
-        let hint = h.get_by_label("or start with /btw to just ask").rect();
         assert!(!sending.intersects(title) && !sending.intersects(asking), "at {width}: {sending:?}, {title:?}, {asking:?}");
-        assert!(!hint.intersects(title) && !hint.intersects(asking), "at {width}: {hint:?}, {title:?}, {asking:?}");
+        // The /btw hint is always shown whole, never cut to "or start with /b…": beside the
+        // switches when it fits, else on a line of its own, where it may wrap but loses nothing.
+        let hint = h.get_by_label("or start with /btw to just ask").rect();
+        let font = egui::FontId::proportional(craft_anything_ui_egui::theme::SMALL);
+        let one_line = h.ctx.fonts_mut(|f| f.layout_no_wrap("or start with /btw to just ask".into(), font, egui::Color32::WHITE)).size();
+        assert!(hint.width() >= one_line.x - 0.5 || hint.height() >= 1.5 * one_line.y, "at {width} the hint is cut short: {hint:?}, whole {one_line:?}");
+        assert!(!hint.intersects(title) && !hint.intersects(asking) && !hint.intersects(sending), "at {width}: {hint:?}, {title:?}, {asking:?}");
+        assert!(hint.right() <= width, "at {width} the hint stays in the window: {hint:?}");
         assert!(title.left() >= 0.0 && asking.right() <= width, "at {width} they stay in the window: {title:?}, {asking:?}");
     }
 }
@@ -4903,8 +5078,12 @@ fn a_very_long_app_file_name_keeps_start_inside_the_window() {
 }
 
 fn ai_settings() -> egui_kittest::Harness<'static, CraftApp> {
-    let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+    ai_settings_in(Mode::Experienced)
+}
+
+fn ai_settings_in(mode: Mode) -> egui_kittest::Harness<'static, CraftApp> {
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(mode, true));
         a.state.settings_open = true;
         a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
         a.state.backend = Some("Claude".into());
@@ -4921,6 +5100,57 @@ fn an_ais_status_chip_is_level_with_the_header_button() {
     let chip = h.get_by_label("Chat AI").rect();
     let remove = h.get_by_label("Remove Claude").rect();
     assert!((chip.center().y - remove.center().y).abs() < 0.5, "chip {chip:?} vs button {remove:?}");
+}
+
+/// The "Chat AI" chip is as tall as the buttons beside it, and as tall as the "Use for chat" button it
+/// replaces, so a row doesn't shrink when its AI is picked; in both modes.
+#[test]
+fn an_ais_status_chip_is_as_tall_as_its_buttons() {
+    for mode in [Mode::Experienced, Mode::Beginner] {
+        let h = ai_settings_in(mode);
+        let chip = h.get_by_label("Chat AI").rect();
+        let button = h.get_all_by_label("Build with this").next().expect("a button in the chip's row").rect();
+        assert_eq!(chip.height(), button.height(), "{mode:?}: chip {chip:?} vs button {button:?}");
+        // The same row before the AI is picked shows Use for chat in the chip's place.
+        let mut before = harness(move || {
+            let mut a = demo::app(demo::engine(mode, true));
+            a.state.settings_open = true;
+            a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+            a.state.backend = None;
+            a
+        });
+        before.run_steps(3);
+        let used = before.get_all_by_label("Use for chat").next().expect("a chat action is available").rect();
+        assert_eq!(chip.height(), used.height(), "{mode:?}: chip {chip:?} vs Use {used:?}");
+    }
+}
+
+/// A key field and the Save on its row: other key fields have a Save of their own.
+fn key_field_and_save(h: &Harness<'static, CraftApp>, label: &str) -> (egui::Rect, egui::Rect) {
+    let field = h.get_by_label(label).rect();
+    let dy = |r: &egui::Rect| (r.center().y - field.center().y).abs();
+    let save = h.get_all_by_label("Save").map(|n| n.rect()).min_by(|a, b| dy(a).total_cmp(&dy(b))).expect("a Save button");
+    (field, save)
+}
+
+/// Remove sits on an AI's header row, above its buttons, so it never wraps onto a line of its own;
+/// the fal.ai key field is as tall as its Save button.
+#[test]
+fn remove_sits_by_the_name_and_the_key_field_matches_save() {
+    let h = ai_settings();
+    let (remove, first) = (h.get_by_label("Remove Claude").rect(), h.get_all_by_label("Build with this").next().expect("a button").rect());
+    assert!(remove.bottom() <= first.top(), "Remove {remove:?} is above the buttons {first:?}");
+    let (field, save) = key_field_and_save(&h, "fal.ai key");
+    assert!((field.top() - save.top()).abs() < 0.5 && (field.bottom() - save.bottom()).abs() < 0.5, "field {field:?} vs Save {save:?}");
+}
+
+/// The open AI's key field in Settings is a control tall, like the Save beside it.
+#[test]
+fn an_apis_key_field_matches_its_save() {
+    let h = ai_settings();
+    let name = h.state().state.backend.clone().expect("an AI is open");
+    let (field, save) = key_field_and_save(&h, &format!("{name} key"));
+    assert!((field.top() - save.top()).abs() < 0.5 && (field.bottom() - save.bottom()).abs() < 0.5, "field {field:?} vs Save {save:?}");
 }
 
 /// The row says what kind of AI it is in words.
@@ -5011,6 +5241,24 @@ fn an_unnamed_server_in_the_custom_form_can_be_tested() {
     h.get_all_by_label("Test").last().expect("the form Test button").click_accesskit();
     h.run_steps(2);
     assert!(h.state().server_form.test.is_some(), "a test started with no name");
+}
+
+/// First run's key card: the key field starts under the AI's name, not centred in the card, and
+/// ends where Connect does.
+#[test]
+fn first_run_key_field_lines_up_with_its_card() {
+    let mut h = harness_sized(egui::vec2(1100.0, 780.0), || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, false));
+        a.state.first_run = FirstRunStep::Brain;
+        a.detected = Some(demo::detected());
+        a.state.backend = Some("Claude Code".into());
+        a.backends.clear();
+        a
+    });
+    h.run_steps(3);
+    let (field, name, connect) = (h.get_by_label("OpenRouter key").rect(), h.get_by_label("OpenRouter").rect(), h.get_by_label("Connect").rect());
+    assert!((field.left() - name.left()).abs() < 1.0, "the field {field:?} starts under the name {name:?}");
+    assert!((field.right() - connect.right()).abs() < 1.0, "the field {field:?} ends where Connect {connect:?} does");
 }
 
 /// A key card lists the models its key offers once a key is pasted, and Connect uses the one chosen.
@@ -5108,6 +5356,97 @@ fn the_first_run_form_caption_is_left_aligned() {
     let service = h.get_by_label("Service").rect();
     assert!(caption.left() < service.left() - 40.0, "caption {caption:?} vs fields {service:?}");
     assert!((service.left() - field.left()).abs() < 0.5 && (service.right() - field.right()).abs() < 0.5);
+}
+
+/// A stand-in ComfyUI server: its version and card, and two checkpoints. Its address.
+fn comfy_server() -> String {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut s in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = if head.starts_with("GET /system_stats") {
+                r#"{"system":{"comfyui_version":"0.3.10"},"devices":[{"name":"cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync"}]}"#
+            } else {
+                r#"{"CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[["flux.safetensors","sdxl.safetensors"],{}]}}}}"#
+            };
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    url
+}
+
+/// A number box on Builds is as tall as the buttons, drop-downs and fields beside it, and every
+/// one of them is the same width, so the column lines up.
+#[test]
+fn a_number_box_is_a_control_tall_and_one_width() {
+    for mode in [Mode::Beginner, Mode::Experienced] {
+        let mut h = harness(move || {
+            let mut a = demo::app(demo::engine(mode, true));
+            a.state.settings_open = true;
+            a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Builds;
+            a
+        });
+        h.run_steps(3);
+        let boxes: Vec<egui::Rect> = h.query_all_by_role(egui::accesskit::Role::SpinButton).map(|n| n.rect()).collect();
+        assert!(boxes.len() >= 2, "{mode:?}: the Builds tab has number boxes");
+        let control = craft_anything_ui_egui::theme::ControlSize::Medium.height();
+        for b in &boxes {
+            assert_eq!(b.height(), control, "{mode:?}: number box {b:?} vs a control {control}");
+            assert_eq!(b.width(), boxes[0].width(), "{mode:?}: number box {b:?} vs {:?}", boxes[0]);
+        }
+    }
+}
+
+/// Choosing ComfyUI for pictures shows its address, checkpoint and workflow, lined up with each
+/// other, and connects only when Test is pressed, which then lists the server's checkpoints.
+#[test]
+fn picking_comfyui_shows_its_settings_lined_up_and_tests_the_server() {
+    let url = comfy_server();
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.state.settings_open = true;
+        a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Builds;
+        a
+    });
+    h.run_steps(3);
+    assert!(h.query_by_label("ComfyUI address").is_none(), "only when ComfyUI is the picture model");
+    let seq = h.state().model_seq;
+    h.state_mut().settings.assets.image_model = Some("comfyui".into());
+    h.state_mut().settings.assets.comfyui.address = url;
+    h.run_steps(3);
+    h.get_by_label("ComfyUI address").scroll_to_me();
+    h.run_steps(3);
+    let now = h.input_mut().time.unwrap_or_default();
+    h.input_mut().time = Some(now + 2.0);
+    h.run_steps(3);
+    assert_eq!(h.state().model_seq, seq, "opening or editing Settings alone starts no connection check");
+    assert!(h.state().comfy_form.choice.models.is_empty(), "no checkpoint list before Test");
+    h.get_by_label("Model").scroll_to_me();
+    h.run_steps(3);
+    let edges = ["ComfyUI address", "Model", "ComfyUI workflow"].map(|l| {
+        let r = h.get_by_label(l).rect();
+        (l, r.left(), r.right())
+    });
+    for (l, left, right) in edges {
+        assert!((left - edges[0].1).abs() < 0.5, "{l} starts at {left}, the address at {}", edges[0].1);
+        assert!((right - edges[0].2).abs() < 0.5, "{l} ends at {right}, the address at {}", edges[0].2);
+    }
+    let _ = h.get_by_label("No key needed; pictures are made on your server.");
+    h.get_by_label("Test").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("Test").click();
+    let start = Instant::now();
+    while h.query_by_label("ComfyUI 0.3.10 · NVIDIA GeForce RTX 3060 · 2 checkpoints").is_none() && start.elapsed() < Duration::from_secs(10) {
+        h.run_steps(2);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = h.get_by_label("ComfyUI 0.3.10 · NVIDIA GeForce RTX 3060 · 2 checkpoints");
+    assert_eq!(h.state().comfy_form.choice.models.len(), 2, "Test fills the checkpoint picker");
+    assert_eq!(h.state().settings.assets.comfyui.checkpoint, "flux.safetensors", "the first checkpoint is chosen and kept");
 }
 
 /// #1300: the app's version can be seen on every system, under Settings → About at the bottom of

@@ -756,7 +756,7 @@ Nothing open yet	Zatím není nic otevřeno
 Nothing selected	Nic není vybráno
 Nothing to show	Není co zobrazit
 Nothing uses it until it's on again; it keeps its key.	Do opětovného zapnutí se nepoužívá; klíč zůstane uložen.
-Nothing — start fresh	Nic — začít od nuly
+Start fresh	Začít od nuly
 Now	Nyní
 Now: {what} ({time})	Nyní: {what} ({time})
 Objective-C classes	Třídy Objective-C
@@ -1035,7 +1035,6 @@ Show the folder	Zobrazit tuto složku
 Show the ones that are met	Zobrazit splněné požadavky
 Show the sidebar	Zobrazit postranní panel
 Show the welcome again	Znovu zobrazit uvítání
-Showing	Zobrazeno
 Sign in and add the Unity Editor	Přihlásit se a přidat Unity Editor
 Sign in and install Unreal Engine	Přihlásit se a nainstalovat Unreal Engine
 Simple	Jednoduchý
@@ -1411,7 +1410,7 @@ your files there are the app, edited in place	vaše soubory ve složce jsou apli
 {}: {state}	{}: {state}
 {}h {:02}m	{} h {:02} min
 {}m {:02}s	{} min {:02} s
-— use the filter to find the rest.	— zbývající najdete pomocí filtru.
+Showing {n}. Use the filter to find the rest.	Zobrazeno: {n}. Zbývající najdete pomocí filtru.
 … {n} more	… další: {n}
 … {n} older	… starší: {n}
 … {} more	… další: {}
@@ -1524,6 +1523,19 @@ Gemini API	API Gemini
 Coding agent	Programovací agent
 Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Zatím nic nenalezeno. Hledáme klíče API, místní servery modelů (llama.cpp, LM Studio) a aplikace agentů, které už máte. Server na jiném portu nebo jiném počítači můžete přidat na kartě Vlastní koncový bod.
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	Klíč Claude, ChatGPT nebo OpenRouter, místní model (llama.cpp, LM Studio) či agenta, kterého již používáte, můžete později přidat v Nastavení → AI. Server podle adresy patří na kartu Vlastní koncový bod.
+Checkpoint	Checkpoint
+Workflow	Workflow
+ComfyUI address	Adresa ComfyUI
+ComfyUI workflow	Workflow ComfyUI
+e.g. http://192.168.1.20:8188	např. http://192.168.1.20:8188
+API-format workflow JSON, optional	Workflow JSON ve formátu API, volitelné
+on your server	na vašem serveru
+No key needed; pictures are made on your server.	Klíč není potřeba; obrázky vznikají na vašem serveru.
+Test ComfyUI	Vyzkoušet ComfyUI
+Looking for checkpoints…	Hledám checkpointy…
+{n} checkpoints found	Nalezeno checkpointů: {n}
+1 checkpoint found	Nalezen 1 checkpoint
+Needs a ComfyUI address and checkpoint in Settings → Builds. Until then the game is built without them.	Vyžaduje adresu ComfyUI a checkpoint v Nastavení → Sestavení. Do té doby se hra sestavuje bez nich.
 Forget a website sign-in	Zapomenout přihlášení k webu
 Sign in to a website	Přihlásit se na web
 Some shared files could not be hard-linked and were copied instead ({size}).	Některé sdílené soubory nešlo pevně propojit a byly zkopírovány ({size}).

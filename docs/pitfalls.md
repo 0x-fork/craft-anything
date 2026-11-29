@@ -936,6 +936,23 @@ Its replacement nearly repeated it: hard-linking dependencies saved almost nothi
 projects, because 85% of a Rust pin was a `.pdb` nothing needs. Measure on real data before
 designing around where you assume the size is.
 
+**Tiles sized one by one, beside each other.** Each choice tile grew to fit its own words, and the
+start tiles were four columns at any width, so the start-fresh tile wrapped to two lines and
+stood taller than the three one-line tiles beside it (and German wrapped more). Siblings go through
+`widgets::choice_tiles`, which picks the columns from the widest title in the current language and
+gives the row one height; a test measures them in every language. The same held for rows that put a
+value after a caption, or a hint between two switches: place what can't move first and give the
+rest what's left, or a longer translation runs into it.
+
+**Controls sized one by one.** Drop-downs, fields, links and switches each took their own font
+and height (egui's defaults, a size passed at the call, a style a parent card had set), so one
+Settings row showed a 24-point switch, a 30-point drop-down and a 36-point button in three text
+sizes, and titles sat above the control's middle. Every control takes its height from
+`widgets::control_height` and its text from `CONTROL_TEXT`: drop-downs go through `widgets::combo`
+(which also clears a parent's text style), one-line fields through `widgets::field`, rows through
+`control_row`/`control_line`, and a link beside small text through `link_sized`. Measure the
+rendered pixels of a whole screen in both modes, not one control.
+
 **Long content above a fixed prompt box.** Answers to questions were cards between the feed and
 the prompt box, sized to their text; the feed got what was left, so a long answer squeezed it and
 pushed the box off the window. Content of any length belongs inside the scroll area. And an X on
@@ -1113,6 +1130,14 @@ that failed was really ssh, talking to a git alias from `~/.ssh/config` that had
 computer. Say what ran and what it printed, write the rest to a log the person can open (a failed
 agent run does: `crate::failure_log`), and never name a next step you don't spell out. Exit 255
 from ssh is ssh's own failure: don't blame the remote program. Test a message by causing the failure.
+
+**A retry that erased the error's recovery advice.** A broken website study inventory said to
+restore the record or study the site again, but the retry wrapper replaced that with "Try again".
+Keep a failed check's supplied remediation, default only when it is absent, and return cancellation
+unchanged. Unavailable tools keep their setup guidance alongside "Try again"; other checks keep
+their supplied text, including an empty value. Preserve the error details in both cases. Test the
+real wrapper as well as the check: a lower-level error assertion cannot catch recovery guidance
+lost before it reaches the person.
 
 **A rule in the brief taken for a guard.** Every brief says everything outside `app/` is read-only,
 and an OpenCode builder still wrote its own progress notes over `inbox/build-progress.json`. The
@@ -1414,6 +1439,19 @@ app fills in isn't one the person chose: keep the two apart (nothing picked read
 the decision with the code that owns it, and test the whole path (list, form, Add), not the picker
 alone.
 
+**A key check in front of every provider locked out the one that needs none.** The asset tools
+refused to start unless some provider had a key, so a ComfyUI server on the person's own network
+could not make a picture until they pasted a key they had no use for. The check belongs per
+provider, at the point the key is read (`AssetProvider::needs_key`), not once up front for all of
+them. A test for it must run with no key of any kind and must fail when the check is put back.
+
+**A workflow's size was limited before its placeholders were filled.** A ComfyUI workflow file is
+read up to 2 MB, but every `{{prompt}}` in it then took the whole prompt with no limit on the
+total: 200,000 placeholders fit in the file and would fill in to about 400 MB before the request
+was built. A limit on an input says nothing about what the input expands to. Count what an
+expansion adds over the whole document, refuse before copying the text that goes over, and test
+with a small budget and a placeholder repeated across nodes.
+
 **A settings smoke test clicked before scrolling settled.** An asynchronous refusal added a row,
 then a fixed number of frames left the next action outside the settled layout. Wait for the
 background operation to finish and run immediate repaints after scrolling before clicking;
@@ -1429,3 +1467,10 @@ scroll request: combine selection and focus when both fit, otherwise keep focus 
 reserved 40 points became 64 and the row under the prompt box fell below the window. Where a
 fixed part must fit, set `min_scrolled_height(0.0)` and `max_height` on the scrolling part, and
 test the smallest window at the highest zoom.
+
+**Naming a language did not establish that a page needed translation.** An English request for
+an English original must retain missing-word and heading feedback. Compare the requested locale
+with the original capture before changing the content check; do not use the rebuilt page's own
+declaration to decide that translation was requested. Missing original-language evidence stays
+unknown and keeps content comparison. Saved language choices, check-cache keys and the check
+itself must use the same workspace snapshot.

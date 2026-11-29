@@ -8,6 +8,7 @@ use crate::theme::Tokens;
 use crate::{CraftApp, Done, widgets};
 use craft_anything_ai::{BackendKind, TestReport};
 use craft_anything_engine::evidence::ToolError;
+use craft_anything_engines::assets::comfyui::{self, ComfyStatus};
 use egui::{Ui, Vec2};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -39,6 +40,8 @@ pub enum Start {
     /// Nothing: an own server is asked which chat model it has loaded when it is added or tested,
     /// and a pick made here for the person would take that question's place.
     Automatic,
+    /// The first entry: ComfyUI's checkpoints make pictures, so none is a chat model to look for.
+    First,
 }
 
 /// What a listing is asked about.
@@ -146,6 +149,7 @@ impl ModelChoice {
                     // adding the server then says it has no chat model.
                     self.picked = match self.start {
                         Start::Automatic => String::new(),
+                        Start::First => models.first().cloned().unwrap_or_default(),
                         Start::Chat => Some(&self.default_model)
                             .filter(|d| models.contains(d))
                             .cloned()
@@ -205,9 +209,8 @@ pub(crate) fn drive(app: &mut CraftApp, ui: &Ui, slot: &Slot, ask: Option<Ask>, 
 /// With nothing picked it reads Automatic, which an own server's list also offers as its first entry.
 /// Read [`ModelChoice::chosen`]. Returns the first control's rect, for lining a label up with it.
 pub(crate) fn model_picker(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, choice: &mut ModelChoice, width: f32) -> egui::Rect {
-    let t = Tokens::get(ui.ctx());
     let field = |ui: &mut Ui, text: &mut String, name: &str, hint: &str, w: f32| {
-        let r = ui.add(egui::TextEdit::singleline(text).hint_text(tr(hint)).desired_width(w).frame(widgets::text_field_frame_compact(&t)));
+        let r = ui.add(widgets::field(ui, text, hint).desired_width(w));
         widgets::named(r, name).rect
     };
     if choice.models.is_empty() {
@@ -224,24 +227,19 @@ pub(crate) fn model_picker(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt
         choice.picked.clone()
     };
     let (mut pick, mut custom) = (None, false);
-    let r = egui::ComboBox::from_id_salt((&id_salt, "model"))
-        .icon(widgets::combo_icon)
-        .width(combo_w)
-        .selected_text(egui::RichText::new(shown).size(crate::theme::CAPTION + 1.0))
-        .truncate()
-        .show_ui(ui, |ui| {
-            if choice.start == Start::Automatic && ui.selectable_label(automatic, tr("Automatic")).clicked() {
-                pick = Some(String::new());
+    let r = widgets::combo(ui, egui::ComboBox::from_id_salt((&id_salt, "model")), combo_w, shown, |ui| {
+        if choice.start == Start::Automatic && ui.selectable_label(automatic, tr("Automatic")).clicked() {
+            pick = Some(String::new());
+        }
+        for m in &choice.models {
+            if widgets::menu_item_truncated(ui, !choice.custom && *m == choice.picked, m.as_str()).on_hover_text(m).clicked() {
+                pick = Some(m.clone());
             }
-            for m in &choice.models {
-                if widgets::menu_item_truncated(ui, !choice.custom && *m == choice.picked, m.as_str()).on_hover_text(m).clicked() {
-                    pick = Some(m.clone());
-                }
-            }
-            if ui.selectable_label(choice.custom, tr(CUSTOM)).clicked() {
-                custom = true;
-            }
-        });
+        }
+        if ui.selectable_label(choice.custom, tr(CUSTOM)).clicked() {
+            custom = true;
+        }
+    });
     let rect = widgets::named(r.response, "Model").rect;
     if let Some(m) = pick {
         choice.picked = m;
@@ -260,11 +258,12 @@ pub(crate) fn model_picker(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt
 /// why not; `test` (a test's outcome) takes the line when there is one.
 pub(crate) fn status_line(ui: &mut Ui, choice: &ModelChoice, test: Option<&TestLine>) {
     let width = ui.available_width();
-    status_line_w(ui, choice, test, width);
+    status_line_w(ui, choice, test, width, false);
 }
 
-/// [`status_line`] in a given width, so it can share a row with buttons.
-pub(crate) fn status_line_w(ui: &mut Ui, choice: &ModelChoice, test: Option<&TestLine>, width: f32) {
+/// [`status_line`] in a given width, so it can share a row with buttons. `checkpoints` counts what
+/// was found as ComfyUI checkpoints rather than models.
+pub(crate) fn status_line_w(ui: &mut Ui, choice: &ModelChoice, test: Option<&TestLine>, width: f32, checkpoints: bool) {
     let t = Tokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(0.0), STATUS_H), egui::Sense::hover());
     let mut line = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -275,20 +274,24 @@ pub(crate) fn status_line_w(ui: &mut Ui, choice: &ModelChoice, test: Option<&Tes
     };
     match test {
         Some(TestLine::Running) => loading(&mut line, "Testing… a model that isn't loaded yet can take a minute"),
+        Some(TestLine::Said(words)) => {
+            line.add(small(words.clone(), t.success)).on_hover_text(words);
+        }
         Some(TestLine::Answered(s)) => {
             line.add(small(trf("Answered in {seconds} s", &[("seconds", &format!("{s:.1}"))]), t.success));
         }
         Some(TestLine::Failed(e)) => {
             line.add(small(e.clone(), t.danger)).on_hover_text(e);
         }
-        None if choice.loading() => loading(&mut line, "Looking for models…"),
+        None if choice.loading() => loading(&mut line, if checkpoints { "Looking for checkpoints…" } else { "Looking for models…" }),
         None => {
             if let Some(e) = &choice.error {
                 line.add(small(e.clone(), t.danger)).on_hover_text(e);
             } else if choice.models.len() == 1 {
-                line.add(small(tr("1 model found"), t.text_faint));
+                line.add(small(tr(if checkpoints { "1 checkpoint found" } else { "1 model found" }), t.text_faint));
             } else if !choice.models.is_empty() {
-                line.add(small(trf("{n} models found", &[("n", &choice.models.len().to_string())]), t.text_faint));
+                let words = if checkpoints { "{n} checkpoints found" } else { "{n} models found" };
+                line.add(small(trf(words, &[("n", &choice.models.len().to_string())]), t.text_faint));
             }
         }
     }
@@ -299,7 +302,18 @@ pub(crate) fn status_line_w(ui: &mut Ui, choice: &ModelChoice, test: Option<&Tes
 pub enum TestLine {
     Running,
     Answered(f64),
+    /// Passed, in these words (the ComfyUI check: its version, card and checkpoints).
+    Said(String),
     Failed(String),
+}
+
+/// What Settings → Builds holds for ComfyUI: the checkpoints its server lists (picked or typed)
+/// and the last Test.
+#[derive(Debug, Clone, Default)]
+pub struct ComfyForm {
+    address: String,
+    pub choice: ModelChoice,
+    pub test: Option<FormTest>,
 }
 
 /// A test of the form's endpoint: which request it is, what it was for, and how it went.
@@ -362,6 +376,20 @@ impl CraftApp {
         });
     }
 
+    /// Ask the ComfyUI server in Settings → Builds for its version, card and checkpoints; the line
+    /// beside the Test button shows the answer.
+    pub fn test_comfyui(&mut self) {
+        let Ok(address) = comfyui::clean_address(&self.settings.assets.comfyui.address) else { return };
+        self.model_seq = self.model_seq.wrapping_add(1);
+        let seq = self.model_seq;
+        let signature = comfy_signature(&self.settings.assets.comfyui.address);
+        self.comfy_form.test = Some(FormTest { seq, signature, line: TestLine::Running });
+        self.jobs.spawn(tr("Test ComfyUI"), false, move |_| {
+            let result = comfyui::check(&address);
+            Ok(Done::ComfyTested { seq, result })
+        });
+    }
+
     /// Try a saved AI with a tiny request; its row shows the answer.
     pub fn test_backend(&mut self, name: &str) {
         self.row_tests.insert(name.to_string(), RowTest::Running);
@@ -370,6 +398,53 @@ impl CraftApp {
             let result = hub.test_backend(&name);
             Ok(Done::BackendTested { name, result })
         });
+    }
+}
+
+/// What a ComfyUI test is for, so its line hides once the address changes.
+pub(crate) fn comfy_signature(address: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    address.trim().hash(&mut h);
+    h.finish()
+}
+
+/// An edited address has no checked checkpoint list. Keep any typed checkpoint and ignore
+/// a late response from the old address.
+pub(crate) fn bind_comfy_address(form: &mut ComfyForm, address: &str) {
+    let address = address.trim();
+    if form.address != address {
+        address.clone_into(&mut form.address);
+        form.test = None;
+        form.choice.reset();
+    }
+}
+
+/// Complete the explicit Settings Test. Its reply also supplies the checkpoint selector.
+pub(crate) fn comfy_tested(app: &mut CraftApp, seq: u64, result: Result<ComfyStatus, ToolError>) {
+    let signature = comfy_signature(&app.settings.assets.comfyui.address);
+    let checkpoint = &app.settings.assets.comfyui.checkpoint;
+    let form = &mut app.comfy_form;
+    if let Some(test) = form.test.as_mut().filter(|t| t.seq == seq && t.signature == signature) {
+        test.line = match result {
+            Ok(status) => {
+                let words = status.words();
+                let choice = &mut form.choice;
+                choice.start = Start::First;
+                if !checkpoint.is_empty() {
+                    if status.checkpoints.contains(checkpoint) {
+                        choice.picked.clone_from(checkpoint);
+                        choice.custom = false;
+                    } else {
+                        choice.typed_model.clone_from(checkpoint);
+                        choice.custom = true;
+                    }
+                }
+                choice.apply(Ok(status.checkpoints));
+                TestLine::Said(words)
+            }
+            Err(e) => TestLine::Failed(e.message),
+        };
     }
 }
 
@@ -475,6 +550,15 @@ mod tests {
         assert_eq!(c.chosen(), "qwen3:8b", "a pick the person made stays while it is offered");
         c.apply(models(&["deepseek-r1:8b"]));
         assert!(c.chosen().is_empty(), "and goes back to Automatic when it no longer is: {c:?}");
+    }
+
+    /// A checkpoint list starts on its first entry whatever it is called: the chat-model filter is
+    /// for AI servers, and would leave a checkpoint named like an embedding model unpicked.
+    #[test]
+    fn a_checkpoint_list_starts_on_its_first_entry() {
+        let mut c = ModelChoice { start: Start::First, ..Default::default() };
+        c.apply(models(&["embed-style.safetensors", "sd_xl_base_1.0.safetensors"]));
+        assert_eq!(c.chosen(), "embed-style.safetensors");
     }
 
     /// A failed listing leaves the typing field, and what was typed is the model.

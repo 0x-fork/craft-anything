@@ -118,6 +118,7 @@ const ACTIONS: &[Action] = &[
     a("Settings › Asset budget", "budget for generated assets",                Tool(&["settings_set"])),
     a("Settings (all)",      "see every setting",                              Tool(&["settings_show"])),
     a("Theme",               "light or dark",                                  UiOnly("a look, not a product action (it is stored in settings, so settings_set theme also works)")),
+    a("set_ui_scale",        "magnify the app window or reset to 100%",       UiOnly("window presentation only; does not change documents or the system display scale")),
 
     // ---- AI brains ---------------------------------------------------------------------------
     a("refresh_backends",    "the connected AI brains",                        Cli("ai list")),
@@ -130,6 +131,7 @@ const ACTIONS: &[Action] = &[
     a("remove_backend_key",  "forget an API key saved in the app",             Cli("ai key <name> --forget")),
     a("list_models_for",     "look up the models an address or key offers",    Cli("ai models --kind --base-url --key-env --key-stdin")),
     a("test_endpoint",       "try an AI by its address before adding it",      Cli("ai test --kind --base-url --model --key-env --key-stdin")),
+    a("test_comfyui",        "try the ComfyUI server: its version, card and checkpoints", UiOnly("connection checks require an explicit Test in Settings")),
     a("test_backend",        "try a connected AI with a short question",       Cli("ai test <name>")),
     a("pick_model",          "list the models an AI can use",                  Cli("ai model <name>")),
     a("set_model",           "change the model an AI uses",                    Cli("ai model <name> <model>")),
@@ -160,6 +162,7 @@ const ACTIONS: &[Action] = &[
     a("load_view",           "fill a workbench view",                          UiOnly("a view; each view is a tool call by id")),
     a("ensure_rail_loaded",  "fill the current list if empty",                 UiOnly("a view")),
     a("pick",                "a native open or save dialog",                   UiOnly("dialogs never open for programmatic calls; headless callers pass paths")),
+    a("open_log",            "show a failure log in the system's text viewer", UiOnly("a native viewer; headless callers read the reported log file")),
     a("Palette",             "find a command or tool",                         UiOnly("a view; `commands` and `tool <id> --help` list the same tools")),
     a("Panels and screens",  "Home, Ask, Workbench, Settings, panels",         UiOnly("navigation")),
 ];
@@ -167,6 +170,33 @@ const ACTIONS: &[Action] = &[
 /// `CraftApp` methods that aren't person-facing actions: callbacks, polling, drawing, helpers.
 #[rustfmt::skip]
 const PLUMBING: &[(&str, &str)] = &[
+    ("approval_set", "shows the project_approvals_set result for set_approval"),
+    ("load_asked", "loads kept questions for open_workspace and ask_about_build"),
+    ("question_done", "shows the rebuild_question_ask result for ask_about_build"),
+    ("run_tool_with", "dispatches run_tool with the caller's investigation-detachment choice"),
+    ("act_detached", "dispatches a button's registered tool after detaching its investigation"),
+    ("act_with", "shared worker dispatch for act and act_detached"),
+    ("open_path_with", "implements open_path with the caller's investigation-detachment choice"),
+    ("first_look_with", "dispatches first_look with the caller's investigation-detachment choice"),
+    ("take_finished_jobs", "polls finished workers and delivers their results"),
+    ("managed", "shows project rename, duplicate and delete tool results"),
+    ("poll_pins", "refreshes the existing pin list while a pinned build runs"),
+    ("pin_done", "shows the existing pin tools' results"),
+    ("start_draft", "continues start_make with its original or deferred draft"),
+    ("created", "continues start_make after its creation worker finishes"),
+    ("open_workspace_mode", "implements open_workspace and startup restoration"),
+    ("conversation_read", "applies a matching display worker result for read_conversation"),
+    ("conversation_job_failed", "recovers a failed conversation worker without discarding its visible history"),
+    ("answer_written", "completes answer_request and refreshes its delivery projection"),
+    ("pictures_checked", "continues attachment or reference-picture actions after their preflight"),
+    ("pictures_added", "shows the add_pictures worker's result"),
+    ("read_facts", "starts a requested side-panel read on a worker"),
+    ("facts_read", "applies a matching side-panel read result"),
+    ("usage_reset", "shows the project_usage_reset result and refreshes its tally"),
+    ("assets_changed", "refreshes the project after its asset-setting tools finish"),
+    ("paste_done", "continues a requested send after its pending paste finishes"),
+    ("pasted", "applies the paste_pictures worker's result to the original screen"),
+    ("deliver", "continues send_message after its attachments are copied"),
     ("show_update_outcome_on_start", "native startup queues the previous helper result for the first window frame; no document action"),
     ("load_agent_model_catalog", "worker dispatch shared by the model picker and its reload action"),
     ("check_backend_keys", "a worker that fills the saved-key status rows"),
@@ -190,6 +220,9 @@ const PLUMBING: &[(&str, &str)] = &[
     ("tick", "the frame loop"), ("show", "drawing"), ("draw", "drawing"), ("toasts", "drawing"), ("shortcuts", "keys"),
     ("builder_backend", "part of start_make"), ("need_builder", "part of start_make"), ("start_run", "part of start_make"), ("start_run_with", "part of start_run and continue_build"),
     ("resume", "part of follow_up"), ("resume_with_notes", "part of follow_up and poll_run; carries saved waiting-note identities"),
+    ("read_conversation", "requests an existing project's display snapshot without changing its conversation"),
+    ("read_conversation_from", "dispatches receipt projection for an existing conversation snapshot"),
+    ("remember_queued_user", "keeps the waiting request visible until its run adopts it"),
     ("poll_run", "polling"), ("launch", "part of start_run: RunSet::start, the queue rebuild_start uses too"),
     ("thumb_ready", "a job's result"), ("thumb", "drawing"), ("refresh_side_panel", "a view tally"),
     ("previews", "drawing"), ("preview", "drawing"), ("preview_ready", "a job's result"),
@@ -211,17 +244,29 @@ fn craft_app_methods() -> Vec<String> {
     for f in rust_files(&crate_dir().join("src")) {
         let text = std::fs::read_to_string(&f).unwrap();
         let mut inside = false;
-        for line in text.lines() {
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
             if line.starts_with("impl CraftApp ") {
                 inside = true;
             } else if line == "}" {
                 inside = false;
-            } else if inside
-                && let Some(rest) = line.trim_start().strip_prefix("pub fn ").or_else(|| line.trim_start().strip_prefix("fn "))
-                && let Some((name, sig)) = rest.split_once('(')
-                && sig.starts_with("&mut self")
-            {
-                names.push(name.to_string());
+            } else if inside {
+                let declaration = line.trim_start();
+                let declaration = declaration
+                    .strip_prefix("pub(")
+                    .and_then(|rest| rest.split_once(')'))
+                    .map(|(_, rest)| rest.trim_start())
+                    .or_else(|| declaration.strip_prefix("pub "))
+                    .unwrap_or(declaration);
+                let Some((name, mut sig)) = declaration.strip_prefix("fn ").and_then(|rest| rest.split_once('(')) else { continue };
+                // Rustfmt places a long method's receiver on the next line. Its visibility
+                // and wrapping must not decide whether the action needs an inventory row.
+                if sig.trim().is_empty() {
+                    sig = lines.find(|line| !line.trim().is_empty()).unwrap_or_default();
+                }
+                if sig.trim_start().starts_with("&mut self") {
+                    names.push(name.to_string());
+                }
             }
         }
     }

@@ -53,6 +53,8 @@ pub mod question;
 mod queued_request;
 pub mod runs;
 pub mod self_check;
+#[cfg(test)]
+mod snapshot_tests;
 pub mod stacks;
 pub mod stand_in;
 mod study;
@@ -294,6 +296,31 @@ pub struct RebuildRun {
     activity: Arc<activity::Activity>,
 }
 
+/// The worker-capable part of a run used for saving and publishing replies. Cloning it does
+/// not move the run's event receiver or perform filesystem I/O.
+#[derive(Clone)]
+pub struct AnswerSender {
+    inbox: Inbox,
+    feed: Arc<Mutex<feed::FeedLog>>,
+    root: PathBuf,
+}
+
+impl AnswerSender {
+    /// Save the shown words before publishing the complete answer, returning its identity.
+    pub fn answer_as(&self, id: &str, answer: &Answer, shown: &str) -> Result<String, ToolError> {
+        self.inbox.answer_with(id, answer, shown, |request, submission| {
+            self.feed.lock().unwrap_or_else(PoisonError::into_inner).persist_submission(request, shown, submission)
+        })
+    }
+
+    /// Project a clone on a worker. Release the in-memory mutex before reading receipt files.
+    pub fn display_feed(&self) -> Vec<feed::FeedItem> {
+        let mut items = self.feed.lock().unwrap_or_else(PoisonError::into_inner).items().to_vec();
+        feed::project_deliveries(&self.root, &mut items);
+        items
+    }
+}
+
 impl RebuildRun {
     /// Start a run on a worker thread. Fails fast (before any work) when no coding agent is set up.
     pub fn start(hub: &AiHub, ws: Workspace, mut opts: RunOptions) -> Result<RebuildRun, ToolError> {
@@ -516,16 +543,33 @@ impl RebuildRun {
         feed.items().to_vec()
     }
 
+    /// A UI snapshot that never waits for a writer holding the in-memory feed during a save.
+    /// Retry on a later frame when busy; no events are drained until the snapshot is obtained.
+    /// The returned events already appear in the items: apply their nonvisual bookkeeping
+    /// exactly once, without replaying them into the displayed conversation.
+    pub fn try_snapshot(&mut self) -> Option<(Vec<feed::FeedItem>, Vec<RunEvent>)> {
+        let feed = match self.feed.try_lock() {
+            Ok(feed) => feed,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let items = feed.items().to_vec();
+        let events = self.rx.try_iter().collect();
+        Some((items, events))
+    }
+
     /// Answer a question or approval card.
     pub fn answer(&self, id: &str, answer: &Answer) -> Result<(), ToolError> {
-        self.answer_as(id, answer, &answer.as_text())
+        self.answer_as(id, answer, &answer.as_text()).map(|_| ())
     }
 
     /// Answer a card; `shown` is how the answer appears in the project's feed.
-    pub fn answer_as(&self, id: &str, answer: &Answer, shown: &str) -> Result<(), ToolError> {
-        self.inbox.answer(id, answer)?;
-        self.feed.lock().unwrap_or_else(PoisonError::into_inner).answered(id, shown);
-        Ok(())
+    pub fn answer_as(&self, id: &str, answer: &Answer, shown: &str) -> Result<String, ToolError> {
+        self.answer_sender().answer_as(id, answer, shown)
+    }
+
+    pub fn answer_sender(&self) -> AnswerSender {
+        AnswerSender { inbox: self.inbox.clone(), feed: self.feed.clone(), root: self.root.clone() }
     }
 
     pub fn stop(&self) {
@@ -605,8 +649,8 @@ struct Worker {
     editor: Option<PathBuf>,
     notes: Arc<Mutex<Vec<Note>>>,
     feed: Arc<Mutex<feed::FeedLog>>,
-    /// An asset provider's key is set up, so the builder can generate pictures and 3D models if the
-    /// project allows it.
+    /// An asset provider's key is set up (or a ComfyUI server, which needs none), so the builder can
+    /// generate pictures and 3D models if the project allows it.
     assets: bool,
     /// Where this run adds its working time, tokens and cost (`None` in tests that don't build).
     usage: Option<UsageClock>,
@@ -640,6 +684,7 @@ const LEAVING_REFRESH_WAIT: Duration = Duration::from_secs(2);
 /// How often one turn is tried again at a rate limit before the build stops (#2379). Each try of a
 /// coding agent can cost tokens, so it ends even when the service never says the limit can't lift.
 const RATE_LIMIT_TRIES: u64 = 15;
+const TRANSIENT_RETRIES: u64 = 3;
 /// Tries at a rate limit that wait only as long as the service asks; later ones wait at least as
 /// long as without its advice, so a service asking for a second doesn't use the tries up at once.
 const RATE_LIMIT_ADVISED: u64 = 3;
@@ -758,8 +803,9 @@ impl Worker {
         session.label("Load the asset keys");
         let providers = session.ext.get::<craft_anything_engines::assets::AssetProviders>().map(|p| p.as_ref().clone()).unwrap_or_default();
         let keys = self.engine.load_asset_keys(&mut session, || crate::keys::asset_keys(store, &providers));
-        // The brief offers the built-in models, so a key for another provider doesn't count.
-        self.assets = craft_anything_engines::assets::AssetProviders::built_in().ids().into_iter().any(|id| keys.get(id).is_some());
+        // The brief offers the built-in models and the person's configured ComfyUI server.
+        self.assets = session.settings.assets.comfyui_ready()
+            || craft_anything_engines::assets::AssetProviders::built_in().ids().into_iter().any(|id| keys.get(id).is_some());
     }
 
     /// The engine whose session the app shows: the app's, beside a run with an engine of its own.
@@ -785,10 +831,19 @@ impl Worker {
 
     /// The prompt for notes the person added while the agent worked, if there are any, and the
     /// Just-ask answers it carries so they're marked told once the turn finishes.
-    fn added(&self, ws: &mut Workspace, deep: bool, sees_pictures: bool) -> Option<(String, Vec<AskedQuestion>)> {
+    fn added(&self, ws: &mut Workspace, deep: bool, sees_pictures: bool) -> Result<Option<(String, Vec<AskedQuestion>)>, ToolError> {
         let mut notes = std::mem::take(&mut *self.notes.lock().unwrap_or_else(PoisonError::into_inner));
         if notes.is_empty() {
-            return None;
+            return Ok(None);
+        }
+        if let Some((kind, _)) = &self.self_check {
+            let requests: Vec<&str> = notes.iter().filter(|n| !n.text.trim().is_empty()).map(|n| n.shown.as_str()).collect();
+            if let Err(error) = kind.record_requests(ws, &requests) {
+                let mut waiting = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+                notes.append(&mut *waiting);
+                *waiting = notes;
+                return Err(error);
+            }
         }
         // They go in this message, so no hook hands them over again.
         let dir = notes::notes_dir(&ws.inbox_dir());
@@ -797,7 +852,7 @@ impl Worker {
         }
         notes.retain(|n| !n.text.trim().is_empty());
         if notes.is_empty() {
-            return None;
+            return Ok(None);
         }
         resume_ghidra(ws, &notes);
         for n in &notes {
@@ -814,7 +869,7 @@ impl Worker {
         questions.extend(extra);
         let context = just_asked(&questions);
         let texts: Vec<String> = notes.into_iter().map(|n| n.text).collect();
-        Some((context + &added_prompt(&texts) + &pictures_reminder(ws, sees_pictures), questions))
+        Ok(Some((context + &added_prompt(&texts) + &pictures_reminder(ws, sees_pictures), questions)))
     }
 
     /// Decides an ACP builder's permission requests with the same policy Claude Code's approval
@@ -947,6 +1002,9 @@ impl Worker {
         let kind = opts.kinds.detect(&ws.manifest.request, &ws.manifest.target, &ws.manifest.stack).ok_or_else(no_kind)?;
         self.self_check = Some((kind.clone(), opts.good_enough));
         let kind = kind.as_ref();
+        // Attachment paths added to the builder's message are not instructions from the person.
+        let request = opts.message.as_deref().map(|message| opts.shown.as_deref().unwrap_or(message));
+        kind.record_requests(ws, &request.into_iter().collect::<Vec<_>>())?;
         self.editor = self.find_editor(&ws.manifest.stack)?;
         // A new build whose stack's program is missing would learn so only at its first check,
         // after a whole turn (#1837). A project already in app/ isn't stopped: the person may
@@ -1132,7 +1190,7 @@ impl Worker {
                     progress.save(&ws.root)?;
                 }
                 // What the person added while the agent worked goes in before anything else.
-                if let Some((p, more)) = self.added(ws, deep, sees_pictures) {
+                if let Some((p, more)) = self.added(ws, deep, sees_pictures)? {
                     asked.extend(more);
                     progress.reset();
                     progress.save(&ws.root)?;
@@ -1165,7 +1223,7 @@ impl Worker {
             for c in &checks {
                 self.emit(RunEvent::Checked(c.clone()));
             }
-            if let Some((p, more)) = self.added(ws, deep, sees_pictures) {
+            if let Some((p, more)) = self.added(ws, deep, sees_pictures)? {
                 asked.extend(more);
                 progress.reset();
                 progress.save(&ws.root)?;
@@ -1225,10 +1283,14 @@ impl Worker {
         }
         ws.set_status(Status::Ready, summary.clone())?;
         self.emit(RunEvent::Step { step: Step::Done, text: summary.clone() });
-        if matches!(ws.manifest.target, TargetRef::Website { .. })
-            && let Some(list) = kinds::carry_over::carry_over(&kinds::carry_over::pages(ws))
-        {
-            self.emit(RunEvent::Step { step: Step::Done, text: list });
+        if matches!(ws.manifest.target, TargetRef::Website { .. }) {
+            let list = match kinds::carry_over::pages(ws) {
+                Ok(pages) => kinds::carry_over::carry_over(&pages),
+                Err(e) => Some(e.for_people()),
+            };
+            if let Some(list) = list {
+                self.emit(RunEvent::Step { step: Step::Done, text: list });
+            }
         }
         Ok(summary)
     }
@@ -1302,7 +1364,7 @@ impl Worker {
     /// an error couldn't look at all (a browser that went away), which says nothing about the
     /// build, so it gets a second go before the run stops, and the run says what is really wrong.
     fn checks_with_a_retry(&self, ws: &Workspace, kind: &dyn kinds::TargetKind, round: u32) -> Result<Vec<CheckResult>, ToolError> {
-        self.checks_unless_unchanged(ws, kind, round, || self.checks_with_a_retry_now(ws, kind, round))
+        self.checks_unless_unchanged(ws, kind, round, |current| self.checks_with_a_retry_now(current, kind, round))
     }
 
     fn checks_with_a_retry_now(&self, ws: &Workspace, kind: &dyn kinds::TargetKind, round: u32) -> Result<Vec<CheckResult>, ToolError> {
@@ -1418,7 +1480,7 @@ impl Worker {
         // taken in this turn so far is one the feed already shows as delivered.
         self.taken_in_turn.clear();
         loop {
-            let result = self.converse_turn(ws, agent, &prompt, retry);
+            let result = self.converse_turn(ws, agent, &prompt, retry, tries >= TRANSIENT_RETRIES);
             let lost = result.is_err() && agent.session_lost();
             if lost {
                 // The id is for a session this computer doesn't have: never ask for it again.
@@ -1449,7 +1511,7 @@ impl Worker {
                     if !lost
                         && e.code == ErrorCode::ProgramFailed
                         && let Some(failure) = agent.last_failure().filter(|f| f.retryable())
-                        && (tries < 3 || failure.kind == crate::FailureKind::RateLimited) =>
+                        && (tries < TRANSIENT_RETRIES || failure.kind == crate::FailureKind::RateLimited) =>
                 {
                     let rate_limited = failure.kind == crate::FailureKind::RateLimited;
                     if rate_limited && limited >= RATE_LIMIT_TRIES {
@@ -1460,7 +1522,6 @@ impl Worker {
                     let count = if rate_limited { &mut limited } else { &mut tries };
                     *count += 1;
                     let n = *count;
-                    let why = e.message.chars().take(160).collect::<String>();
                     // Typed status decides whether to retry. A display-only wait remains a
                     // compatibility hint, and never overrides a structured provider delay.
                     let delay = failure.retry_after_secs.or_else(|| crate::failure::retry_after(&e.message));
@@ -1471,20 +1532,18 @@ impl Worker {
                                 Some(asked) if n <= RATE_LIMIT_ADVISED => asked,
                                 asked => asked.unwrap_or(0).max(own),
                             };
+                            let why = e.message.chars().take(160).collect::<String>();
                             let note = format!(
                                 "The AI's rate limit was reached. Trying again in {secs} s (try {n} of {RATE_LIMIT_TRIES}; the build stops if the limit hasn't lifted by the last one). It said: {why}"
                             );
                             self.step(ws, Step::Build, Status::Building, &note)?;
                             secs
                         }
-                        Some(secs) => {
-                            let note = format!("The AI service is busy, and asked to wait {secs} s. Trying again then…");
+                        delay => {
+                            let seconds = delay.map_or(30 * n, |secs| secs.saturating_add(1).min(crate::failure::MAX_RETRY_WAIT));
+                            let note = format!("Waiting {seconds} seconds before retrying the builder (retry {n} of {TRANSIENT_RETRIES}).");
                             self.step(ws, Step::Build, Status::Building, &note)?;
-                            secs.saturating_add(1).min(crate::failure::MAX_RETRY_WAIT)
-                        }
-                        None => {
-                            self.step(ws, Step::Build, Status::Building, &format!("The builder stopped ({why}). Picking up where it left off…"))?;
-                            30 * n
+                            seconds
                         }
                     };
                     wait_for(&self.stop, seconds)?;
@@ -1499,10 +1558,17 @@ impl Worker {
     /// Send one message and pump the agent until its turn ends, relaying events and inbox
     /// requests. Returns the agent's reply text.
     fn converse(&mut self, ws: &mut Workspace, agent: &mut dyn Conversation, text: &str) -> Result<String, ToolError> {
-        self.converse_turn(ws, agent, text, false)
+        self.converse_turn(ws, agent, text, false, false)
     }
 
-    fn converse_turn(&mut self, ws: &mut Workspace, agent: &mut dyn Conversation, text: &str, retry: bool) -> Result<String, ToolError> {
+    fn converse_turn(
+        &mut self,
+        ws: &mut Workspace,
+        agent: &mut dyn Conversation,
+        text: &str,
+        retry: bool,
+        transient_retries_exhausted: bool,
+    ) -> Result<String, ToolError> {
         if retry {
             agent.retry(text);
         } else {
@@ -1523,7 +1589,21 @@ impl Worker {
                 agent.stop();
                 long.clear();
             }
-            for e in agent.poll() {
+            for mut e in agent.poll() {
+                // Report the final retry failure on the error card that offers Try again.
+                if transient_retries_exhausted
+                    && let AgentEvent::Error { remediation, .. } = &mut e
+                    && !agent.session_lost()
+                    && agent.last_failure().is_some_and(|f| f.kind == crate::FailureKind::Transient)
+                {
+                    let mut guidance =
+                        format!("The build stopped after {TRANSIENT_RETRIES} retries. Your progress is saved. Try again to continue this project.");
+                    if let Some(previous) = remediation.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+                        guidance.push(' ');
+                        guidance.push_str(previous);
+                    }
+                    *remediation = Some(guidance);
+                }
                 long.observe(&e, Instant::now(), &roots);
                 refresh |= matches!(e, AgentEvent::ToolFinished { .. });
                 if matches!(e, AgentEvent::TurnDone { .. }) {
@@ -1561,7 +1641,7 @@ impl Worker {
                     self.emit(RunEvent::Agent(e));
                 }
                 if done {
-                    self.relay_read_notes(ws);
+                    self.relay_read_notes(ws)?;
                     for line in newly_said(&ws.inbox_dir(), &mut said) {
                         self.emit(RunEvent::Step { step: Step::Build, text: line });
                     }
@@ -1584,7 +1664,7 @@ impl Worker {
                 }
             }
             self.relay_inbox();
-            self.relay_read_notes(ws);
+            self.relay_read_notes(ws)?;
             for line in newly_said(&ws.inbox_dir(), &mut said) {
                 self.emit(RunEvent::Step { step: Step::Build, text: line });
             }
@@ -1630,15 +1710,27 @@ impl Worker {
 
     /// Notes the builder took at a step of this turn (its hook claimed them): they join the feed
     /// now and aren't sent again after the turn.
-    fn relay_read_notes(&mut self, ws: &Workspace) {
+    fn relay_read_notes(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
         let dir = notes::notes_dir(&ws.inbox_dir());
-        let read: Vec<Note> = {
+        let mut read: Vec<Note> = {
             let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
             let (read, waiting) = std::mem::take(&mut *notes).into_iter().partition(|n| notes::was_read(&dir, n.id));
             *notes = waiting;
             read
         };
-        let new_request = read.iter().any(|n| !n.text.trim().is_empty());
+        // The hook already delivered these notes, even if their language choice cannot be saved.
+        self.reset_progress_after_notes |= read.iter().any(|n| !n.text.trim().is_empty());
+        if let Some((kind, _)) = &self.self_check {
+            let requests: Vec<&str> = read.iter().map(|n| n.shown.as_str()).collect();
+            if !requests.is_empty()
+                && let Err(error) = kind.record_requests(ws, &requests)
+            {
+                let mut waiting = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+                read.append(&mut *waiting);
+                *waiting = read;
+                return Err(error);
+            }
+        }
         resume_ghidra(ws, &read);
         self.taken_in_turn.extend(read.iter().cloned());
         for n in read {
@@ -1651,7 +1743,7 @@ impl Worker {
             notes::forget(&dir, n.id);
             self.emit(RunEvent::Note { shown: n.shown, pictures: n.pictures });
         }
-        self.reset_progress_after_notes |= new_request;
+        Ok(())
     }
 
     fn relay_inbox(&mut self) {
@@ -1765,17 +1857,15 @@ const EMPTY_TURN: &str =
     "The builder's turn ended twice without doing anything (no tokens, no reply, no tool calls, no file changes), so what it was sent didn't reach it.";
 const EMPTY_TURN_FIX: &str = "Send your message again. If it keeps happening, check that the coding agent answers when run on its own.";
 
-/// Wrap a check error that prevented verifying the finished build, preserving tool-setup
-/// remediation alongside the "Try again" guidance (#2178).
+/// Wrap a check error that prevented verifying the finished build, preserving its recovery
+/// guidance. Unavailable tools keep setup instructions alongside "Try again" (#2178).
 fn unchecked_build_error(e: ToolError) -> ToolError {
     const TRY_AGAIN: &str = "Press Try again to check it again. Nothing needs building again.";
-    let remediation = match e.remediation.as_deref().map(str::trim) {
-        Some(fix) if check::is_unavailable_tool_error(&e) && !fix.is_empty() => {
-            if fix.ends_with(['.', '!', '?', ':']) {
-                format!("{fix} {TRY_AGAIN}")
-            } else {
-                format!("{fix}. {TRY_AGAIN}")
-            }
+    let remediation = match e.remediation.as_deref() {
+        Some(fix) if !check::is_unavailable_tool_error(&e) => fix.to_string(),
+        Some(fix) if !fix.trim().is_empty() => {
+            let fix = fix.trim();
+            if fix.ends_with(['.', '!', '?', ':']) { format!("{fix} {TRY_AGAIN}") } else { format!("{fix}. {TRY_AGAIN}") }
         }
         _ => TRY_AGAIN.to_string(),
     };
