@@ -86,24 +86,58 @@ separate reply-delivery identity described below.
 ## Inbox reply delivery
 
 A recorded reply opens its existing `<id>.request.json` and reserves `<id>.request.lock` with
-an OS file lock, writes a
-`staged` receipt, saves the shown words and submission identity in `feed.json`, then publishes
-`<id>.answer.json`. A failed save returns before publication. A failed publication keeps the
-saved words and pending question; a later changed reply replaces that pending submission.
+an OS file lock, writes a `staged` receipt, saves the shown words and submission identity in
+`feed.json`, then publishes `<id>.answer.json`. A failed save returns before publication. A
+failure that leaves no published answer keeps the saved words and pending question; a later
+changed reply can replace that pending submission. If the answer write succeeds but the
+following inbox sync fails, the answer is already visible: an exact retry retries the sync,
+and a changed reply is refused.
 The identity is SHA-256 of the JSON tuple `(request id, complete Answer, shown words)`, and a
 separate SHA-256 binds the canonical serialized `Answer`. Equal shown words with different
 approval choices therefore remain different submissions. Receipt reads are capped at 4 KiB;
 request writes and bounded reads are capped at 1 MiB. Answer reads and
 serialization are capped at 64 MiB; oversized answers fail before staging or persistence.
 Submission hashes stream the canonical JSON without allocating another copy of a reply.
+An observer that does not hold the reservation pairs an answer only with a receipt identity
+that agrees before and after its read. A changing identity is retried a bounded number of
+times, so a changed retry cannot borrow an older staged submission's identity.
 
 The waiter takes the same sidecar lock before either consuming an answer or withdrawing the
 question. An accepted save finishes before cancellation: a published answer wins, while a
-failed save lets cancellation withdraw the request. Before deleting the answer and request,
-the waiter confirms the receipt; a confirmation or directory-sync failure retains both files
-as publication evidence. On Unix, receipt publication and saved-feed replacement sync their
-parent directories. A retry of the exact published submission succeeds without repeating
-persistence, including after consumption. A different payload is refused once published.
+failed save lets cancellation withdraw the request. Answer/receipt identity mismatches,
+invalid receipt content or file shape, unsupported receipt versions and size-limit failures
+end the wait immediately. Potentially transient file-access failures (`FileError` or `NoPermission`,
+including Windows sharing violations) get a separate two-second consecutive retry budget,
+bounded also by cancellation and the ask deadline. A healthy pending read clears that short
+budget, not the ask deadline. When an unreadable wait ends, the request is withdrawn before
+the error returns; its answer and receipt bytes are preserved for recovery. A failed
+withdrawal is reported as such, with no claim that the request ended.
+
+The receipt's `delivered` state is retained proof of publication, not acknowledgement that an
+agent received the answer. A readable matching answer already supplies that proof while its
+receipt is still `staged`. Before handing the answer to its caller, the waiter confirms and
+syncs the receipt, then removes or tombstones the request. Potentially transient finalization
+access failures get a separate two-second budget inside that same active wait, bounded also
+by cancellation and the ask deadline. Between attempts the waiter releases the reservation
+and re-reads the answer and receipt; a successful read does not reset this finalization budget.
+The question and approval tools do not need to issue a second wait for a transient failure.
+A permanent failure, or an exhausted finalization budget, returns an error without handing
+out an answer. Publication evidence is retained, and the error identifies the original inbox
+ID. If the request remains live, an inbox caller can retry that same ID after access is
+restored; asking the question or approval tool again creates a new request and does not
+resume this saved answer. Changed replies remain refused. The request is not retired ahead
+of confirmation, because a failed
+confirmation would otherwise leave no live request for that recovery. If withdrawal reports
+an error after making the request absent or empty (for example, a tombstone sync failure),
+the waiter checks that terminal state again while holding its reservation, logs the failure,
+and returns the answer once; a later wait cannot recover it from the ended request.
+This guarantees the runtime handoff; it does not establish crash-atomic acknowledgement or
+durability for a failed sync.
+A successful wait removes or tombstones its request before returning the answer, so later waits
+cannot hand out that answer again even if answer-file cleanup fails. On Unix, receipt
+publication and saved-feed replacement sync their parent directories. A retry of the exact
+published submission succeeds without repeating persistence, including after consumption.
+A different payload is refused once published.
 
 The request data stays readable while the separate coordination file is locked, including
 on Windows. Listing requests never acquires that lock, so persistence can call back into
