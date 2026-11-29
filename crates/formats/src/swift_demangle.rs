@@ -81,6 +81,10 @@ enum N {
     Extension {
         module: Box<N>,
         ty: Box<N>,
+        /// Optional `where` clause from a constrained generic signature popped by `E`.
+        constraints: Vec<String>,
+        /// Whether the generic parameters derived from the type are listed before `where`.
+        list_params: bool,
     },
     Bound {
         base: Box<N>,
@@ -133,12 +137,17 @@ enum N {
     Builtin(String),
     EmptyList,
     FirstMarker,
+    /// Marker pushed by the `HP`/`Hp` conformance reference operator; denotes a
+    /// conformance reference without a retroactive module operand.
+    HpRef,
     Throws,
     Async,
     FnMarker(FnMarker),
     Requirement(String),
     Sig {
         reqs: Vec<String>,
+        /// Whether the generic parameter names (`A`, `B`, ...) are printed before `where`.
+        list_params: bool,
     },
     Generic {
         sig: Box<N>,
@@ -191,6 +200,7 @@ struct D<'a> {
     subs: Vec<N>,
     words: Vec<String>,
     max_param: Option<u64>,
+    constrained_sig: bool,
     /// Nodes we may still copy into or out of substitutions (guards against expansion).
     budget: usize,
 }
@@ -203,7 +213,7 @@ fn is_lower(c: u8) -> bool {
 
 impl<'a> D<'a> {
     fn new(s: &'a [u8]) -> Self {
-        D { s, pos: 0, stack: Vec::new(), subs: Vec::new(), words: Vec::new(), max_param: None, budget: 200_000 }
+        D { s, pos: 0, stack: Vec::new(), subs: Vec::new(), words: Vec::new(), max_param: None, constrained_sig: false, budget: 200_000 }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -283,6 +293,7 @@ impl<'a> D<'a> {
             | N::Operator(_)
             | N::EmptyList
             | N::FirstMarker
+            | N::HpRef
             | N::Throws
             | N::Async
             | N::FnMarker(_)
@@ -669,6 +680,7 @@ impl<'a> D<'a> {
             N::Ident(_)
             | N::Private(_)
             | N::Operator(_)
+            | N::HpRef
             | N::FirstMarker
             | N::Throws
             | N::Async
@@ -822,7 +834,7 @@ impl<'a> D<'a> {
     fn shape_ok(&self, top_func: bool, need_name: bool) -> bool {
         let st = &self.stack;
         let at = |i: usize| i.checked_sub(1).and_then(|j| st.get(j));
-        let typeish = |n: Option<&N>| matches!(n, Some(n) if !matches!(n, N::Ident(_) | N::Private(_) | N::Operator(_) | N::FirstMarker | N::Throws | N::Async | N::FnMarker(_) | N::Requirement(_) | N::Sig { .. } | N::Module(_)));
+        let typeish = |n: Option<&N>| matches!(n, Some(n) if !matches!(n, N::Ident(_) | N::Private(_) | N::Operator(_) | N::FirstMarker | N::HpRef | N::Throws | N::Async | N::FnMarker(_) | N::Requirement(_) | N::Sig { .. } | N::Module(_)));
         let mut i = st.len();
         if matches!(at(i), Some(N::Sig { .. })) {
             i -= 1;
@@ -1031,7 +1043,7 @@ impl<'a> D<'a> {
     /// A whole type as the operand of a witness accessor. A module, a name, a member or another
     /// global (a metadata or witness symbol) before it is not one.
     fn witness_type(&mut self) -> R<N> {
-        if matches!(self.stack.last(), Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. })) {
+        if matches!(self.stack.last(), Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. } | N::OpaqueDecl(_))) {
             return Err("witness operand is not a type".into());
         }
         self.pop_type()
@@ -1083,6 +1095,20 @@ impl<'a> D<'a> {
     /// private name, then the `_` that ends it. Only the name is printed; the context is read and
     /// dropped, as `swift-demangle` prints it. A bare name, a type or module in place of the name,
     /// or any other context is rejected.
+    /// `Tb`: a type and the protocol it conforms to. `swift-demangle` prints "base conformance
+    /// descriptor for <type>: <protocol>". The type is a full type; the protocol is read with
+    /// `pop_protocol`, so a context plus a name with no `P` kind letter, or a standard
+    /// protocol such as `SH`, both work.
+    fn base_conformance_descriptor(&mut self) -> R<()> {
+        let proto = self.pop_protocol()?;
+        if !matches!(proto, N::Nominal { kind: 'P', .. }) {
+            return Err("base conformance descriptor protocol is not a protocol".into());
+        }
+        let ty = self.witness_type()?;
+        let text = format!("base conformance descriptor for {}: {}", render(&ty, 0), render(&proto, 0));
+        self.push(N::Global { prefix: text, inner: Box::new(N::EmptyList), suffix: String::new() })
+    }
+
     fn one_time_init(&mut self, what: &str) -> R<()> {
         if !matches!(self.pop()?, N::FirstMarker) {
             return Err("one-time initialization without a name marker".into());
@@ -1096,6 +1122,59 @@ impl<'a> D<'a> {
             _ => return Err("expected a context".into()),
         }
         self.push(N::Global { prefix: what.into(), inner: Box::new(name), suffix: String::new() })
+    }
+
+    /// `Ts<n>`: a generic pre-specialization of an entity for a list of generic arguments that
+    /// precede this operator on the stack, separated by `FirstMarker`s. The trailing single digit is a
+    /// specialization id and is not printed.
+    fn generic_pre_specialization(&mut self) -> R<()> {
+        if self.stack.len() < 2 {
+            return Err("generic pre-specialization without arguments".into());
+        }
+        let mut args = Vec::new();
+        let mut saw_boundary = false;
+        while self.stack.len() > 1 {
+            let n = self.pop()?;
+            if matches!(n, N::FirstMarker) {
+                saw_boundary = true;
+                continue;
+            }
+            if matches!(
+                n,
+                N::Ident(_)
+                    | N::Private(_)
+                    | N::Operator(_)
+                    | N::EmptyList
+                    | N::Throws
+                    | N::Async
+                    | N::FnMarker(_)
+                    | N::Requirement(_)
+                    | N::Sig { .. }
+                    | N::Module(_)
+            ) {
+                return Err("expected a type argument".into());
+            }
+            args.push(n);
+        }
+        if !saw_boundary {
+            return Err("generic pre-specialization without a boundary".into());
+        }
+        if args.is_empty() {
+            return Err("generic pre-specialization without arguments".into());
+        }
+        args.reverse();
+        let entity = self.pop_type()?;
+        // A node's weight leaves out the text a `Global` carries in its prefix, so a repeated
+        // substitution copies an earlier pre-specialization for almost nothing. Charge the text
+        // each argument renders to before joining it, or every stage multiplies the output.
+        let mut texts = Vec::with_capacity(args.len());
+        for n in &args {
+            let text = render(n, 0);
+            self.budget = self.budget.checked_sub(text.len()).ok_or("symbol expands too much")?;
+            texts.push(text);
+        }
+        let prefix = format!("generic pre-specialization <{}> of", texts.join(", "));
+        self.push(N::Global { prefix, inner: Box::new(entity), suffix: String::new() })
     }
 
     /// `TL`: the protocol requirements base descriptor of a protocol, the descriptor the runtime
@@ -1382,11 +1461,15 @@ impl<'a> D<'a> {
                 self.push(t)
             }
             b'E' => {
-                let _sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
+                let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
+                let (constraints, list_params) = match sig {
+                    Some(N::Sig { reqs, list_params }) => (reqs, list_params),
+                    _ => (Vec::new(), true),
+                };
                 let module = self.pop_context()?;
                 let ty = self.pop_type()?;
                 // Extensions take no substitution slot.
-                self.push(N::Extension { module: Box::new(module), ty: Box::new(ty) })
+                self.push(N::Extension { module: Box::new(module), ty: Box::new(ty), constraints, list_params })
             }
             b'F' => {
                 let ty = self.pop_entity_type(true)?;
@@ -1419,6 +1502,86 @@ impl<'a> D<'a> {
                 let n = N::Bound { base: Box::new(base), args };
                 self.add_sub(&n)?;
                 self.push(n)
+            }
+            b'H' => {
+                let k = self.next()?;
+                match k {
+                    b'C' => {
+                        // concrete-protocol-conformance: ..., then any-protocol-conformance-list,
+                        // then the protocol-conformance-ref, then the type, then `HC`.
+                        let mut nodes: Vec<N> = Vec::new();
+                        loop {
+                            if let Some(N::EmptyList) = self.stack.last() {
+                                let _ = self.stack.pop();
+                                break;
+                            }
+                            if matches!(self.stack.last(), Some(N::FirstMarker)) {
+                                let _ = self.stack.pop();
+                                let node = self.pop()?;
+                                if !matches!(node, N::Conformance { .. } | N::HpRef) {
+                                    return Err("expected a conformance".into());
+                                }
+                                nodes.push(node);
+                                break;
+                            }
+                            let node = self.pop()?;
+                            if !matches!(node, N::Conformance { .. } | N::HpRef) {
+                                return Err("expected a conformance".into());
+                            }
+                            nodes.push(node);
+                        }
+                        // The module comes first (on top) for a retroactive conformance.
+                        let module = match self.stack.last() {
+                            Some(N::HpRef) => {
+                                let _ = self.stack.pop();
+                                N::Module(String::new())
+                            }
+                            Some(N::Module(_) | N::Ident(_) | N::Extension { .. }) => self.pop()?,
+                            _ => return Err("expected a module or marker".into()),
+                        };
+                        // protocol-conformance-ref: a protocol, optionally already carrying its module
+                        // (retroactive), or a protocol followed by an `HP`/`Hp` operator which leaves
+                        // the protocol in place.
+                        let proto = self.pop()?;
+                        let proto_node = match proto {
+                            n @ N::Nominal { kind: 'P', .. } => n,
+                            N::Ident(name) | N::Private(name) | N::Operator(name) => {
+                                let ctx = self.pop_context()?;
+                                N::Nominal { kind: 'P', ctx: Box::new(ctx), name }
+                            }
+                            _ => return Err("expected a protocol".into()),
+                        };
+                        // The conforming type is any whole type beneath.
+                        let ty = self.pop_type()?;
+                        let conf = N::Conformance { ty: Box::new(ty), proto: Box::new(proto_node), module: Box::new(module) };
+                        self.push(conf)
+                    }
+                    b'P' | b'p' => self.push(N::HpRef),
+                    b'D' => {
+                        let i = self.index()?;
+                        let _ = i;
+                        Err("unsupported dependent conformance".into())
+                    }
+                    b'I' => {
+                        let i = self.index()?;
+                        let _ = i;
+                        Err("unsupported dependent conformance".into())
+                    }
+                    b'A' => {
+                        let i = self.index()?;
+                        let _ = i;
+                        Err("unsupported dependent conformance".into())
+                    }
+                    // An opaque-type conformance takes a dependent conformance, and a pack
+                    // conformance builds a node the renderer has no form for yet.
+                    b'O' => Err("unsupported dependent conformance".into()),
+                    b'X' => Err("unsupported pack conformance".into()),
+                    b'r' | b'n' | b'c' | b'F' => {
+                        // runtime-record metadata operators are not rendered yet
+                        Err("unsupported runtime record".into())
+                    }
+                    _ => Err(format!("unsupported operator 'H{}'", char::from(k))),
+                }
             }
             b'K' => self.push(N::Throws),
             b'L' => match self.next()? {
@@ -1612,6 +1775,7 @@ impl<'a> D<'a> {
                     b'd' => "direct method reference to",
                     b'A' => "partial apply forwarder for",
                     b'm' => "merged",
+                    b'b' => return self.base_conformance_descriptor(),
                     b'W' => {
                         let entity = self.pop()?;
                         let conf = self.conformance()?;
@@ -1637,6 +1801,13 @@ impl<'a> D<'a> {
                     b'l' => return self.associated_type_descriptor(),
                     b'n' => return self.associated_conformance_descriptor(),
                     b'v' => return self.outlined_variable(),
+                    b's' => {
+                        let c = self.next()?;
+                        if !c.is_ascii_digit() {
+                            return Err("specialization id".into());
+                        }
+                        return self.generic_pre_specialization();
+                    }
                     b'L' => return self.protocol_requirements_base_descriptor(),
                     b'g' => return self.generic_specialization(),
                     b'x' => "dynamically replaceable key for",
@@ -1881,8 +2052,10 @@ impl<'a> D<'a> {
                     reqs.push(r);
                 }
                 reqs.reverse();
+                let list_params = !self.constrained_sig;
+                self.constrained_sig = false;
                 self.note_param(0);
-                self.push(N::Sig { reqs })
+                self.push(N::Sig { reqs, list_params })
             }
             b'm' => {
                 let t = self.pop_type()?;
@@ -1913,6 +2086,20 @@ impl<'a> D<'a> {
                     self.note_param(i);
                     self.push(N::Param(0, i))
                 }
+            }
+            b'r' => {
+                if !matches!(self.stack.last(), Some(N::Requirement(_))) {
+                    return Err("constrained extension without a requirement".into());
+                }
+                if self.constrained_sig {
+                    return Err("duplicate constrained signature operator".into());
+                }
+                // Only the `rl` form, with no parameter counts between, is supported.
+                if self.peek() != Some(b'l') {
+                    return Err("constrained signature without its terminator".into());
+                }
+                self.constrained_sig = true;
+                Ok(())
             }
             b's' => self.push(N::Module("Swift".into())),
             b't' => {
@@ -1966,6 +2153,16 @@ impl<'a> D<'a> {
                 self.push(N::Param(0, 0))
             }
             b'y' => self.push(N::EmptyList),
+            b'g' => {
+                let i = self.index()?;
+                if i >= 1 << 31 {
+                    return Err("retroactive index too large".into());
+                }
+                if !matches!(self.stack.last(), Some(N::Conformance { .. })) {
+                    return Err("expected a conformance".into());
+                }
+                Ok(())
+            }
             b'h' => {
                 let t = self.pop_type()?;
                 if matches!(t, N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. }) {
@@ -1988,7 +2185,7 @@ fn type_arg_allowed(n: &N) -> bool {
     match n {
         N::Global { .. } | N::Entity { .. } | N::Conformance { .. } => false,
         N::Nominal { ctx, .. } => type_arg_allowed(ctx),
-        N::Extension { module, ty } => type_arg_allowed(module) && type_arg_allowed(ty),
+        N::Extension { module, ty, .. } => type_arg_allowed(module) && type_arg_allowed(ty),
         N::Bound { base, args } => type_arg_allowed(base) && args.iter().all(type_arg_allowed),
         N::Tuple(elems) => elems.iter().all(|(_, x)| type_arg_allowed(x)),
         N::Func { params, result, attrs } => {
@@ -2020,7 +2217,9 @@ fn weight(n: &N, depth: usize) -> usize {
     let d = depth + 1;
     let kids: usize = match n {
         N::Nominal { ctx, .. } => weight(ctx, d),
-        N::Extension { module, ty } => weight(module, d).saturating_add(weight(ty, d)),
+        N::Extension { module, ty, constraints, .. } => {
+            constraints.iter().fold(weight(module, d).saturating_add(weight(ty, d)), |a, c| a.saturating_add(c.len()))
+        }
         N::Bound { base, args } => args.iter().fold(weight(base, d), |a, x| a.saturating_add(weight(x, d))),
         N::Tuple(t) => t.iter().fold(0usize, |a, (_, x)| a.saturating_add(weight(x, d))),
         N::Func { params, result, attrs } => {
@@ -2037,7 +2236,7 @@ fn weight(n: &N, depth: usize) -> usize {
         N::Generic { sig, ty } => weight(sig, d).saturating_add(weight(ty, d)),
         N::Entity { ctx, ty, .. } => weight(ctx, d).saturating_add(ty.as_ref().map_or(0, |t| weight(t, d))),
         N::Conformance { ty, proto, module } => weight(ty, d).saturating_add(weight(proto, d)).saturating_add(weight(module, d)),
-        N::Global { inner, .. } => weight(inner, d),
+        N::Global { inner, prefix, suffix } => weight(inner, d).saturating_add(prefix.len()).saturating_add(suffix.len()),
         _ => 0,
     };
     kids.saturating_add(1)
@@ -2079,7 +2278,23 @@ fn path(n: &N, depth: usize) -> String {
         N::Nominal { ctx, name, .. } => format!("{}.{name}", path(ctx, depth + 1)),
         // An extension is printed with its declaring module in parentheses before the extended
         // type, as in `(extension in Foundation):Swift.String.Encoding`.
-        N::Extension { module, ty } => format!("(extension in {}):{}", path(module, depth + 1), path(ty, depth + 1)),
+        N::Extension { module, ty, constraints, list_params } => {
+            let base = format!("(extension in {}):{}", path(module, depth + 1), path(ty, depth + 1));
+            if constraints.is_empty() {
+                base
+            } else if *list_params {
+                let mp = max_param(ty, depth + 1);
+                let params: Vec<String> = (0..=mp.min(1023)).map(|i| param_name(0, i)).collect();
+                // Compact rare empties (should not happen for normal extension constraints).
+                if params.is_empty() {
+                    format!("{base}< where {}>", constraints.join(", "))
+                } else {
+                    format!("{base}<{} where {}>", params.join(", "), constraints.join(", "))
+                }
+            } else {
+                format!("{base}< where {}>", constraints.join(", "))
+            }
+        }
         other => render(other, depth + 1),
     }
 }
@@ -2109,9 +2324,15 @@ fn params_text(p: &N, labels: &[Option<String>], depth: usize) -> String {
 }
 
 fn sig_text(sig: &N, max_param: u64) -> String {
-    let N::Sig { reqs } = sig else { return String::new() };
-    let params: Vec<String> = (0..=max_param.min(1023)).map(|i| param_name(0, i)).collect();
-    if reqs.is_empty() { format!("<{}>", params.join(", ")) } else { format!("<{} where {}>", params.join(", "), reqs.join(", ")) }
+    let N::Sig { reqs, list_params } = sig else { return String::new() };
+    let params: Vec<String> = if *list_params { (0..=max_param.min(1023)).map(|i| param_name(0, i)).collect() } else { Vec::new() };
+    if reqs.is_empty() {
+        if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) }
+    } else if params.is_empty() {
+        format!("< where {}>", reqs.join(", "))
+    } else {
+        format!("<{} where {}>", params.join(", "), reqs.join(", "))
+    }
 }
 
 fn max_param(n: &N, depth: usize) -> u64 {
@@ -2205,6 +2426,10 @@ fn render(n: &N, depth: usize) -> String {
         N::Ident(s) | N::Private(s) | N::Operator(s) | N::Module(s) | N::Builtin(s) => s.clone(),
         N::Nominal { .. } | N::Extension { .. } => path(n, d),
         N::Bound { base, args } => {
+            let mut args: Vec<N> = args.clone();
+            while matches!(args.last(), Some(N::Conformance { .. })) {
+                args.pop();
+            }
             let b = path(base, d);
             match (b.as_str(), args.as_slice()) {
                 ("Swift.Array", [t]) => format!("[{}]", render(t, d)),
@@ -2249,7 +2474,7 @@ fn render(n: &N, depth: usize) -> String {
         N::Opaque => "some".into(),
         N::OpaqueDecl(decl) => format!("<<opaque return type of {}>>", render(decl, d)),
         N::OpaqueRef { decl, index } => format!("<<opaque return type of {}>>.{index}", render(decl, d)),
-        N::EmptyList | N::FirstMarker | N::Throws | N::Async | N::FnMarker(_) => String::new(),
+        N::EmptyList | N::FirstMarker | N::HpRef | N::Throws | N::Async | N::FnMarker(_) => String::new(),
         N::Requirement(r) => r.clone(),
         N::Sig { .. } => sig_text(n, 0),
         N::Conformance { ty, proto, module } => format!("{} : {} in {}", render(ty, d), path(proto, d), path(module, d)),
