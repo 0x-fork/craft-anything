@@ -5781,3 +5781,87 @@ fn the_project_screen_looks_where_the_sessions_cargo_environment_says() {
     let mut h = opened(CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() });
     assert!(wait(&mut h, |a| a.facts.program), "the build the given CARGO_TARGET_DIR holds is found");
 }
+
+/// #57: what a study saved can be browsed by kind without running anything again, by keyboard: the
+/// kinds are buttons that say which one is showing, a record is picked with Enter, and "Ask about
+/// this" puts the keyboard in the agent's box with that record attached to the next message.
+#[test]
+fn saved_findings_are_browsed_and_asked_about_by_keyboard() {
+    use craft_anything_ui_egui::state::Fill;
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+        demo::fill_workbench(&mut a);
+        a.state.rail = RailKind::Saved;
+        a
+    });
+    h.run_steps(4);
+    assert!(wait(&mut h, |a| matches!(a.state.lists.get(&RailKind::Saved), Some(Fill::Value(_)))), "the saved findings were read");
+    h.run_steps(2);
+    // A kind's button reads its name, then how many records it holds.
+    let label = |h: &Harness<'static, CraftApp>, kind: &str| {
+        let Some(Fill::Value(v)) = h.state().state.lists.get(&RailKind::Saved) else { panic!("no saved findings") };
+        let g = v["groups"].as_array().unwrap().iter().find(|g| g["title"] == kind).expect("the kind");
+        format!("{kind} {}", g["count"])
+    };
+    let selected =
+        |h: &Harness<'static, CraftApp>, kind: &str| h.get_by_label(&label(h, kind)).accesskit_node().toggled().map(|t| t == egui::accesskit::Toggled::True);
+    assert_eq!(selected(&h, "Functions"), Some(true), "the first kind shows first");
+    assert_eq!(selected(&h, "Decompiled"), Some(false));
+
+    // Tab from the first kind to Decompiled (Strings, Imports, Call graph come between), then Enter.
+    h.get_by_label(&label(&h, "Functions")).focus();
+    h.run_steps(2);
+    for _ in 0..4 {
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+    }
+    assert!(h.get_by_label(&label(&h, "Decompiled")).is_focused(), "Tab reaches the kinds in order");
+    h.key_press(egui::Key::Enter);
+    assert!(wait(&mut h, |a| a.state.saved_group == craft_anything_engine::tools::evidence_groups::Group::Decompiled
+        && matches!(a.state.lists.get(&RailKind::Saved), Some(Fill::Value(v)) if v["group"] == "decompiled")));
+    h.run_steps(2);
+    assert_eq!(selected(&h, "Decompiled"), Some(true), "the kind showing is reported as on (egui reports a selected state as toggled)");
+    assert_eq!(selected(&h, "Functions"), Some(false));
+    assert!(h.get_by_label(&label(&h, "Decompiled")).is_focused(), "focus stays on the kind after it loads");
+
+    // Past the last kind (Other) is the demo's saved pseudo-C record; Enter shows it.
+    h.key_press(egui::Key::Tab);
+    h.run_steps(1);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    let record = demo::percent_evidence().expect("the demo's pseudo-C record");
+    // The summary also shows in the Pseudo-C view; the row is the one with a selected state.
+    fn rows(h: &Harness<'static, CraftApp>, label: &str) -> Vec<(bool, bool)> {
+        h.query_all_by_label(label).filter_map(|n| n.accesskit_node().toggled().map(|t| (n.is_focused(), t == egui::accesskit::Toggled::True))).collect()
+    }
+    assert_eq!(rows(&h, &record.summary), vec![(true, false)], "Tab reaches the one row for the record, not yet selected");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().state.selected_evidence.as_deref(), Some(record.id.as_str()));
+    assert_eq!(rows(&h, &record.summary), vec![(true, true)], "the picked record is reported as on, and keeps focus");
+
+    // The Inspector offers to ask about it; Enter on it attaches the record and moves the keyboard.
+    h.get_by_label("Ask about this").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    let attached = h.state().state.chat_attachment.clone().expect("the record is attached");
+    assert_eq!(attached.evidence_id, record.id);
+    assert_eq!(attached.operation, "native_function_pseudocode");
+    assert!(h.get_by_label("Ask a question").is_focused(), "the keyboard is in the agent's box");
+    h.get_by_label_contains("Attached:");
+    h.get_by_label("Remove the attachment");
+
+    // Sent, the message shows what it was about; without an AI nothing more is sent anywhere.
+    h.state_mut().state.backend = None;
+    h.get_by_label("Ask a question").type_text("What calls this?");
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.state().state.chat_attachment.is_none(), "an attachment goes with one message");
+    assert!(
+        h.state().state.chat.iter().any(|i| matches!(i, ChatItem::User(t) if t.starts_with("What calls this?") && t.contains("Attached:"))),
+        "the message shows its attachment"
+    );
+}

@@ -2640,6 +2640,13 @@ Gaps found while using the app for real projects.
       "Build: <project>" stream. Part of #547.
 - [ ] Read an agent's raw stream over MCP. The record lives in `crates/ai` (L5), so it needs a way
       for that layer to register tools (R1.7) or a home in the engine. Part of #547.
+- [x] The workbench's Saved findings list shows what studies already saved, by kind (functions,
+      strings, imports, call graph, decompiled, other; `core_evidence_groups_list`), without running
+      anything again, and "Ask about this" on a record attaches it to the next chat message, so the
+      AI reads it with `core_evidence_browse` and looks further (#57)
+      - claimed: ilijachrchev, branch feature/57-browse-deep-findings
+- [ ] Ask about one row inside a saved record (one function of a saved functions list, one
+      string), not only the whole record (#57)
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress

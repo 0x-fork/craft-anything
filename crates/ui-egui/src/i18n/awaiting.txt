@@ -97,6 +97,12 @@ streaming
 succeeded
 {n} entries, {kb} KB kept
 {n} older ones let go
+Saved findings by kind
+No saved findings yet
+What tools find is saved here; nothing runs again to show it.
+Ask about this
+Attached: {what}
+Remove the attachment
 Extracted by
 No separate AI
 The builder takes what it needs itself.
