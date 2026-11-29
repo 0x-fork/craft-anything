@@ -5337,9 +5337,10 @@ fn the_custom_form_keeps_its_buttons_level_and_its_status_line_put() {
     assert_eq!(add.height(), test.height(), "Add {add:?} vs Test {test:?}");
     assert_eq!(add.top(), test.top());
     // Every control in the form has one left edge and one right edge, and Add ends there too.
+    // The form is drawn after the AI cards, whose billing line can also read "API key".
     let edges = |h: &Harness<'static, CraftApp>| {
         ["Service", "AI name", "Server address", "API key", "Model"].map(|l| {
-            let r = h.get_by_label(l).rect();
+            let r = h.get_all_by_label(l).last().expect("the form field").rect();
             (l, r.left(), r.right())
         })
     };

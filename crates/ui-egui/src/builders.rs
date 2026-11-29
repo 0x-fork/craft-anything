@@ -351,6 +351,7 @@ impl CraftApp {
         // The suggestion field caches what was typed by backend name. A new program means that
         // cached command is stale: drop it so the field reloads the saved command.
         self.state.remote_commands.remove(name);
+        forget_agent_sign_in(self, name);
         let (hub, name) = (self.hub.clone(), name.to_string());
         self.jobs.spawn(tr("Set an AI's program"), false, move |_| {
             hub.set_command(&name, program.as_deref()).map_err(|e| e.message)?;
@@ -361,6 +362,7 @@ impl CraftApp {
     /// Keep an agent app's sign-in, settings and sessions in this folder, so the AI is another
     /// account (`None`: its usual folder again).
     pub fn set_agent_folder(&mut self, name: &str, folder: Option<String>) {
+        forget_agent_sign_in(self, name);
         let (hub, name) = (self.hub.clone(), name.to_string());
         self.jobs.spawn(tr("Set an AI's folder"), false, move |_| {
             hub.set_config_dir(&name, folder.as_deref()).map_err(|e| e.message)?;
@@ -382,6 +384,15 @@ impl CraftApp {
     pub fn need_builder(&mut self, start: bool) {
         self.detect_backends();
         self.state.modal = Some(Modal::NeedBuilder { start });
+    }
+}
+
+/// A new program or folder can be another account (#170): stop naming the one the last check
+/// found, and don't keep what a check still running finds for the old setup.
+fn forget_agent_sign_in(app: &mut CraftApp, name: &str) {
+    app.agent_sign_ins.remove(name);
+    if app.agent_connections.get(name) == Some(&None) {
+        app.stale_agent_checks.insert(name.to_string());
     }
 }
 
