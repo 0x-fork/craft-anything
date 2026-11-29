@@ -181,7 +181,9 @@ CLI_WRAPPER
         "$NFPM_STAGE/usr/share/metainfo/$APP_ID.metainfo.xml" >"$NFPM_STAGE/usr/share/metainfo/$NIGHTLY_DESK_ID.metainfo.xml"
     rm -f "$NFPM_STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
     rm -rf "$NFPM_STAGE/usr/share/icons/hicolor"
-    install -Dm644 "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" \
+    NIGHTLY_ICON="$ROOT/assets/app-icon/craft-anything-nightly.png"
+    [[ -f "$NIGHTLY_ICON" ]] || NIGHTLY_ICON="$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png"
+    install -Dm644 "$NIGHTLY_ICON" \
       "$NFPM_STAGE/usr/share/icons/hicolor/256x256/apps/$NIGHTLY_DESK_ID.png"
   fi
   # nfpm expands env vars in fields like `version` and `arch`, but not in `contents[].src`.
@@ -234,9 +236,11 @@ APPRUN
         "$APPDIR/usr/share/metainfo/$APP_ID.metainfo.xml" >"$APPDIR/usr/share/metainfo/$APPIMAGE_ID.metainfo.xml"
     rm -f "$APPDIR/usr/share/metainfo/$APP_ID.metainfo.xml"
     rm -rf "$APPDIR/usr/share/icons/hicolor"
-    install -Dm644 "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" \
+    NIGHTLY_ICON="$ROOT/assets/app-icon/craft-anything-nightly.png"
+    [[ -f "$NIGHTLY_ICON" ]] || NIGHTLY_ICON="$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png"
+    install -Dm644 "$NIGHTLY_ICON" \
       "$APPDIR/usr/share/icons/hicolor/256x256/apps/$APPIMAGE_ID.png"
-    cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APPIMAGE_ID.png"
+    cp "$NIGHTLY_ICON" "$APPDIR/$APPIMAGE_ID.png"
     ln -s "$APPIMAGE_ID.png" "$APPDIR/.DirIcon"
   else
     # AppRun is a script, not a symlink: it installs the .desktop entry and icons into
