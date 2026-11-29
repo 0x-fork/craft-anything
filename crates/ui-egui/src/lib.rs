@@ -1487,7 +1487,8 @@ impl CraftApp {
         let kind = self.state.rail;
         // A stale snapshot (the session was busy) would pick the old target's tool; the
         // workbench asks again each frame while the list is idle.
-        if kind == RailKind::Targets || self.view.active.is_none() || self.view_dirty {
+        // Saved findings come from the evidence, so they show with nothing open too.
+        if kind == RailKind::Targets || (self.view.active.is_none() && kind != RailKind::Saved) || self.view_dirty {
             return;
         }
         if matches!(self.state.lists.get(&kind), None | Some(Fill::Idle)) {
@@ -1496,6 +1497,10 @@ impl CraftApp {
     }
 
     pub fn load_rail(&mut self, kind: RailKind) {
+        if kind == RailKind::Saved {
+            self.load_saved();
+            return;
+        }
         let target = self.view.active_target().map(|t| (t.kind, t.path.display().to_string()));
         let Some(tool) = self.first_tool(kind.tools(target.as_ref().map(|t| t.0))) else {
             self.state.lists.insert(kind, Fill::Unavailable(i18n::trf("{name} isn't available yet in this build.", &[("name", &tr(kind.title()))])));
@@ -1508,6 +1513,18 @@ impl CraftApp {
         let path = target.map(|t| t.1).unwrap_or_default();
         let params = self.params_for(tool, &[("offset", json!(0)), ("limit", json!(2000)), ("input_path", json!(path))]);
         self.run_tool(tool, params, Route::Rail(kind), Consent::NotAsked);
+    }
+
+    /// Read one kind of saved findings (`core_evidence_groups_list`) into the Saved findings list.
+    pub fn load_saved(&mut self) {
+        use craft_anything_engine::tools::evidence_groups::GROUPS_TOOL;
+        self.state.saved_seen = Some(self.view.ledger_len);
+        if let Some(blocked) = self.blocked(GROUPS_TOOL) {
+            self.state.lists.insert(RailKind::Saved, blocked);
+            return;
+        }
+        let params = json!({"group": self.state.saved_group, "offset": 0, "limit": 500});
+        self.run_tool(GROUPS_TOOL, params, Route::Rail(RailKind::Saved), Consent::NotAsked);
     }
 
     /// `Some(Fill::Blocked)` when a tool can't run right now (checked without waiting).
@@ -1657,7 +1674,13 @@ impl CraftApp {
         if text.is_empty() {
             return;
         }
-        self.state.chat.push(ChatItem::User(text.clone()));
+        // A saved item attached with "Ask about this" goes with this message, and is shown with it.
+        let attachment = self.state.chat_attachment.take();
+        let shown = match &attachment {
+            Some(a) => format!("{text}\n\n{}", i18n::trf("Attached: {what}", &[("what", &a.label)])),
+            None => text.clone(),
+        };
+        self.state.chat.push(ChatItem::User(shown));
         if self.state.backend.is_some() {
             // Each message to this AI is a choice too: an AI that finishes connecting meanwhile
             // doesn't take over (and stop) the answer.
@@ -1693,6 +1716,10 @@ impl CraftApp {
                 format!("{text}\n\n(Explain like I'm new to this: plain words, short sentences, no jargon.)")
             } else {
                 text
+            };
+            let sent = match &attachment {
+                Some(a) => format!("{sent}\n\n{}", a.for_ai()),
+                None => sent,
             };
             c.send(&sent);
             return;
