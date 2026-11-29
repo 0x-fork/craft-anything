@@ -559,6 +559,24 @@ coverage and secrets passed. The companion CLI was built with locked dependencie
 
 | Plan steps stopped at a run's end | A run that finishes (ready, failed or paused) marks still-open steps `Stopped` on the plan card instead of leaving them "Doing" until the card is folded (#504). The stopped steps stay in the saved conversation (`FEED_VERSION` 5); a later run's checklist updates the list again, and a plan left partly unticked still shows with its stopped steps | Regression tests in `ai::rebuild::feed` (ready, paused and no-checklist finishes, a later run taking the list over) and an engine save/load round trip of a stopped step; the checklist draws a warning circle for stopped steps. Not checked: a live desktop run |
 
+### Requested website language
+
+Website checks retain an explicit language choice from the initial request and delivered
+follow-ups, including an explicit return to the original language. The choice survives ordinary
+manifest saves, restart and project copies; changing it invalidates a kept check. Recognition
+accepts supported simple commands and locale tags, and leaves ambiguous or quoted requests alone.
+
+Word and heading comparison changes to a declared-language check only when the original capture
+shows a different language or script. Same-language requests, including case and regional
+variants, keep the usual missing-content feedback. Missing or invalid original-language evidence
+keeps text comparison and reports the uncertainty. A language declaration does not prove
+translation quality. Visual, structure, health and accessibility checks continue, including
+language measurements for routes with no reference screenshots. Unpaired translated controls
+remain unknown; pairing them is separate R2.7 work.
+
+This change uses the existing note delivery and queued-request recovery. Cross-process manifest
+coordination, persistent note identity and note completion are separate work.
+
 ### Builder retry policy
 
 Builder failures carry a typed reason through `Conversation::last_failure`. Typed authentication,

@@ -1,6 +1,9 @@
 use super::check::build_check;
 use super::*;
 
+#[path = "website_language_tests.rs"]
+mod website_language;
+
 #[path = "note_progress_tests.rs"]
 mod note_progress;
 
@@ -563,7 +566,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
     };
-    assert!(w.added(&mut ws, true, true).is_none(), "nothing added, nothing to say");
+    assert!(w.added(&mut ws, true, true).unwrap().is_none(), "nothing added, nothing to say");
     use craft_anything_engine::questions::{self, AskedQuestion};
     let asked = AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src.".into(), true, "Stand-in".into(), None, 0) };
     questions::add(&ws, asked.clone()).unwrap();
@@ -579,14 +582,14 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
     notes.lock().unwrap().push(note(9, "Older"));
     std::thread::sleep(Duration::from_millis(5));
     craft_anything_engine::tools::deep::stop_for(&ws.root).unwrap();
-    w.added(&mut ws, true, true).unwrap();
+    w.added(&mut ws, true, true).unwrap().unwrap();
     assert!(craft_anything_engine::tools::deep::stopped(&ws.root), "a note from before the stop doesn't undo it");
     let _ = rx.try_iter().count();
     std::thread::sleep(Duration::from_millis(5));
     let mut first = note(1, "Make it faster");
     first.questions = vec![asked];
     notes.lock().unwrap().extend([first, note(2, "A blue sky")]);
-    let (p, more) = w.added(&mut ws, true, true).unwrap();
+    let (p, more) = w.added(&mut ws, true, true).unwrap().unwrap();
     assert!(!craft_anything_engine::tools::deep::stopped(&ws.root), "a note is a new request, so Ghidra may run again");
     assert!(p.contains("where is the score kept") && p.contains("- Make it faster (pictures: a.png)\n- A blue sky"), "{p}");
     assert_eq!(more.len(), 1, "the question is marked told after the turn");
@@ -726,7 +729,7 @@ fn a_note_left_before_a_stop_keeps_it_across_a_restart() {
         assert_eq!(left.len(), 1, "the note was left for the next run");
         let run = bare_run(ws);
         run.restore_left(left);
-        notes_worker(ws, &run).added(ws, true, true).expect("the left note is read");
+        notes_worker(ws, &run).added(ws, true, true).unwrap().expect("the left note is read");
         assert!(run.waiting().is_empty(), "the builder took it");
         deep::stopped(&ws.root)
     }
@@ -3489,7 +3492,7 @@ fn a_check_that_worked_stands_while_nothing_it_looks_at_changes() {
     let runs = Cell::new(0);
     let worked = Cell::new(true);
     let check = |ws: &Workspace, round| {
-        w.checks_unless_unchanged(ws, &SheetKind, round, || {
+        w.checks_unless_unchanged(ws, &SheetKind, round, |_| {
             runs.set(runs.get() + 1);
             Ok(vec![CheckResult::new(CheckResult::BUILD, round, worked.get(), "built")])
         })
@@ -3514,7 +3517,7 @@ fn a_check_that_worked_stands_while_nothing_it_looks_at_changes() {
     assert_eq!(runs.get(), 3);
     let deep = check_worker(&ws, true);
     *deep.kept_checks.lock().unwrap_or_else(PoisonError::into_inner) = std::mem::take(&mut *w.kept_checks.lock().unwrap_or_else(PoisonError::into_inner));
-    deep.checks_unless_unchanged(&ws, &SheetKind, 5, || {
+    deep.checks_unless_unchanged(&ws, &SheetKind, 5, |_| {
         runs.set(runs.get() + 1);
         Ok(vec![CheckResult::new(CheckResult::BUILD, 5, true, "built")])
     })
@@ -3537,7 +3540,7 @@ fn a_check_that_worked_stands_while_nothing_it_looks_at_changes() {
     let progress = BuildProgress { checked: saved.clone(), ..BuildProgress::default() };
     let next_run = check_worker(&ws, false);
     *next_run.kept_checks.lock().unwrap_or_else(PoisonError::into_inner) = kept_check::KeptChecks::from_saved(&progress, &ws);
-    let again = next_run.checks_unless_unchanged(&ws, &SheetKind, 9, || panic!("an unchanged build isn't checked again")).unwrap();
+    let again = next_run.checks_unless_unchanged(&ws, &SheetKind, 9, |_| panic!("an unchanged build isn't checked again")).unwrap();
     assert_eq!((again[0].round, again[0].note.as_str()), (9, "built"));
     // A copy of the project, with the same files, checks its own build.
     let other = tempfile::tempdir().unwrap();
@@ -3548,7 +3551,7 @@ fn a_check_that_worked_stands_while_nothing_it_looks_at_changes() {
     std::fs::copy(ws.reference_dir().join("look.png"), copy.reference_dir().join("look.png")).unwrap();
     let copied = Cell::new(false);
     next_run
-        .checks_unless_unchanged(&copy, &SheetKind, 10, || {
+        .checks_unless_unchanged(&copy, &SheetKind, 10, |_| {
             copied.set(true);
             Ok(Vec::new())
         })
@@ -4621,14 +4624,14 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
     assert_eq!(notes::claim(&dir), ["make the header blue"]);
     std::fs::rename(dir.join("2.wait"), dir.join("2.json")).unwrap();
     craft_anything_engine::tools::deep::stop_for(&ws.root).unwrap();
-    w.relay_read_notes(&ws);
+    w.relay_read_notes(&mut ws).unwrap();
     assert!(!craft_anything_engine::tools::deep::stopped(&ws.root), "a note the hook took is a new request too");
     assert!(questions::untold(&ws, false).is_empty(), "the answers in a read note are told");
     let shown: Vec<String> = rx.try_iter().filter_map(|e| if let RunEvent::Note { shown, .. } = e { Some(shown) } else { None }).collect();
     assert_eq!(shown, ["make the header blue"], "it joins the feed as soon as the builder took it");
     assert!(!notes::was_read(&dir, 1), "its files are gone");
     // After the turn, only the note nobody took is sent, and no hook can hand it over again.
-    let (follow, _) = w.added(&mut ws, true, true).unwrap();
+    let (follow, _) = w.added(&mut ws, true, true).unwrap().unwrap();
     assert!(follow.contains("add a footer") && !follow.contains("make the header blue"), "{follow}");
     assert!(notes::claim(&dir).is_empty());
 }

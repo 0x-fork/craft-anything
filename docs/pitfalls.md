@@ -1450,3 +1450,10 @@ scroll request: combine selection and focus when both fit, otherwise keep focus 
 reserved 40 points became 64 and the row under the prompt box fell below the window. Where a
 fixed part must fit, set `min_scrolled_height(0.0)` and `max_height` on the scrolling part, and
 test the smallest window at the highest zoom.
+
+**Naming a language did not establish that a page needed translation.** An English request for
+an English original must retain missing-word and heading feedback. Compare the requested locale
+with the original capture before changing the content check; do not use the rebuilt page's own
+declaration to decide that translation was requested. Missing original-language evidence stays
+unknown and keeps content comparison. Saved language choices, check-cache keys and the check
+itself must use the same workspace snapshot.
