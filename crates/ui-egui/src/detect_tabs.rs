@@ -1,8 +1,8 @@
 //! Splitting what Detect found into the two things a person is choosing between: a coding agent
-//! already installed and signed in (it runs on the person's own subscription, no key), and an API
-//! provider (a key, billed per token, or a model server). Without the split, eight more providers
-//! push the coding agents off the screen. Coding agents come first: most people asked for a key
-//! they never needed (#186).
+//! already installed (many run on the person's own subscription once signed in, with no key) and an
+//! API provider (a key, billed per token, or a model server). Without the split, eight more
+//! providers push the coding agents off the screen. Coding agents come first: people went looking
+//! for a key they didn't need (#186). A third tab holds the form for an endpoint Detect can't find.
 
 use craft_anything_ai::Detected;
 
@@ -12,23 +12,30 @@ pub enum DetectTab {
     #[default]
     Providers,
     Harnesses,
+    /// The form for any endpoint. Nothing found belongs here, and it is never chosen for the person.
+    Custom,
 }
 
 impl DetectTab {
-    /// The tab's name on screen. "Harness" is jargon; a person knows a coding agent.
-    pub fn label(self) -> &'static str {
+    /// The tab's name on screen, before its count. "Harness" is jargon; a person knows a coding agent.
+    pub fn label(self) -> String {
+        use crate::i18n::tr;
         match self {
-            DetectTab::Harnesses => "Coding agents",
-            DetectTab::Providers => "Providers",
+            DetectTab::Harnesses => tr("Coding agents"),
+            DetectTab::Providers => tr("Providers"),
+            DetectTab::Custom => tr("Custom endpoint"),
         }
     }
 
-    /// One line under the tabs saying what the shown kind costs and needs, so nobody goes looking
-    /// for an API key they don't need (#186).
-    pub fn blurb(self) -> &'static str {
+    /// One line under the tabs saying what the shown kind needs, so nobody goes looking for a key
+    /// they don't need (#186). Not every coding agent runs without a key (Aider and Codex can use
+    /// one), so the line says "many". The form's tab explains itself.
+    pub fn blurb(self) -> Option<String> {
+        use crate::i18n::tr;
         match self {
-            DetectTab::Harnesses => "Uses the subscription you already have once you're signed in. No API key needed.",
-            DetectTab::Providers => "An API key, billed per use, or a model server such as Ollama.",
+            DetectTab::Harnesses => Some(tr("Many sign in with your own subscription, so no key is needed.")),
+            DetectTab::Providers => Some(tr("An API key, billed per use, or a model server such as llama.cpp.")),
+            DetectTab::Custom => None,
         }
     }
 }
@@ -56,49 +63,68 @@ pub fn counts(detected: &[Detected]) -> (usize, usize) {
     detected.iter().fold((0, 0), |(p, h), d| match tab_of(d) {
         DetectTab::Providers => (p + 1, h),
         DetectTab::Harnesses => (p, h + 1),
+        DetectTab::Custom => (p, h),
     })
 }
 
 /// Which tab to show. A tab the person clicked stays, even when it is empty: that is how its "nothing
-/// of this kind was found" line is read. The automatic first choice is a coding agent whenever one
-/// was found, since it needs no key (#186), and otherwise the tab that has something, so adding the
-/// only provider never opens on an empty screen.
+/// of this kind was found" line is read. The automatic first choice is coding agents whenever one
+/// was found (#186), otherwise the tab that has something, so adding the only provider never opens
+/// on an empty screen.
 pub fn resolve(chosen: Option<DetectTab>, providers: usize, harnesses: usize) -> DetectTab {
     match chosen {
         Some(tab) => tab,
-        None if harnesses > 0 => DetectTab::Harnesses,
-        None if providers > 0 => DetectTab::Providers,
+        None if harnesses == 0 && providers > 0 => DetectTab::Providers,
         None => DetectTab::Harnesses,
     }
 }
 
-/// Draw the two tabs and return the one that is showing. An empty tab is dimmed, not disabled: it
-/// still opens, and says what is missing.
+/// Draw the tabs (the shared segmented switch, so they match every other switch) and return the
+/// one that is showing. An empty tab still opens, and says what is missing; its count says "(0)".
 pub fn bar(ui: &mut egui::Ui, chosen: &mut Option<DetectTab>, detected: &[Detected]) -> DetectTab {
     let tab = ui.horizontal_wrapped(|ui| buttons(ui, chosen, detected)).inner;
     blurb(ui, tab);
     tab
 }
 
-/// The shown tab's line on what it needs: no key for a coding agent, a key or a server otherwise.
+/// The shown tab's line on what it needs, if it has one.
 pub fn blurb(ui: &mut egui::Ui, tab: DetectTab) {
-    let t = crate::theme::Tokens::get(ui.ctx());
-    ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(tab.blurb())).color(t.text_dim).size(crate::theme::SMALL)).wrap());
+    if let Some(line) = tab.blurb() {
+        let t = crate::theme::Tokens::get(ui.ctx());
+        ui.add(egui::Label::new(egui::RichText::new(line).color(t.text_dim).size(crate::theme::SMALL)).wrap());
+    }
 }
 
 /// Draw the tab buttons in the caller's layout, so adjacent actions share its spacing and wrapping.
 pub fn buttons(ui: &mut egui::Ui, chosen: &mut Option<DetectTab>, detected: &[Detected]) -> DetectTab {
     let (providers, harnesses) = counts(detected);
     let showing = resolve(*chosen, providers, harnesses);
-    // Coding agents first: they need no key, and a key is what people thought they had to find.
-    for (tab, count) in [(DetectTab::Harnesses, harnesses), (DetectTab::Providers, providers)] {
-        let mut text = egui::RichText::new(format!("{} ({count})", crate::i18n::tr(tab.label())));
-        if count == 0 {
-            text = text.weak();
+    // Coding agents first: many need no key, and a key is what people thought they had to find.
+    let tabs = [DetectTab::Harnesses, DetectTab::Providers, DetectTab::Custom];
+    let labels =
+        [format!("{} ({harnesses})", DetectTab::Harnesses.label()), format!("{} ({providers})", DetectTab::Providers.label()), DetectTab::Custom.label()];
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let at = tabs.iter().position(|t| *t == showing).unwrap_or_default();
+    let size = crate::theme::ControlSize::Medium;
+    let slot = ui.available_rect_before_wrap();
+    let room = (slot.right().min(ui.clip_rect().right()) - slot.left()).max(0.0);
+    let picked = if crate::widgets::segmented_width(ui, &labels, size) <= room {
+        crate::widgets::segmented(ui, &labels, at, size)
+    } else {
+        // An indivisible switch would widen a narrow or zoomed page. Keep each choice in
+        // the caller's wrapping row, with its label, selected state and ordinary keyboard action.
+        let mut picked = None;
+        for (i, label) in labels.iter().enumerate() {
+            let text = egui::RichText::new(*label).font(crate::theme::medium(size.text()));
+            let button = egui::Button::selectable(i == at, text).min_size(egui::vec2(0.0, size.height()));
+            if ui.add(button).clicked() {
+                picked = Some(i);
+            }
         }
-        if ui.selectable_label(showing == tab, text).clicked() {
-            *chosen = Some(tab);
-        }
+        picked
+    };
+    if let Some(i) = picked {
+        *chosen = tabs.get(i).copied();
     }
     showing
 }
@@ -123,13 +149,13 @@ mod tests {
         assert_eq!(counts(&all), (2, 1));
     }
 
-    /// The first choice is a coding agent whenever one was found, then the tab with something; a
-    /// click is always honoured, so an empty tab can show what it is missing.
+    /// The first choice is coding agents whenever one was found, then the tab with something; a click
+    /// is always honoured, so an empty tab can show what it is missing.
     #[test]
     fn the_default_gives_way_but_a_click_does_not() {
         assert_eq!(resolve(None, 0, 3), DetectTab::Harnesses, "only harnesses were found");
         assert_eq!(resolve(None, 2, 0), DetectTab::Providers);
-        assert_eq!(resolve(None, 5, 1), DetectTab::Harnesses, "a coding agent needs no key, so it comes first (#186)");
+        assert_eq!(resolve(None, 5, 1), DetectTab::Harnesses, "a coding agent may need no key, so it comes first (#186)");
         assert_eq!(resolve(None, 0, 0), DetectTab::Harnesses, "nothing at all: the first tab, coding agents");
         assert_eq!(resolve(Some(DetectTab::Harnesses), 2, 0), DetectTab::Harnesses, "a clicked empty tab stays");
         assert_eq!(resolve(Some(DetectTab::Providers), 0, 3), DetectTab::Providers, "a clicked empty tab stays");
@@ -158,5 +184,27 @@ mod tests {
         assert!(!can_paste_key(&with_url(BackendKind::OpenaiCompatible, Some("http://192.168.1.20:11434/v1"), false)));
         assert!(!can_paste_key(&with_url(BackendKind::OpenaiCompatible, None, false)));
         assert!(!can_paste_key(&with_url(BackendKind::AgentCli, None, false)));
+    }
+
+    /// The coding agents' line doesn't promise every agent runs without a key: Aider and Codex can
+    /// run on one (#186 review).
+    #[test]
+    fn the_coding_agents_line_does_not_promise_no_key_for_all() {
+        let line = DetectTab::Harnesses.blurb().unwrap_or_default();
+        assert!(line.starts_with("Many "), "{line}");
+        assert!(DetectTab::Providers.blurb().is_some_and(|l| l.contains("API key")));
+        assert_eq!(DetectTab::Custom.blurb(), None);
+    }
+
+    /// The form's tab holds nothing Detect found and is never chosen for the person, but a click stays.
+    #[test]
+    fn the_custom_tab_is_only_ever_clicked() {
+        for kind in [BackendKind::AgentCli, BackendKind::Openai, BackendKind::OpenaiCompatible, BackendKind::Openrouter] {
+            assert_ne!(tab_of(&detected(kind)), DetectTab::Custom);
+        }
+        for (p, h) in [(0, 0), (0, 3), (2, 0), (2, 3)] {
+            assert_ne!(resolve(None, p, h), DetectTab::Custom);
+            assert_eq!(resolve(Some(DetectTab::Custom), p, h), DetectTab::Custom);
+        }
     }
 }

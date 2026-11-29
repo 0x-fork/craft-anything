@@ -184,11 +184,14 @@ fn try_again_does_not_restart_a_build_that_never_works() {
 struct BuildOnlyKind {
     editor: PathBuf,
     check_runs: Arc<std::sync::atomic::AtomicUsize>,
+    pause: Option<craft_anything_engine::CancelToken>,
 }
 
 struct StandinBuildCheck {
     editor: PathBuf,
     check_runs: Arc<std::sync::atomic::AtomicUsize>,
+    /// Cancelled once the build has been checked, as Pause pressed then does.
+    pause: Option<craft_anything_engine::CancelToken>,
 }
 
 impl Check for StandinBuildCheck {
@@ -198,6 +201,9 @@ impl Check for StandinBuildCheck {
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
         self.check_runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (passed, note) = super::super::check::build_check(&cx.ws.app_dir(), cx.ws.app_place(), "Godot", None, Some(&self.editor), &cx.stop(), &[])?;
+        if let Some(stop) = &self.pause {
+            stop.cancel();
+        }
         Ok(CheckResult::new(self.id(), cx.round, passed, note))
     }
 }
@@ -219,7 +225,7 @@ impl TargetKind for BuildOnlyKind {
         "a Godot project"
     }
     fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
-        vec![Box::new(StandinBuildCheck { editor: self.editor.clone(), check_runs: Arc::clone(&self.check_runs) })]
+        vec![Box::new(StandinBuildCheck { editor: self.editor.clone(), check_runs: Arc::clone(&self.check_runs), pause: self.pause.clone() })]
     }
 }
 
@@ -262,7 +268,7 @@ fn write_standin_tool(dir: &Path, stem: &str, line: &str, code: i32) -> PathBuf 
         let path = dir.join(stem);
         let body = if line.is_empty() { format!("#!/bin/sh\nexit {code}\n") } else { format!("#!/bin/sh\nprintf '%s\\n' '{line}'\nexit {code}\n") };
         std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
     }
 }
@@ -277,7 +283,21 @@ fn run_build_only(
     kept: super::super::KeptHistory,
     max_rounds: u32,
 ) -> Result<String, ToolError> {
+    run_build_only_pausing(ws, (editor, false), prompts, check_runs, message, kept, max_rounds)
+}
+
+/// As [`run_build_only`]; with `pause`, Pause is pressed as the check finishes.
+fn run_build_only_pausing(
+    ws: &mut Workspace,
+    (editor, pause): (PathBuf, bool),
+    prompts: &Arc<Mutex<Vec<String>>>,
+    check_runs: &Arc<std::sync::atomic::AtomicUsize>,
+    message: Option<&str>,
+    kept: super::super::KeptHistory,
+    max_rounds: u32,
+) -> Result<String, ToolError> {
     let mut worker = check_worker(ws, false);
+    let pause = pause.then(|| worker.stop.clone());
     let model = WriteOnceBuilder { app: ws.app_dir(), prompts: Arc::clone(prompts) };
     let slot =
         ModelSlot { name: "WriteOnce".into(), model: Box::new(model), local: true, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
@@ -294,7 +314,7 @@ fn run_build_only(
         options: Default::default(),
     };
     let mut kinds = KindRegistry::built_in();
-    kinds.register(Arc::new(BuildOnlyKind { editor, check_runs: Arc::clone(check_runs) }));
+    kinds.register(Arc::new(BuildOnlyKind { editor, check_runs: Arc::clone(check_runs), pause }));
     let opts = RunOptions { message: message.map(str::to_string), continuing: message.is_none(), kinds, max_rounds, ..RunOptions::default() };
     worker.run(ws, entry, Some(api), None, kept, &opts)
 }
@@ -348,6 +368,36 @@ fn missing_build_tool_stops_without_refining_or_blaming_unchanged_app_files() {
     assert!(!ws.manifest.awaiting_check);
 }
 
+/// #2430: Pause pressed while the last check runs ends the run paused, not Ready, and carrying on
+/// checks the build again.
+#[test]
+fn a_pause_during_the_last_check_doesnt_end_in_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Paused check", "Build a Godot game", TargetRef::None).unwrap();
+    ws.manifest.stack = "Scripted stack".into();
+    ws.save().unwrap();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let check_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // One that fails as well: a check the pause cut short isn't counted against the build.
+    for code in [0, 1] {
+        let editor = write_standin_tool(dir.path(), &format!("paused-godot-{code}"), "", code);
+        let (message, kept) = match code {
+            0 => (Some("Build the game"), super::super::KeptHistory::default()),
+            _ => (None, super::super::KeptHistory { in_mode: true, elsewhere: false }),
+        };
+        let paused = run_build_only_pausing(&mut ws, (editor, true), &prompts, &check_runs, message, kept, 4).unwrap_err();
+        assert_eq!(paused.code, ErrorCode::Cancelled, "{paused:?}");
+        assert_ne!(ws.manifest.status, Status::Ready);
+        assert!(ws.manifest.awaiting_check && ws.manifest.checks.is_empty(), "the paused round isn't kept");
+        assert_eq!(ws.manifest.not_working_checks, 0);
+    }
+    let working = write_standin_tool(dir.path(), "resumed-godot", "", 0);
+    let kept = super::super::KeptHistory { in_mode: true, elsewhere: false };
+    let done = run_build_only(&mut ws, working, &prompts, &check_runs, None, kept, 4).unwrap();
+    assert!(done.starts_with("Ready:"), "{done}");
+    assert_eq!(prompts.lock().unwrap().len(), 1, "only the check runs again");
+}
+
 /// Companion to #2178: a genuine compile/build failure (the tool ran and failed) still enters a
 /// refinement turn so the builder can fix `app/`.
 #[test]
@@ -393,8 +443,8 @@ fn own_project_build_check_separates_missing_tool_from_real_failure() {
 
 /// #2178: `checks_with_a_retry_now` still retries transient check errors (such as a dropped
 /// browser WebSocket with no missing-tool reason), never retries cancellation, and
-/// `unchecked_build_error` keeps tool remediation cleanly punctuated while filtering blank or
-/// non-tool remediations.
+/// `unchecked_build_error` keeps tool remediation cleanly punctuated, uses generic retry advice
+/// for blank tool remediation, and preserves other checks' recovery guidance.
 #[test]
 fn retry_policy_and_unchecked_build_remediation_cover_transient_and_cancelled_errors() {
     struct ScriptedCheck {
@@ -462,8 +512,8 @@ fn retry_policy_and_unchecked_build_remediation_cover_transient_and_cancelled_er
     assert_eq!(err.code, ErrorCode::Cancelled);
     assert_eq!(cancel_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "cancelled check must not retry");
 
-    // `unchecked_build_error` punctuates unpunctuated tool remediation, ignores blank or
-    // non-unavailable-tool remediation, and preserves `details`.
+    // `unchecked_build_error` punctuates unpunctuated tool remediation, supplies generic advice
+    // for blank tool remediation, and preserves other remediation and `details`.
     let no_dot = ToolError::new(ErrorCode::NoPermission, "denied").with_remediation("Make it executable");
     let wrapped = unchecked_build_error(no_dot);
     assert_eq!(wrapped.remediation.as_deref(), Some("Make it executable. Press Try again to check it again. Nothing needs building again."));
@@ -474,6 +524,93 @@ fn retry_policy_and_unchecked_build_remediation_cover_transient_and_cancelled_er
     let transient =
         ToolError::new(ErrorCode::EngineMissing, "WebSocket closed").with_remediation("Transient hint.").with_details(serde_json::json!({"reason": "dropped"}));
     let wrapped_transient = unchecked_build_error(transient);
-    assert_eq!(wrapped_transient.remediation.as_deref(), Some("Press Try again to check it again. Nothing needs building again."));
+    assert_eq!(wrapped_transient.remediation.as_deref(), Some("Transient hint."));
     assert_eq!(wrapped_transient.details.as_ref().and_then(|d| d["reason"].as_str()), Some("dropped"));
+}
+
+/// Drive the real retry wrapper through the existing check trait, without a browser or tool.
+#[derive(Clone)]
+struct RetryErrors {
+    errors: Arc<Mutex<std::collections::VecDeque<ToolError>>>,
+}
+
+impl Check for RetryErrors {
+    fn id(&self) -> &'static str {
+        "retry-error"
+    }
+
+    fn run(&self, _cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        Err(self.errors.lock().unwrap().pop_front().expect("a check must not run more often than the retry allows"))
+    }
+}
+
+impl TargetKind for RetryErrors {
+    fn id(&self) -> &'static str {
+        "retry-error"
+    }
+
+    fn words(&self) -> KindWords {
+        NeverBuilt.words()
+    }
+
+    fn detect(&self, cx: &DetectCx) -> Option<u32> {
+        NeverBuilt.detect(cx)
+    }
+
+    fn default_stack(&self, cx: &DetectCx) -> &'static str {
+        NeverBuilt.default_stack(cx)
+    }
+
+    fn goal(&self) -> &'static str {
+        NeverBuilt.goal()
+    }
+
+    fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
+        vec![Box::new(self.clone())]
+    }
+}
+
+#[test]
+fn the_check_retry_uses_generic_guidance_only_when_none_was_supplied() {
+    for remediation in [None, Some("Restore the recorded inputs."), Some("")] {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "Retry check", "Build an app", TargetRef::None).unwrap();
+        let first = ToolError::invalid("The first check failed.").with_remediation("The first attempt's guidance.");
+        let mut second = ToolError::invalid("The second check failed.").with_details(serde_json::json!({"attempt": "second"}));
+        second.remediation = remediation.map(str::to_owned);
+        let kind = RetryErrors { errors: Arc::new(Mutex::new([first, second.clone()].into())) };
+
+        let error = check_worker(&ws, false).checks_with_a_retry_now(&ws, &kind, 1).unwrap_err();
+
+        assert!(error.message.contains(&second.message), "the returned error must describe the failed retry: {error:?}");
+        assert_eq!(error.code, second.code);
+        if remediation.is_some() {
+            assert_eq!(error.remediation, second.remediation, "keep the supplied guidance, including an explicit empty value");
+        } else {
+            assert!(error.remediation.as_deref().is_some_and(|fix| fix.contains("Try again")), "a check without guidance needs a next step: {error:?}");
+        }
+        assert_eq!(error.details, second.details);
+        assert!(kind.errors.lock().unwrap().is_empty(), "exactly two checks must have run");
+    }
+}
+
+#[test]
+fn the_check_retry_returns_cancellation_unchanged_on_either_attempt() {
+    for fail_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "Cancelled check", "Build an app", TargetRef::None).unwrap();
+        let cancelled = ToolError::cancelled().with_remediation("Resume when the inputs are ready.").with_details(serde_json::json!({"check": "cancelled"}));
+        let mut errors = std::collections::VecDeque::new();
+        if fail_first {
+            errors.push_back(ToolError::invalid("The first check failed."));
+        }
+        errors.push_back(cancelled.clone());
+        errors.push_back(ToolError::invalid("This check must not run after cancellation."));
+        let kind = RetryErrors { errors: Arc::new(Mutex::new(errors)) };
+
+        let error = check_worker(&ws, false).checks_with_a_retry_now(&ws, &kind, 1).unwrap_err();
+
+        assert_eq!(error, cancelled);
+        assert_eq!(kind.errors.lock().unwrap().len(), 1, "cancellation must stop any remaining retry");
+    }
 }

@@ -43,7 +43,6 @@ Wait until the new project is made.
 This project's usage record couldn't be read, so what its builds spent isn't known.
 Arguments in square brackets must be a list of quoted words, like ["--port", "8080"]. Or leave out the brackets and separate them with spaces.
 Search project files
-Test
 Starts it and reads its tools, without adding it.
 Test a plugin
 It answered, with no tools.
@@ -54,5 +53,41 @@ This run used {tokens}. Its cost isn't known: not every turn reported its own.
 This run's builder didn't report how many tokens it used.
 Take a sound out of an Unreal game
 Hold to the floor
-Add with key
 {program} (or its path on {host})
+Chat AI
+Use for chat
+Builder for a new run: {name}
+No builder available for a new run.
+Builds aren't counted while this record can't be read.
+Set it aside and count again
+Moves usage.json aside as usage.unreadable.json in the project folder and starts a new record. Builds from now on are counted; earlier ones aren't included.
+Count the usage again
+Set aside as usage.unreadable.json. Builds are counted again from now.
+Couldn't set the usage record aside.
+at least {n}
+Counted again since an unreadable usage record was set aside (usage.unreadable.json): earlier builds aren't included.
+Count a project's usage again
+A newer version of Ghidra is available.
+Needs a newer Java
+Install incomplete
+Unsupported version
+Get Ghidra {version}
+Ghidra's install is incomplete.
+An older Ghidra is installed and still works. Craft Anything can bring Ghidra {version} and the Java runtime it needs (about {mb} MB) in beside it, in its own folder. Nothing else on your computer changes.
+Your reply to ‘{question}’ is saved, but its delivery isn't confirmed: {reply}
+Retry these words while the question is still waiting. If it has ended, keep them for your next message.
+Delivery status couldn't be confirmed: {reason}
+Send the answer
+Read the conversation
+Reading the conversation
+Sending your answer…
+UI scale
+UI scale percentage
+Reset UI scale
+Coding agents
+Many sign in with your own subscription, so no key is needed.
+An API key, billed per use, or a model server such as llama.cpp.
+Nothing can build yet: install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once (many sign in with your own subscription, so no API key is needed), or add an API key below.
+Install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once, then press Look again. Many sign in with your own subscription, so no API key is needed. Or add any engine that speaks the OpenAI API, such as llama.cpp, or a hosted service with its key.
+Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window). Many sign in with your own subscription, so no API key is needed. Or add an AI with an API key. Craft Anything never sees your account.
+Nothing found yet. We look for coding agents (Claude Code, Codex, Gemini CLI: many need no API key once you sign in), API keys and local model servers (llama.cpp, LM Studio). One on another port or computer can be added on the Custom endpoint tab.
