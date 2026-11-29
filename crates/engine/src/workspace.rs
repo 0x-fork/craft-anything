@@ -890,21 +890,49 @@ pub fn is_workspace_investigation(path: &Path) -> bool {
     norm.file_name().is_some_and(|n| n == "investigation.cany") && norm.parent().is_some_and(|p| p.join(MANIFEST).is_file())
 }
 
-/// A folder-name slug: lower-case words joined by dashes, at most 40 characters.
+/// A folder-name slug: lower-case words joined by dashes, at most 40 characters. Letters and
+/// digits of any script are kept, so a Thai, Japanese or Russian name keeps its words (a folder
+/// name holds them on every system); a mark drawn on a letter (a Thai tone mark, a combining
+/// accent) stays with it.
 pub fn slug(s: &str) -> String {
     let mut out = String::new();
+    let mut count = 0usize;
     for c in s.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
+        let mark = joins_previous(c) && !out.is_empty() && !out.ends_with('-');
+        if count >= 40 && !mark {
+            break;
+        }
+        if c.is_alphanumeric() || mark {
+            out.extend(c.to_lowercase());
+            count += usize::from(!mark);
         } else if !out.ends_with('-') && !out.is_empty() {
             out.push('-');
-        }
-        if out.len() >= 40 {
-            break;
+            count += 1;
         }
     }
     let out = out.trim_matches('-').to_string();
     if out.is_empty() { "project".into() } else { out }
+}
+
+/// A mark drawn on the character before it: combining diacritics, and the Thai vowels and tone
+/// marks written above and below a letter (U+0E31, U+0E34–0E3A, U+0E47–0E4E), some of which
+/// aren't alphanumeric.
+fn joins_previous(c: char) -> bool {
+    matches!(u32::from(c), 0x0300..=0x036F | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+}
+
+/// At most `n` characters of `s`, the marks on the last one kept with it.
+fn first_chars(s: &str, n: usize) -> &str {
+    let mut count = 0;
+    for (i, c) in s.char_indices() {
+        if !joins_previous(c) {
+            if count == n {
+                return s[..i].trim_end();
+            }
+            count += 1;
+        }
+    }
+    s
 }
 
 /// A short name from a request and target: the site's host, the file's stem, or the first words.
@@ -915,7 +943,9 @@ pub fn suggest_name(request: &str, target: &TargetRef) -> String {
             host.trim_start_matches("www.").to_string()
         }
         TargetRef::Local { path } => path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-        TargetRef::None => request.split_whitespace().take(5).collect::<Vec<_>>().join(" "),
+        // The first five words, and at most 40 characters: Thai and Japanese have no spaces
+        // between words, so a whole request would otherwise be one "word".
+        TargetRef::None => first_chars(&request.split_whitespace().take(5).collect::<Vec<_>>().join(" "), 40).to_string(),
     }
 }
 
@@ -2384,6 +2414,15 @@ mod tests {
         assert!(slug(&"a".repeat(100)).len() <= 40);
         assert_eq!(suggest_name("x", &TargetRef::Website { url: "https://www.example.com/a?b".into() }), "example.com");
         assert_eq!(suggest_name("Make a snake game in Rust please", &TargetRef::None), "Make a snake game in");
+        // Thai keeps its words, tone marks and all, instead of becoming "project".
+        assert_eq!(slug("เว็บร้านกาแฟ ของฉัน"), "เว็บร้านกาแฟ-ของฉัน");
+        assert_eq!(slug("Café Ünïcode"), "café-ünïcode");
+        // 40 characters, the tone marks (not counted) kept with their letters.
+        assert_eq!(slug(&"น้ำ".repeat(30)), "น้ำ".repeat(20));
+        // A request without spaces is cut at 40 characters, not taken whole.
+        let request = "ช่วยสร้างเว็บไซต์ขายกาแฟที่มีระบบสั่งซื้อออนไลน์และชำระเงินผ่านคิวอาร์โค้ดให้หน่อย";
+        let name = suggest_name(request, &TargetRef::None);
+        assert!(request.starts_with(&name) && name.chars().count() < request.chars().count(), "{name}");
     }
 
     #[test]
