@@ -3160,6 +3160,8 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-js-eval-param-renaming-1115
 - [x] Decode Swift same-type generic requirements as `A == B` / `A.X == B` instead of rejecting them as unsupported requirement kinds.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-same-type-req
+- [x] Read a Swift conformance requirement whose protocol is spelled out as a module and a name instead of a protocol kind letter, so `$sSJ5write2toyxz_ts16TextOutputStreamRzlF` reads `Swift.Character.write<A where A: Swift.TextOutputStream>(to: inout A) -> ()`; a plain generic signature now lists the one parameter it declares (`<A where A1: Swift.Error>`), and a local variable's accessor reads `getter of x #1 : Swift.Bool in …`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-function-signature-specialization-expect
 - [x] Preserve void zero expressions when a with statement can dynamically resolve undefined.
       — claimed: Plastic-time, branch bugfix/r3.12-with-void-1116
 - [x] Keep sequence splitting from introducing JavaScript strict-mode directives.

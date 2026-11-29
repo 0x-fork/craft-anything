@@ -1713,7 +1713,7 @@ impl<'a> D<'a> {
                 if p.starts_with("protocol conformance") || kind == b'A' {
                     let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
                     let conf = self.conformance()?;
-                    let prefix = if let Some(s) = sig.as_ref() { format!("{} {}", p, sig_text(s, self.max_param.unwrap_or(0))) } else { p.to_string() };
+                    let prefix = if let Some(s) = sig.as_ref() { format!("{} {}", p, sig_text(s)) } else { p.to_string() };
                     if kind == b'A'
                         && let N::Conformance { ty, module, .. } = &conf
                         && (!matches!(**module, N::Module(_))
@@ -2052,7 +2052,11 @@ impl<'a> D<'a> {
                 } else {
                     Vec::new()
                 };
-                let proto = self.pop_type()?;
+                // A conformance requirement's right operand is a protocol, which `swift-demangle`
+                // also takes written out as a plain name with its module (`s16TextOutputStream` for
+                // `A: Swift.TextOutputStream`) instead of a protocol kind letter. The right operand
+                // of a same-type requirement is a type, so that branch stays strict.
+                let proto = if same_type { self.pop_type()? } else { self.pop_protocol()? };
                 let text = if same_type {
                     if members.is_empty() {
                         format!("{param} == {}", render(&proto, 0))
@@ -2670,9 +2674,9 @@ fn params_text(p: &N, labels: &[Option<String>], depth: usize) -> String {
     format!("({})", items.join(", "))
 }
 
-fn sig_text(sig: &N, max_param: u64) -> String {
+fn sig_text(sig: &N) -> String {
     let N::Sig { reqs, list_params } = sig else { return String::new() };
-    let params: Vec<String> = if *list_params { (0..=max_param.min(1023)).map(|i| param_name(0, i)).collect() } else { Vec::new() };
+    let params: Vec<String> = if *list_params { vec![param_name(0, 0)] } else { Vec::new() };
     if reqs.is_empty() {
         if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) }
     } else if params.is_empty() {
@@ -2739,7 +2743,7 @@ fn func_text(ty: &N, labels: &[Option<String>], depth: usize) -> String {
             s.push_str(&render(result, depth + 1));
             s
         }
-        N::Generic { sig, ty } => format!("{}{}", sig_text(sig, max_param(ty, depth + 1)), func_text(ty, labels, depth + 1)),
+        N::Generic { sig, ty } => format!("{}{}", sig_text(sig), func_text(ty, labels, depth + 1)),
         other => render(other, depth + 1),
     }
 }
@@ -2825,7 +2829,7 @@ fn render(n: &N, depth: usize) -> String {
         N::OpaqueRef { decl, index } => format!("<<opaque return type of {}>>.{index}", render(decl, d)),
         N::EmptyList | N::FirstMarker | N::HpRef | N::Throws | N::Async | N::FnMarker(_) => String::new(),
         N::Requirement(r) => r.clone(),
-        N::Sig { .. } => sig_text(n, 0),
+        N::Sig { .. } => sig_text(n),
         N::Conformance { ty, proto, module } => format!("{} : {} in {}", render(ty, d), path(proto, d), path(module, d)),
         N::Global { prefix, inner, suffix } => {
             let inner = render(inner, d);
@@ -2874,8 +2878,15 @@ fn render(n: &N, depth: usize) -> String {
                 EKind::PropertyWrapperBackingInitializer => format!("property wrapper backing initializer of {c}"),
                 EKind::PropertyWrapperInitFromProjected => format!("property wrapper init from projected value of {c}"),
                 EKind::Var => {
-                    let acc = accessor.filter(|a| !a.is_empty()).map(|a| format!(".{a}")).unwrap_or_default();
-                    format!("{c}{sep}{}{acc} : {}", name_str, ty.as_ref().map(|t| render(t, d)).unwrap_or_default())
+                    let t = ty.as_ref().map(|t| render(t, d)).unwrap_or_default();
+                    match accessor.filter(|a| !a.is_empty()) {
+                        // A local variable's accessor is named before it, with the containing
+                        // function after `in`: `getter of x #1 : Swift.Bool in …`. A member's
+                        // accessor follows the name: `Swift.Array.count.getter : Swift.Int`.
+                        Some(a) if discriminated => format!("{a} of {name_str} : {t}"),
+                        Some(a) => format!("{c}{sep}{name_str}.{a} : {t}"),
+                        None => format!("{c}{sep}{name_str} : {t}"),
+                    }
                 }
                 // With an accessor the accessor comes right after `subscript` and the type follows
                 // a colon, as for a variable: `X.subscript.getter : (Swift.Int) -> A`. Without one
