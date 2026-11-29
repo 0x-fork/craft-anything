@@ -961,6 +961,16 @@ impl CraftApp {
         self.settings_dirty = true;
     }
 
+    /// Set app zoom from a Settings control or keyboard shortcut, not from the native device scale.
+    pub(crate) fn set_ui_scale(&mut self, ctx: &egui::Context, scale: f32) {
+        let scale = bounded_zoom(scale);
+        ctx.set_zoom_factor(scale);
+        if self.settings.ui_scale != Some(scale) {
+            self.settings.ui_scale = Some(scale);
+            self.settings_changed();
+        }
+    }
+
     /// Changed settings go into the session at once, and to disk a moment after the last change.
     fn flush_settings(&mut self, ctx: &egui::Context) {
         const QUIET: Duration = Duration::from_millis(600);
@@ -2211,6 +2221,11 @@ impl CraftApp {
     pub fn tick(&mut self, ctx: &egui::Context) {
         if !self.started {
             self.started = true;
+            // Apply an explicit saved scale only when this profile starts. A new frame must not
+            // override egui's current zoom or its native pixels-per-point.
+            if let Some(scale) = self.settings.ui_scale {
+                ctx.set_zoom_factor(bounded_zoom(scale));
+            }
             // Advanced mode opens on the workbench, unless a project was open.
             if !self.beginner() && self.state.screen == Screen::Home {
                 self.state.screen = Screen::Workbench;
@@ -2479,18 +2494,22 @@ impl CraftApp {
         let asked = ctx.input_mut(|i| {
             use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
             if i.consume_shortcut(&ZOOM_RESET) {
-                1.0
+                Some(1.0)
             } else if i.consume_shortcut(&ZOOM_IN) || i.consume_shortcut(&ZOOM_IN_SECONDARY) {
-                zoom + 0.1
+                Some(zoom + 0.1)
             } else if i.consume_shortcut(&ZOOM_OUT) {
-                zoom - 0.1
+                Some(zoom - 0.1)
             } else {
-                zoom
+                None
             }
         });
-        let next = bounded_zoom(asked);
-        if next != zoom {
-            ctx.set_zoom_factor(next);
+        if let Some(scale) = asked {
+            self.set_ui_scale(ctx, scale);
+        } else {
+            let next = bounded_zoom(zoom);
+            if next != zoom {
+                ctx.set_zoom_factor(next);
+            }
         }
         if esc {
             if self.state.palette.open {

@@ -260,6 +260,20 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
             ui.label(RichText::new(tr("Text bigger or smaller: Ctrl/⌘ + and Ctrl/⌘ −. Ctrl/⌘ 0 resets it.")).color(t.text_faint).size(theme::CAPTION));
         });
     });
+    row(ui, "UI scale", "", |ui| {
+        let percent = |scale: f32| (scale * 100.0).round() as u32;
+        let mut value = percent(crate::bounded_zoom(ui.ctx().zoom_factor()));
+        let range = percent(*crate::ZOOM_RANGE.start())..=percent(*crate::ZOOM_RANGE.end());
+        controls(ui, |ui| {
+            let slider = ui.add(egui::Slider::new(&mut value, range).step_by(10.0).suffix("%"));
+            if widgets::named(slider, "UI scale").changed() {
+                app.set_ui_scale(ui.ctx(), value as f32 / 100.0);
+            }
+            if widgets::secondary(ui, Some("refresh-cw"), "Reset UI scale").clicked() {
+                app.set_ui_scale(ui.ctx(), 1.0);
+            }
+        });
+    });
     let dir = app.settings.projects_dir();
     row(ui, "New projects go in", &dir.display().to_string(), |ui| {
         if widgets::secondary(ui, Some("folder-open"), "Change…").clicked() {
