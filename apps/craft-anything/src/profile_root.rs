@@ -5,8 +5,9 @@ use std::fs::OpenOptions;
 use std::path::{Component, Path, PathBuf};
 
 /// The app id of the nightly Flatpak bundle (`packaging/linux/flatpak-bundle.sh`): the one Flatpak
-/// instance whose sandbox is this channel's own.
-pub const NIGHTLY_FLATPAK_ID: &str = "ai.storyteller.craft-anything.nightly";
+/// instance whose sandbox is this channel's own. D-Bus / Flatpak allows hyphens only in the final
+/// segment, so the non-final segment uses an underscore.
+pub const NIGHTLY_FLATPAK_ID: &str = "ai.storyteller.craft_anything.nightly";
 
 /// The app id eframe derives stable's storage folder from. A profile that sits there would
 /// overwrite stable's `app.ron`, so its folder is fenced too.

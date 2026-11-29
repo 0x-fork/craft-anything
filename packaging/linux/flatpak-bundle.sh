@@ -21,7 +21,8 @@ APP_ID=ai.storyteller.craft-anything
 FLATPAK_ID="$APP_ID"
 FLATPAK_BRANCH=stable
 if [[ "${CRAFT_ANYTHING_BUILD_CHANNEL:-}" == nightly-v1 || "$VERSION" == *-nightly* ]]; then
-  FLATPAK_ID="$APP_ID.nightly"
+  # D-Bus / Flatpak allows hyphens only in the final segment of an application ID.
+  FLATPAK_ID="ai.storyteller.craft_anything.nightly"
 fi
 FLATHUB=https://dl.flathub.org/repo/flathub.flatpakrepo
 
@@ -70,7 +71,7 @@ case "${1-}" in
   # plain version query answers without touching any profile.
   --launch-profile | --version | -V) exec /app/libexec/craft-anything "$@" ;;
 esac
-profile_base="${XDG_DATA_HOME:-${HOME:?HOME is required}/.var/app/ai.storyteller.craft-anything.nightly/data}"
+profile_base="${XDG_DATA_HOME:-${HOME:?HOME is required}/.var/app/ai.storyteller.craft_anything.nightly/data}"
 exec /app/libexec/craft-anything \
   --launch-profile nightly-v1 --profile-root "$profile_base/craft-anything-nightly" -- "$@"
 WRAPPER
