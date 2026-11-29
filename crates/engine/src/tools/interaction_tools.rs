@@ -824,8 +824,10 @@ fn only_reads(command: &str) -> bool {
                 loop {
                     match chars.next() {
                         Some('\'') => break,
+                        // A line break, even quoted: where a `#` or anything else misread ends a
+                        // word early, the next line is another command.
+                        Some('\n' | '\r') | None => return false,
                         Some(c) => word.push(c),
-                        None => return false,
                     }
                 }
             }
@@ -835,12 +837,14 @@ fn only_reads(command: &str) -> bool {
                     match chars.next() {
                         Some('"') => break,
                         // Expanded or escaped inside double quotes.
-                        Some('$' | '`' | '\\') | None => return false,
+                        Some('$' | '`' | '\\' | '\n' | '\r') | None => return false,
                         Some(c) => word.push(c),
                     }
                 }
             }
-            '$' | '`' | '\\' | '(' | ')' | '{' | '}' | '\n' | '\r' => return false,
+            // `#` starts a comment, which hides the rest of the line (a quote in it too) from the
+            // shell but not from this reading.
+            '$' | '`' | '\\' | '(' | ')' | '{' | '}' | '\n' | '\r' | '#' => return false,
             ' ' | '\t' => {
                 if !end(&mut word, &mut started, &mut next, &mut commands) {
                     return false;
@@ -1512,6 +1516,11 @@ mod tests {
             "cat craft.json < /dev/tcp/example.com/80".into(),
             "cat craft.json 0</dev/udp/example.com/53".into(),
             "head craft.json <~/.ssh/id_rsa".into(),
+            // A comment hides a quote from the shell: the next line truncates the manifest.
+            "cat craft.json # '\ncat /dev/null > craft.json\n# '".into(),
+            "cat craft.json # \"\ncat /dev/null > craft.json\n# \"".into(),
+            "cat craft.json #'".into(),
+            "cat 'craft.json\nrm feed.json'".into(),
             "cat <<EOF > craft.json".into(),
             "X=1 cat craft.json".into(),
             "./cat craft.json".into(),
@@ -1551,7 +1560,7 @@ mod tests {
             "cat 'x | del craft.json' feed.json",
             "cat 'x < craft.json' feed.json",
         ];
-        let reads = ["head -c 100 craft.json", "cat feed.json", "tail -n 5 feed.json", "wc -c craft.json feed.json", "cd app && cat ../craft.json"];
+        let reads = ["head -c 100 craft.json", "cat feed.json", "tail -n 5 feed.json", "wc -c craft.json feed.json", "cd app; cat ../craft.json"];
         for shell in [CommandShell::Cmd, CommandShell::Unknown] {
             let tool = shell.approval_name();
             for cmd in attacks.iter().chain(&reads) {
@@ -1574,6 +1583,11 @@ mod tests {
         }
         // Where cmd can't run them, Bash reads its own quotes: these only read.
         for cmd in attacks.iter().take(3) {
+            assert!(reads_only_in(CommandShell::Posix, false, cmd), "{cmd}");
+        }
+        // `&&` and `|` are cmd's too: refused on Windows, read on other systems.
+        for cmd in ["cd app && cat ../craft.json", "cat craft.json | jq ."] {
+            assert!(!reads_only_in(CommandShell::Posix, true, cmd), "windows: {cmd}");
             assert!(reads_only_in(CommandShell::Posix, false, cmd), "{cmd}");
         }
         assert!(!reads_only_in(CommandShell::Posix, true, "grep -n \"routes\" craft.json"));
