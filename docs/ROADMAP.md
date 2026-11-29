@@ -225,15 +225,21 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       (inside the project) was refused as deleting outside (#2485). A `&&`-joined `cd` now moves
       where relative deletes are resolved, still refusing paths outside the project and its temp
       folder, the project folder itself when a full or climbing path reaches it, and links that
-      lead out. Only a plain leading `cd` is followed: `\cd`, `builtin cd`, `command cd`, `eval`,
-      quoted and assignment-prefixed forms, and cmd's glued `cd..`/`cd\`, move the shell too, so a
-      command with one of them keeps the old, stricter reading and refuses every `..` outside.
-      Engine regressions cover those
-      cases; the `../reports` regression fails on the old check
+      lead out. Only a leading `cd` the guard can follow is followed: `\cd`, `builtin cd`,
+      `command cd`, `eval`, `source`/`.`, `env`, `trap`, aliases, quoted and assignment-prefixed
+      forms, cmd's caret and glued `cd..`/`cd\`, and a cross-drive cmd `cd` leave the folder
+      unknown, so every relative delete is refused, not only `..` ones. `cd` targets, path
+      operands and the project root (including `.` and `./`) are followed through links before
+      comparison; a quoted or escaped delete name (`r\m`, `"rm"`) is still seen as a delete. A
+      nested shell that also contains a delete (`sh -c`, `cmd /c`, `powershell -Command`) is
+      refused rather than parsed. Engine regressions cover those cases; the `../reports`
+      regression fails on the old check
       — claimed: AlexJoaquimPereira, branch bugfix/2485-relative-delete-after-cd
-- [ ] Auto mode's delete check still allows `rm -rf .` from the project root and reads Windows UNC
-      and drive-root paths (`cd \Windows`) as relative. Refuse a delete of the folder the shell is
-      in when it is the project root, and treat UNC and drive-root paths as outside
+- [ ] Auto mode's delete check has not been run on Windows. A Windows UNC path was reported as
+      read as relative; drive-relative `D:foo` paths and junctions are also uncovered by the
+      Linux tests. Treat them as outside and test them with a live `cmd /C` and PowerShell
+- [ ] When #2535 lands, pass its `CommandShell` approval name to `approve_in` in
+      `build_command_run` instead of `"Bash"`, so a Windows `cmd /C` command is approved as Cmd
 - [ ] **decision** First-time contributors' CI: GitHub holds their runs for approval, so their PRs
       show no `gate` run (#490 and #413 were among them). Approve each push, or
       change the repository's approval setting

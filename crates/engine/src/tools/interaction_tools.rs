@@ -405,7 +405,8 @@ pub(crate) fn approve(ctx: &mut Ctx<'_>, tool: &str, input: &Value) -> Result<Re
     let (auto_mode, clean_room) = (ctx.session.settings.auto_mode, ctx.session.clean_room());
     let cancel = ctx.cancel.clone();
     let mut waiting = || ctx.report(None, "Waiting for your OK…");
-    approve_with_from(inbox, auto_mode, clean_room, tool, input, None, &|| cancel.is_cancelled(), &mut waiting)
+    let approval = ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from: None };
+    approve_with_from(approval, &|| cancel.is_cancelled(), &mut waiting)
 }
 
 /// [`approve`] for a command that runs in `from`, rather than the project folder (a build command
@@ -415,7 +416,8 @@ pub(crate) fn approve_in(ctx: &mut Ctx<'_>, tool: &str, input: &Value, from: &Pa
     let (auto_mode, clean_room) = (ctx.session.settings.auto_mode, ctx.session.clean_room());
     let cancel = ctx.cancel.clone();
     let mut waiting = || ctx.report(None, "Waiting for your OK…");
-    approve_with_from(inbox, auto_mode, clean_room, tool, input, Some(from), &|| cancel.is_cancelled(), &mut waiting)
+    let approval = ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from: Some(from) };
+    approve_with_from(approval, &|| cancel.is_cancelled(), &mut waiting)
 }
 
 /// [`approve`] for callers outside a tool call (a client answering an agent's permission request
@@ -431,20 +433,24 @@ pub fn approve_with(
     cancelled: &dyn Fn() -> bool,
     waiting: &mut dyn FnMut(),
 ) -> Result<Result<(), String>, ToolError> {
-    approve_with_from(inbox, auto_mode, clean_room, tool, input, None, cancelled, waiting)
+    let approval = ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from: None };
+    approve_with_from(approval, cancelled, waiting)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn approve_with_from(
+/// One action to approve and the settings it is judged against.
+struct ApprovalRequest<'a> {
     inbox: Option<Inbox>,
     auto_mode: bool,
     clean_room: bool,
-    tool: &str,
-    input: &Value,
-    from: Option<&Path>,
-    cancelled: &dyn Fn() -> bool,
-    waiting: &mut dyn FnMut(),
-) -> Result<Result<(), String>, ToolError> {
+    tool: &'a str,
+    input: &'a Value,
+    from: Option<&'a Path>,
+}
+
+/// Run one approval through Clean room, the policy, the project's choices and Auto mode, asking
+/// the person only when the result is a card.
+fn approve_with_from(approval: ApprovalRequest<'_>, cancelled: &dyn Fn() -> bool, waiting: &mut dyn FnMut()) -> Result<Result<(), String>, ToolError> {
+    let ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from } = approval;
     let mut ws = inbox.as_ref().and_then(workspace_of);
     if clean_room && let Some(why) = off_limits(ws.as_ref(), tool, input) {
         return Ok(Err(why));
@@ -647,8 +653,12 @@ fn kinds_of_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Option
     if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || names_records(&c, ws) {
         kinds.push(ActionKind::System);
     }
-    // Paths keep their case: on a Mac or Linux `/Users/x` isn't `/users/x`.
-    if DELETES.iter().any(|k| c.contains(k)) && deletes_outside(command, ws, from) {
+    // Quotes and escapes can spell a delete command without its text (`r\m`, `"rm"`), and the
+    // substring check alone would miss it. Paths keep their case: on a Mac or Linux `/Users/x`
+    // isn't `/users/x`.
+    let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
+    let names_delete = DELETES.iter().any(|k| c.contains(k) || plain.contains(k)) || shell_words_spoken(command).iter().any(|word| names_a_delete(&word.text));
+    if names_delete && deletes_outside(command, ws, from) {
         kinds.push(ActionKind::DeleteOutside);
     }
     if kinds.is_empty() {
@@ -829,6 +839,24 @@ const SYSTEM_COMMANDS: &[&str] = &[
 ];
 const DELETES: &[&str] = &["rm ", "rmdir", "rd /s", "del ", "erase ", "remove-item", "ri ", "unlink "];
 
+/// Whether a backslash directly precedes a shell control character outside quotes. Bash reads it
+/// as an escaped literal while cmd keeps the backslash and still splits the command, so where one
+/// command ends can't be known; refuse rather than guess.
+fn has_ambiguous_escape(command: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '\\' && chars.as_str().chars().next().is_some_and(|n| matches!(n, '&' | '|' | ';' | '<' | '>')) => return true,
+            None => {}
+        }
+    }
+    false
+}
+
 /// Whether a backslash directly precedes a quote. Bash treats it as an escaped quote, while
 /// PowerShell and cmd keep the backslash and close the string; a path like `"C:\Build\"` therefore
 /// means different things. The delete guard can't know which shell will run the text, so it
@@ -877,13 +905,55 @@ fn has_background(command: &str) -> bool {
     false
 }
 
-/// Whether a word can change the shell's folder in a way the `cd` tracking below doesn't follow:
-/// `cd` written with a backslash escape (`\cd`), or behind `builtin`, `command` or `eval`. A
-/// quoted `cd` keeps its text and an assignment prefix leaves `cd` as its own word, so both are
-/// seen too. `chdir` is checked with the other location commands already; it is here as well.
+/// Whether a word can change the shell's folder, or run code in it, in a way the `cd` tracking
+/// below doesn't follow: `cd` written with a backslash escape (`\cd`), behind `builtin`,
+/// `command` or `eval`, or through `source`, `.`, `trap` or an alias. A quoted `cd` keeps its
+/// text and an assignment prefix leaves `cd` as its own word, so both are seen too. `chdir` is
+/// checked with the other location commands already; it is here as well.
 fn unseen_directory_change(word: &str) -> bool {
-    let plain: String = word.chars().filter(|ch| *ch != '\\').collect();
-    matches!(plain.to_ascii_lowercase().as_str(), "cd" | "builtin" | "command" | "eval" | "chdir")
+    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
+    matches!(
+        plain.to_ascii_lowercase().as_str(),
+        "cd" | "builtin" | "command" | "eval" | "chdir" | "source" | "." | "trap" | "alias" | "env" | "sudo" | "iex" | "invoke-expression"
+    )
+}
+
+/// Whether a word names a shell that would run a nested script. The guard reads the outer
+/// command's text, so a delete inside one is refused instead of guessed at.
+fn names_a_shell(word: &str) -> bool {
+    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
+    matches!(
+        plain.trim_matches(['"', '\'']).to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "csh" | "tcsh" | "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+    )
+}
+
+/// Whether a word names a delete command, with quotes and Unix escapes taken out, so `r\m`,
+/// `"rm"` and `r""m` are seen as `rm`. Only a bare name counts: `./rm` or `app/rm` is the
+/// project's own program, and the guard can't know what it does.
+fn names_a_delete(word: &str) -> bool {
+    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
+    matches!(plain.trim_matches(['"', '\'']).to_ascii_lowercase().as_str(), "rm" | "rmdir" | "rd" | "del" | "erase" | "remove-item" | "ri" | "unlink")
+}
+
+/// A Windows drive or UNC path on a host that can't open it (the tests read Windows paths on
+/// Linux too): it can only be compared as written, since the host has no such root.
+fn foreign_windows_path(p: &Path) -> bool {
+    !cfg!(windows) && {
+        let s = p.to_string_lossy();
+        s.starts_with("\\\\") || s.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
+    }
+}
+
+/// Whether `target` names a drive other than the shell's folder: cmd's `cd C:\x` changes C:'s
+/// current folder but doesn't switch to it, so relative paths after it land on the old drive.
+fn different_drive(cwd: Option<&Path>, target: &str) -> bool {
+    let drive = |p: &str| {
+        let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+        let b = p.as_bytes();
+        (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()).then(|| b[0].to_ascii_lowercase())
+    };
+    matches!((cwd.and_then(|c| drive(&c.to_string_lossy())), drive(target)), (Some(a), Some(b)) if a != b)
 }
 
 /// cmd.exe takes the path glued to `cd` (`cd..`, `cd\`, `cd/Windows`), even before `&&`, and its
@@ -901,9 +971,14 @@ fn cmd_glued_cd(command: &str) -> bool {
 /// Whether a deleting command reaches outside the project folder (and the temp folder): any
 /// absolute, home-relative or climbing path that isn't inside them. A leading `cd` joined by `&&`
 /// moves where the paths after it land, so `cd app && rm -r ../reports/run` stays inside; other
-/// shell separators keep the old, stricter reading.
+/// shell separators keep the old, stricter reading. A climbing path is only resolved when it
+/// belongs to a delete command running in the shell's own folder, and paths are followed through
+/// links before they are compared. This reads the command text alone: it can't see what a program
+/// does with the paths it is given, shell state inherited from outside the command isn't modelled,
+/// a nested shell that also deletes is refused rather than parsed, and a path can change between
+/// this check and the delete (a build command is checked again just before it runs).
 fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -> bool {
-    if has_ambiguous_quote(command) {
+    if has_ambiguous_quote(command) || has_ambiguous_escape(command) {
         return true;
     }
     let temp = std::env::temp_dir();
@@ -931,13 +1006,45 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
     let location = words
         .iter()
         .any(|word| matches!(word.text.to_ascii_lowercase().as_str(), "pushd" | "popd" | "push-location" | "pop-location" | "set-location" | "sl" | "chdir"));
-    let mut chain = root.is_some() && !command.contains([';', '|', '\n', '(', ')']) && !has_background(command) && !location && !cmd_glued_cd(command);
+    let execdir = words.iter().any(|word| word.text.eq_ignore_ascii_case("-execdir"));
+    let mut chain = root.is_some()
+        && !command.contains([';', '|', '\n', '(', ')'])
+        && !command.contains('^')
+        && !has_background(command)
+        && !location
+        && !execdir
+        && !cmd_glued_cd(command);
+    let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
+    let text_delete = DELETES.iter().any(|k| plain.contains(k)) || words.iter().any(|word| names_a_delete(&word.text));
+    if text_delete && words.iter().any(|word| names_a_shell(&word.text)) {
+        // A nested shell's commands are another language inside a word: refuse rather than miss
+        // a `cd` and a delete in it.
+        return true;
+    }
     let search_path = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()) || command.to_ascii_uppercase().contains("CDPATH");
     let mut cwd = from.or_else(|| root.clone());
+    let mut cwd_known = chain;
     let mut start = true;
+    let mut argv_start = true;
+    let mut segment_first: Option<&str> = None;
+    let mut segment_delete = false;
+    let mut saw_delete = false;
     let mut i = 0;
     while i < words.len() {
         let tok = words[i].text.as_str();
+        let operator = tok == "&&" && !words[i].quoted;
+        let command_position = start || argv_start;
+        if operator {
+            segment_delete = false;
+        }
+        if start && !operator {
+            segment_first = Some(tok);
+        }
+        let delete_word = names_a_delete(tok);
+        if delete_word {
+            segment_delete = true;
+            saw_delete = true;
+        }
         if chain && start && tok == "cd" {
             // A `cd` whose target isn't a plain, complete path leaves the shell somewhere
             // unknown: refuse rather than keep the old directory and check the delete there.
@@ -971,24 +1078,42 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
             if search_path && searched {
                 return true;
             }
-            let Some(next) = cwd.as_ref().and_then(|c| resolve_as_opened(c, dir)) else { return true };
+            if cfg!(windows) && different_drive(cwd.as_deref(), dir) {
+                // cmd keeps its drive: a relative path after this cd would land on the old one.
+                chain = false;
+                cwd_known = false;
+                i += 2;
+                start = false;
+                continue;
+            }
+            let Some(resolved) = cwd.as_ref().and_then(|c| resolve_as_opened(c, dir)) else { return true };
             // The shell's `cd` is logical: a link before `..` isn't followed. If that reading
             // and the physical one differ, the directory is ambiguous; refuse it.
-            if dir.contains("..") && cwd.as_ref().and_then(|c| resolve(c, dir)).as_ref() != Some(&next) {
+            if dir.contains("..") && cwd.as_ref().and_then(|c| resolve(c, dir)).as_ref() != Some(&resolved) {
                 return true;
             }
-            if !roots.iter().any(|r| inside(r, &next)) {
+            // Follow the links the folder really goes through: a link inside the project that
+            // leads out would make every relative delete after it land outside. Keep the written
+            // path as the shell's logical folder, so a later `cd ..` is still compared the way a
+            // shell reads it (`resolve_as_opened` follows links for each path it resolves).
+            let real = match crate::workspace::real_path(&resolved) {
+                Some(real) => real,
+                None if foreign_windows_path(&resolved) => resolved.clone(),
+                None => return true,
+            };
+            if !roots.iter().any(|r| inside(r, &real)) {
                 return true;
             }
-            cwd = Some(next);
+            cwd = Some(resolved);
             i += 2;
             start = false;
             continue;
         }
-        if chain && unseen_directory_change(tok) {
+        if chain && command_position && unseen_directory_change(tok) {
             // A move the loop can't follow: keep the old, stricter reading for the rest, so a
-            // later `..` is never resolved from the folder it thought the shell was in.
+            // later relative delete is never resolved from the folder it thought the shell was in.
             chain = false;
+            cwd_known = false;
         }
         let lower = tok.to_ascii_lowercase();
         let home = tok.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:");
@@ -1001,11 +1126,33 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
         // Git Bash writes C:\x as /c/x.
         let tok = tok.strip_prefix("/c/").or_else(|| tok.strip_prefix("/C/")).map(|r| format!("c:/{r}")).unwrap_or_else(|| tok.to_string());
         let absolute = tok.starts_with('/') || tok.get(1..3).is_some_and(|d| d == ":/" || d == ":\\");
+        if text_delete && !cwd_known && !delete_word && (lower.chars().any(char::is_whitespace) || DELETES.iter().any(|k| lower.contains(k))) {
+            // A quoted script (`eval`, `sh -c`) hides its own commands; its folder is unknown.
+            return true;
+        }
+        if cfg!(not(windows)) && !delete_word && tok.contains('\\') && (tok.contains("..") || absolute || tok.contains(['/', '.'])) {
+            // On Unix the shell removes the backslash before opening the path; comparing the
+            // written spelling would check a different file.
+            return true;
+        }
+        if text_delete && !cwd_known && segment_delete && !delete_word {
+            let redirection = !words[i].quoted && (tok.contains('>') || tok.contains('<'));
+            if !absolute && !tok.starts_with('-') && !redirection {
+                // A relative delete after the folder was lost could land anywhere.
+                return true;
+            }
+        }
         if tok.contains("..") {
-            // Outside a `&&` chain a failed `cd` doesn't stop the delete, so keep the old,
-            // stricter reading. A variable, substitution, glob or nested command could make the
-            // path go anywhere, so keep the old refusal for it too.
-            if !chain || tok.contains(['$', '`', '%', '*', '?', '[', ']', '{', '}', '&', ';', '|', '(', ')']) || tok.chars().any(char::is_whitespace) {
+            // A climbing path only names a file for a delete command running in this shell's
+            // folder. Another command (`env -C`, `find -execdir`, `source`…) can run it
+            // elsewhere, so keep the stricter reading for anything else. Outside a `&&` chain a
+            // failed `cd` doesn't stop the delete, and a variable, substitution, glob or nested
+            // command could make the path go anywhere; keep the old refusal for those too.
+            if !chain
+                || !segment_first.is_some_and(names_a_delete)
+                || tok.contains(['$', '`', '%', '*', '?', '[', ']', '{', '}', '&', ';', '|', '(', ')'])
+                || tok.chars().any(char::is_whitespace)
+            {
                 return true;
             }
             // Resolve a climbing path where the shell would run it. Deleting the project folder
@@ -1019,15 +1166,52 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
             if is_root(&p) || !roots.iter().any(|r| inside(r, &p)) {
                 return true;
             }
-        } else if absolute {
-            // The project folder itself is never deleted, however it is written.
-            let path = Path::new(&tok);
-            if is_root(path) || !roots.iter().any(|r| inside(r, path)) {
-                return true;
+        } else if absolute
+            || tok.contains(['/', '\\'])
+            || tok.starts_with('.')
+            || (segment_delete && !delete_word && !tok.starts_with('-') && !(!words[i].quoted && tok.contains(['>', '<'])))
+        {
+            // A path that doesn't climb can still leave through a link, and `.`/`./` from the
+            // project root deletes the project itself. Follow the links the host can see and
+            // compare the real path, for every relative operand a delete command is given. A link
+            // to the root is refused even when the delete would remove only the link: the guard
+            // can't tell how a shell or system would treat it.
+            let candidate = if absolute {
+                Some(PathBuf::from(&tok))
+            } else if chain {
+                cwd.as_ref().map(|base| base.join(&tok))
+            } else {
+                None
+            };
+            if let Some(candidate) = candidate {
+                match crate::workspace::real_path(&candidate) {
+                    Some(real) => {
+                        if is_root(&real) || !roots.iter().any(|r| inside(r, &real)) {
+                            return true;
+                        }
+                    }
+                    // A path from another system can only be compared as written.
+                    None if foreign_windows_path(&candidate) => {
+                        if is_root(&candidate) || !roots.iter().any(|r| inside(r, &candidate)) {
+                            return true;
+                        }
+                    }
+                    // A link that can't be followed could lead anywhere: fail closed.
+                    None => return true,
+                }
             }
         }
-        start = tok == "&&" && !words[i].quoted;
+        start = operator;
+        let assignment = tok.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let redirection = !words[i].quoted
+            && (tok.starts_with('>') || tok.starts_with('<') || (tok.chars().next().is_some_and(|c| c.is_ascii_digit()) && tok.contains(['>', '<'])));
+        argv_start = operator || assignment || redirection;
         i += 1;
+    }
+    if text_delete && !cwd_known && !saw_delete {
+        // The delete is only inside a quoted script and the shell's folder is unknown: its
+        // operands can't be checked.
+        return true;
     }
     false
 }
@@ -1806,6 +1990,7 @@ mod tests {
         }
     }
 
+    /// Auto mode runs ordinary commands and writes, but never the fixed dangerous kinds.
     #[test]
     fn auto_mode_keeps_going_but_never_does_the_dangerous_things() {
         let (_d, w) = ws();
@@ -1831,6 +2016,12 @@ mod tests {
             "reg add HKCU\\x",
             "shutdown /s",
             "npm publish",
+            "r\\m -rf ../../../etc/hosts",
+            "\"rm\" -rf ../../../etc/hosts",
+            "rm -rf .",
+            "env -C /tmp rm -rf ../victim",
+            "source setup.sh && rm -rf ../victim",
+            "trap 'cd /tmp' DEBUG && rm -rf ../victim",
         ] {
             let v = call("Bash", json!({"command": cmd}));
             assert_eq!(v["result"]["behavior"], "deny", "{cmd}");
@@ -1942,6 +2133,10 @@ mod tests {
             "cd app && Set-Location /tmp && rm -r ../reports/run",
             "cd app && sl /tmp && rm -r ../reports/run",
             "cd app && chdir /tmp && rm -r ../reports/run",
+            "r\\m -r ../victim",
+            "\"rm\" -r ../victim",
+            "r\"\"m -r ../victim",
+            "\\rm -r ../victim",
             "cd app && builtin cd && rm -r ../victim",
             "cd app && command cd && rm -r ../victim",
             "cd app && \\cd && rm -r ../victim",
@@ -1978,6 +2173,118 @@ mod tests {
             assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
         }
         assert!(!command_deletes_outside("cd . && rm -r ../reports/run", &w, &w.app_dir()), "a leading cd is still followed");
+    }
+
+    /// A `cd` into a link inside the project follows the link where it really goes, so a later
+    /// relative delete can't land outside through it (#2485).
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_follows_a_cd_through_a_link_before_deleting() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("sub")).unwrap();
+        std::os::unix::fs::symlink("/", w.app_dir().join("link")).unwrap();
+        std::os::unix::fs::symlink(w.app_dir().join("sub"), w.app_dir().join("inside")).unwrap();
+        let rm = |cmd: &str| never_unasked(Some(&w), "Bash", &json!({"command": cmd}));
+        for cmd in ["cd app/link && rm -r victim", "rm -r app/link/victim"] {
+            assert!(rm(cmd).is_some(), "{cmd}");
+        }
+        for cmd in ["cd link && rm -r victim", "rm -r link/victim"] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+        }
+        assert!(!command_deletes_outside("rm -r inside/victim", &w, &w.app_dir()), "a link to a folder inside is still inside");
+        assert!(!command_deletes_outside("cd inside && rm -r ../reports/run", &w, &w.app_dir()), "a cd through an inside link is followed");
+    }
+
+    /// A `cd` through a link keeps the shell's logical folder, so `cd ..` can't be resolved as
+    /// the link target's parent when the two differ (#2485).
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_does_not_climb_from_a_link_target() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("deep/target")).unwrap();
+        std::fs::create_dir_all(w.app_dir().join("sub")).unwrap();
+        std::os::unix::fs::symlink(w.app_dir().join("deep/target"), w.app_dir().join("deep-link")).unwrap();
+        std::os::unix::fs::symlink(w.app_dir().join("sub"), w.app_dir().join("child-link")).unwrap();
+        let rm = |cmd: &str| command_deletes_outside(cmd, &w, &w.root);
+        assert!(rm("cd app/deep-link && cd .. && rm -rf outside"), "the link's logical parent is app/, not deep/");
+        assert!(rm("cd app/deep-link && cd .. && rm -rf ../../outside"), "a climb from the wrong folder");
+        assert!(!rm("cd app/child-link && cd .. && rm -rf reports/run"), "a link whose logical and real parents agree is followed");
+    }
+
+    /// The project folder itself is never deleted, also as `.`/`./` from it or through a link to
+    /// it; the app folder inside it can still be cleaned with `.` (#2485).
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_protects_the_project_root_from_a_dot_delete() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir()).unwrap();
+        std::os::unix::fs::symlink(&w.root, w.app_dir().join("rootlink")).unwrap();
+        for cmd in ["rm -rf .", "rm -rf ./", "rm -rf ./.", "rm -rf app/rootlink/"] {
+            assert!(command_deletes_outside(cmd, &w, &w.root), "{cmd}");
+        }
+        assert!(never_unasked(Some(&w), "Bash", &json!({"command": "rm -rf ."})).is_some(), "the project root");
+        for cmd in ["rm -rf .", "rm -rf ./", "rm -rf .git", "rm -rf reports"] {
+            assert!(!command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd} from app/");
+        }
+        assert!(command_deletes_outside("rm -rf rootlink/", &w, &w.app_dir()), "the root through a link");
+        assert!(command_deletes_outside("rm -rf rootlink", &w, &w.app_dir()), "a link to the root is refused even bare");
+    }
+
+    /// A wrapper can move where a later delete runs, and a shell construct can move the shell
+    /// itself. A climbing path is only resolved when the shell's own folder is the delete's.
+    #[test]
+    fn auto_mode_refuses_a_moved_or_indirect_delete() {
+        let (_d, w) = ws();
+        for cmd in [
+            "env -C /tmp rm -r ../victim",
+            "env --chdir=/ rm -rf ../home/me",
+            "env -C/ rm -rf ../home/me",
+            "sudo -D /tmp rm -r ../victim",
+            "find . -execdir rm -r ../victim \\;",
+            "source setup.sh && rm -r ../victim",
+            ". ./setup.sh && rm -r ../victim",
+            "trap 'cd /tmp' DEBUG && rm -r ../victim",
+            "builtin cd && rm -rf Documents",
+            "env -C /tmp rm -rf Documents",
+            ". ./go.sh && rm -rf Documents",
+            "source ./go.sh && rm -rf Documents",
+            "trap 'cd /tmp' DEBUG && rm -rf Documents",
+            "c^d \\ && del Documents",
+            "builtin cd && d^el Documents",
+            "builtin cd && r^m -rf Documents",
+            "find . -execdir rm -rf Documents",
+            "cd app \\&& rm -rf reports",
+            "rm -rf reports/v\\ictim",
+            "bash -c 'cd ~ && rm -rf Documents'",
+            "sh -c 'rm -rf Documents'",
+            "cmd /c del Documents",
+            "powershell -Command 'Remove-Item Documents'",
+        ] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+        }
+        for cmd in [
+            "rm -rf Documents",
+            "echo hi && rm -rf Documents",
+            "cd . && rm -rf Documents",
+            "env -C /tmp rm -rf /tmp/x",
+            "find . -name x && rm -rf Documents",
+            "npm run build && rm -rf Documents",
+            "bash -c 'echo hi'",
+        ] {
+            assert!(!command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+        }
+    }
+
+    /// A backslash before a shell operator, and a cmd `cd` to another drive, keep the strict
+    /// reading instead of being parsed as Bash would.
+    #[test]
+    fn ambiguous_escapes_and_other_drives_are_refused() {
+        assert!(has_ambiguous_escape(r"echo a\& b"));
+        assert!(!has_ambiguous_escape(r#"echo "a\& b""#));
+        assert!(!has_ambiguous_escape("echo a && b 2>&1"));
+        assert!(different_drive(Some(Path::new(r"D:\proj")), r"C:\tmp"));
+        assert!(!different_drive(Some(Path::new(r"D:\proj")), r"d:/tmp"));
+        assert!(!different_drive(Some(Path::new("/proj")), "/tmp"));
     }
 
     #[test]
@@ -2094,7 +2401,7 @@ mod tests {
         let (_d, w) = ws();
         std::fs::create_dir_all(w.app_dir()).unwrap();
         let link = w.root.join("link");
-        std::os::unix::fs::symlink(std::env::current_dir().unwrap(), &link).unwrap();
+        std::os::unix::fs::symlink("/", &link).unwrap();
         assert!(command_deletes_outside("rm -r ../link/../reports", &w, &w.app_dir()), "the link now leads outside");
         std::fs::remove_file(&link).unwrap();
         assert!(!command_deletes_outside("rm -r ../link/../reports", &w, &w.app_dir()), "without the link it stays inside");
