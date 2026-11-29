@@ -91,17 +91,21 @@ fn read_inventory<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Tool
 
 /// Read every recorded control inventory before a check opens the preview or replaces results.
 fn state_inventories(ws: &Workspace) -> Result<Vec<(String, Value)>, ToolError> {
-    state_dirs(&ws.capture_dir())?
-        .into_iter()
-        .map(|dir| {
-            let path = ws.capture_dir().join(&dir).join("states.json");
-            let value: Value = read_inventory(&path)?;
-            if !value.get("states").and_then(Value::as_array).is_some_and(|states| states.iter().all(Value::is_object)) {
-                return Err(inventory_error(&path, ToolError::invalid("Expected a states array containing control records.")));
-            }
-            Ok((dir, value))
-        })
-        .collect()
+    let mut inventories = Vec::new();
+    for dir in state_dirs(&ws.capture_dir())? {
+        let path = ws.capture_dir().join(&dir).join("states.json");
+        // Captures are written before the inventory. An interrupted study can leave
+        // pictures without a completed record, just as an absent route list can.
+        if inventory_absent(&path)? {
+            continue;
+        }
+        let value: Value = read_inventory(&path)?;
+        if !value.get("states").and_then(Value::as_array).is_some_and(|states| states.iter().all(Value::is_object)) {
+            return Err(inventory_error(&path, ToolError::invalid("Expected a states array containing control records.")));
+        }
+        inventories.push((dir, value));
+    }
+    Ok(inventories)
 }
 
 /// Another page of the site: its path, the folder name its capture uses, and its address.
