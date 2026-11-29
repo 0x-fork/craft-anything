@@ -1190,23 +1190,30 @@ path rule with the folder beside the target, not only the target.
 **A path read as outside before its `cd`.** Auto mode's delete check treated every `..` as
 outside, so `cd app && rm -r ../reports/<run>` (the project's own folder) was refused even though
 the shell runs it from app/. Resolve relative paths where the command would run them, but only
-after a `&&` (a failed `cd` doesn't reach the delete); keep `;`, `|` and newlines on the old,
-stricter reading, refuse the project folder itself when a full or climbing path reaches it, and
-follow links before comparing paths. Resolve from the folder the command will run in — a build
-command runs in app/, not the project root — and recheck a delete just before running it. Only a
-leading `cd` the guard can follow is followed: `\cd`, `builtin cd`, `command cd`, `eval`,
-`source`/`.`, `env`, `trap`, aliases, quoted and assignment-prefixed forms, cmd's caret and glued
-`cd..`/`cd\`, `shopt`/`autocd`/`cdable_vars`, shell and PowerShell function/alias definitions,
-`time`/`!` prefixes, and a cross-drive cmd `cd` change the folder too. When the folder is unknown,
-refuse every relative delete, not only `..` ones: `builtin cd && rm -rf Documents` deletes in
-`$HOME`. Trust a relative delete only when a bare delete command starts its `&&` segment; a
-wrapper can run it elsewhere. Follow `cd` targets, path operands and `.` through links before
-comparing; a quoted or escaped delete name (`r\m`, `"rm"`) still names a delete, and cmd's caret
-can spell either. A nested shell that also deletes is refused, not parsed: its commands are
-another language inside a word. Test the
-project's own folder, a path past it, the root through `.`/`./` and a link, the temp folder, a
-link out, an unexpanded `$VAR`/`%VAR%` target, a `CDPATH` assignment, an attached `&`, a grouped
-command, a relative delete after each mover, and each spelling of `cd` and of the delete command.
+after a plain leading `cd` — the very first command, or after other plain `cd`s — followed by a
+separate path and with no `,` `;` `=` after it; a `..` anywhere else keeps the old, stricter
+reading. Refuse the project folder itself when a full or climbing path reaches it, and follow links
+before comparing paths. Resolve from the folder the command will run in — a build command runs in
+app/, not the project root. Recheck a build command's delete just before it runs, but only when the
+first check found no outside delete; nothing is rechecked between commands in a shell chain, and
+this is not a security boundary for programs running with the person's permissions.
+
+Only a `cd` the guard can follow is followed: `\cd`, `builtin cd`, `command cd`, `eval`,
+`source`/`.`, `env`, `trap`, aliases, quoted and assignment-prefixed forms, `time`/`!`, cmd's caret,
+glued `cd..`/`cd\` and `cd,\Windows`, a `cd` after another command, a cross-drive cmd `cd`,
+`shopt`/`autocd`/`cdable_vars`, and shell or PowerShell function/alias definitions change the
+folder too. A link swapped in before the `cd` is refused because the `cd` is then no longer first.
+When the folder is unknown, refuse every relative delete, not only `..` ones: `builtin cd &&
+rm -rf Documents` deletes in `$HOME`. Without a move, keep main's behaviour for a relative delete
+without `..`, even with `;`, `|`, `(`, `^`, a lone `&` or no workspace. A shell name as an operand
+(`rm -f bash`) is not a nested shell; one launched (`bash -c …`) with a delete is refused, not
+parsed. Follow `cd` targets, path operands and `.` through links before comparing; a quoted path
+with spaces stays a path, a quoted or escaped delete name (`r\m`, `"rm"`) still names a delete,
+cmd's caret can spell either, and glob operands are refused. Test the project's own folder, a path
+past it, the root through `.`/`./` and a link, the temp folder, a link out, a quoted path with
+spaces, a link swapped before a `cd`, ordinary separator deletes, a shell name as an operand, an
+unexpanded `$VAR`/`%VAR%` target, a `CDPATH` assignment, an attached `&`, a grouped command, a
+relative delete after each mover, and each spelling of `cd` and of the delete command.
 
 **A filter written for one kind of text, run on another.** The stand-in's secret scan was written for
 API answers, then also ran on recorded scripts: `this.token=t` became `[dropped]` and the scripts

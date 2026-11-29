@@ -225,13 +225,16 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       (inside the project) was refused as deleting outside (#2485). A `&&`-joined `cd` now moves
       where relative deletes are resolved, still refusing paths outside the project and its temp
       folder, the project folder itself when a full or climbing path reaches it, and links that
-      lead out. Only a leading `cd` the guard can follow is followed: `\cd`, `builtin cd`,
-      `command cd`, `eval`, `source`/`.`, `env`, `trap`, aliases, quoted and assignment-prefixed
-      forms, cmd's caret and glued `cd..`/`cd\`, `shopt`/`autocd`/`cdable_vars`, shell and
-      PowerShell function/alias definitions, `time`/`!` prefixes, and a cross-drive cmd `cd` leave
-      the folder unknown, so every relative delete is refused, not only `..` ones. A relative
-      delete is only trusted when a bare delete command starts its `&&` segment; a wrapper cannot
-      run it elsewhere. `cd` targets, path operands and the project root (including `.` and `./`)
+      lead out. Only a `cd` the guard can follow is followed: the first command, or after other
+      plain `cd`s, exactly the word `cd` with a separate target and no `,` `;` `=` after it.
+      `\cd`, `builtin cd`, `command cd`, `eval`, `source`/`.`, `env`, `trap`, aliases, quoted and
+      assignment-prefixed forms, cmd's caret and glued `cd..`/`cd\`/`cd,\Windows`, a `cd` after
+      another command, `shopt`/`autocd`/`cdable_vars`, shell and PowerShell function/alias
+      definitions, `time`/`!` prefixes, and a cross-drive cmd `cd` leave the folder unknown, so
+      every relative delete is refused. Without a move, main's behaviour stays for a relative
+      delete without `..`, even with `;`, `|`, `(`, `^`, a lone `&` or no workspace. A `..` is
+      only resolved when a bare delete command starts its `&&` segment. `cd` targets, path
+      operands and the project root (including `.` and `./`)
       are followed through links before comparison; a quoted or escaped delete name (`r\m`,
       `"rm"`) is still seen as a delete. A nested shell that also contains a delete (`sh -c`,
       `cmd /c`, `powershell -Command`) is refused rather than parsed. `build_command_run` asks
