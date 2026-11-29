@@ -504,7 +504,7 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
 /// the saved settings and the last check's result.
 fn billing_line(ui: &mut Ui, t: &Tokens, b: &BackendConfig, checked: Option<&(Billing, Option<String>)>) {
     let billing = checked.map_or_else(|| craft_anything_ai::billing_of(b), |(billing, _)| *billing);
-    let (label, explanation) = billing_words(billing);
+    let (label, explanation) = billing_words(billing, tr);
     let account = checked.and_then(|(_, account)| account.as_deref());
     let text = match account {
         Some(account) => format!("{label} · {}", trf("Account: {account}", &[("account", account)])),
@@ -513,8 +513,9 @@ fn billing_line(ui: &mut Ui, t: &Tokens, b: &BackendConfig, checked: Option<&(Bi
     ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(theme::CAPTION)).truncate()).on_hover_text(explanation);
 }
 
-/// The translated words for a billing kind: its name and what it means for cost.
-fn billing_words(billing: Billing) -> (String, String) {
+/// The words for a billing kind, through `tr`: its name and what it means for cost. The
+/// translator is a parameter so a test can read the keys themselves, whatever the language.
+fn billing_words(billing: Billing, tr: impl Fn(&str) -> String) -> (String, String) {
     match billing {
         Billing::Subscription => (tr("Subscription sign-in"), tr("Uses your plan's limits; requests aren't billed to an API key.")),
         Billing::ApiKey => (tr("API key"), tr("Each request is billed to the key's account.")),
@@ -1981,11 +1982,12 @@ mod tests {
         shapes.collect::<Vec<_>>().join("\n")
     }
 
-    /// The words the app shows are the engine's, so the CLI and the app say the same.
+    /// The words the app looks up are the engine's, so the CLI and the app say the same. The
+    /// keys are compared untranslated, so this holds in every UI language.
     #[test]
     fn billing_words_match_the_engine() {
         for billing in [Billing::Subscription, Billing::ApiKey, Billing::OwnServer, Billing::AgentSignIn] {
-            assert_eq!(billing_words(billing), (billing.label().to_string(), billing.explanation().to_string()));
+            assert_eq!(billing_words(billing, str::to_string), (billing.label().to_string(), billing.explanation().to_string()));
         }
     }
 
@@ -2234,8 +2236,12 @@ mod tests {
         app.agent_connections.insert("Finished agent".into(), Some(Ok("already checked".into())));
         app.agent_connection_jobs.insert(41, "Failed agent".into());
         app.agent_connection_jobs.insert(42, "Running agent".into());
+        app.agent_sign_ins.insert("Failed agent".into(), (Billing::Subscription, Some("someone@example.com".into())));
+        app.agent_sign_ins.insert("Running agent".into(), (Billing::ApiKey, None));
         // Jobs::spawn emits this same Err completion if the thread cannot start (or panics).
         app.handle_done(Finished { job: 41, result: Err("Couldn't start a worker thread: test failure".into()) });
+        assert!(!app.agent_sign_ins.contains_key("Failed agent"), "a check that couldn't run stops naming the account");
+        assert!(app.agent_sign_ins.contains_key("Running agent"), "only the failed agent's account goes");
         assert!(matches!(app.agent_connections.get("Failed agent"), Some(Some(Err(error))) if error.contains("Couldn't start a worker thread")));
         assert!(!app.agent_connection_jobs.contains_key(&41));
         assert_eq!(app.agent_connections.get("Running agent"), Some(&None));
@@ -2253,6 +2259,35 @@ mod tests {
         let count = app.jobs.list.len();
         app.check_agent_connection("Failed agent".into());
         assert_eq!(app.jobs.list.len(), count, "a pending retry cannot start a duplicate");
+    }
+
+    /// #170: a new program or folder can be another account, so the one the last check named is
+    /// dropped at once, and a check still running for the old setup doesn't bring it back.
+    #[test]
+    fn changing_an_agents_program_or_folder_forgets_its_account() {
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        let seen = || (Billing::Subscription, Some("someone@example.com".to_string()));
+        let checked = |name: &str| Done::AgentConnection(name.into(), Ok("signed in".into()), Some(seen()));
+        app.agent_sign_ins.insert("Claude Code".into(), seen());
+        app.agent_sign_ins.insert("Other agent".into(), seen());
+        app.set_agent_program("Claude Code", Some("/opt/other/claude".into()));
+        assert!(!app.agent_sign_ins.contains_key("Claude Code"));
+        assert!(app.agent_sign_ins.contains_key("Other agent"), "only the changed agent's account goes");
+        app.agent_sign_ins.insert("Claude Code".into(), seen());
+        app.set_agent_folder("Claude Code", Some("/home/someone/.claude-work".into()));
+        assert!(!app.agent_sign_ins.contains_key("Claude Code"));
+
+        // A check started before the change finishes after it: its account is the old setup's.
+        app.agent_connections.insert("Claude Code".into(), None);
+        app.agent_connection_jobs.insert(51, "Claude Code".into());
+        app.set_agent_folder("Claude Code", None);
+        app.handle_done(Finished { job: 51, result: Ok(checked("Claude Code")) });
+        assert!(!app.agent_sign_ins.contains_key("Claude Code"), "a check of the old folder doesn't name its account");
+        assert_eq!(app.agent_connections.get("Claude Code"), Some(&Some(Ok("signed in".into()))));
+        // The next check is of the current setup, and its account is shown.
+        app.agent_connection_jobs.insert(52, "Claude Code".into());
+        app.handle_done(Finished { job: 52, result: Ok(checked("Claude Code")) });
+        assert_eq!(app.agent_sign_ins.get("Claude Code"), Some(&seen()));
     }
 
     #[test]

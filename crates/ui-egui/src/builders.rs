@@ -351,6 +351,7 @@ impl CraftApp {
         // The suggestion field caches what was typed by backend name. A new program means that
         // cached command is stale: drop it so the field reloads the saved command.
         self.state.remote_commands.remove(name);
+        self.forget_agent_sign_in(name);
         let (hub, name) = (self.hub.clone(), name.to_string());
         self.jobs.spawn(tr("Set an AI's program"), false, move |_| {
             hub.set_command(&name, program.as_deref()).map_err(|e| e.message)?;
@@ -361,11 +362,21 @@ impl CraftApp {
     /// Keep an agent app's sign-in, settings and sessions in this folder, so the AI is another
     /// account (`None`: its usual folder again).
     pub fn set_agent_folder(&mut self, name: &str, folder: Option<String>) {
+        self.forget_agent_sign_in(name);
         let (hub, name) = (self.hub.clone(), name.to_string());
         self.jobs.spawn(tr("Set an AI's folder"), false, move |_| {
             hub.set_config_dir(&name, folder.as_deref()).map_err(|e| e.message)?;
             Ok(crate::backends(&hub))
         });
+    }
+
+    /// A new program or folder can be another account (#170): stop naming the one the last
+    /// check found, and don't keep what a check still running finds for the old setup.
+    pub(crate) fn forget_agent_sign_in(&mut self, name: &str) {
+        self.agent_sign_ins.remove(name);
+        if self.agent_connections.get(name) == Some(&None) {
+            self.stale_agent_checks.insert(name.to_string());
+        }
     }
 
     /// Remove an AI and its stored key.

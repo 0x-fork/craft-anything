@@ -564,6 +564,9 @@ pub struct CraftApp {
     /// What each agent's last check said about its billing and account (#170); gone when a
     /// check fails, so a signed-out agent doesn't keep naming an account.
     pub agent_sign_ins: std::collections::BTreeMap<String, (craft_anything_ai::Billing, Option<String>)>,
+    /// Agents whose program or folder changed while their check ran: that check's account is
+    /// the old setup's, so it isn't kept.
+    pub(crate) stale_agent_checks: std::collections::BTreeSet<String>,
     /// Which agent owns each pending check, including failures before the worker body starts.
     pub(crate) agent_connection_jobs: std::collections::BTreeMap<u64, String>,
     /// Counts AI choices, so an add that finishes later doesn't undo one made meanwhile.
@@ -748,6 +751,7 @@ impl CraftApp {
             detecting: false,
             agent_connections: Default::default(),
             agent_sign_ins: Default::default(),
+            stale_agent_checks: Default::default(),
             agent_connection_jobs: Default::default(),
             backend_choices: 0,
             log: Vec::new(),
@@ -1912,6 +1916,9 @@ impl CraftApp {
                     return;
                 }
                 if let Some(agent) = checked_agent {
+                    // A check that couldn't run says nothing about the account: stop naming it.
+                    self.agent_sign_ins.remove(&agent);
+                    self.stale_agent_checks.remove(&agent);
                     self.agent_connections.insert(agent, Some(Err(e.clone())));
                 }
                 self.detecting = false;
@@ -2013,7 +2020,8 @@ impl CraftApp {
                 self.detected = Some(d);
             }
             Done::AgentConnection(name, result, sign_in) => {
-                match sign_in {
+                let stale = self.stale_agent_checks.remove(&name);
+                match sign_in.filter(|_| !stale) {
                     Some(seen) => self.agent_sign_ins.insert(name.clone(), seen),
                     None => self.agent_sign_ins.remove(&name),
                 };
