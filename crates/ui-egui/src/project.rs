@@ -3311,7 +3311,8 @@ mod tests {
         assert_eq!(app.state.project_attachments, vec![clip, shot], "a 30 MB video is within its limit");
         app.state.project_input = "It crashes here".into();
         app.send_message();
-        let sent = |a: &CraftApp| a.state.feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text() == "It crashes here\n(1 picture and 1 video attached)"));
+        let sent =
+            |a: &CraftApp| a.state.feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text() == "It crashes here\n(1 picture and 1 video attached)"));
         wait(&mut app, &sent);
         assert!(sent(&app), "{:?}", app.state.feed);
         assert!(root.join("attachments/video-1.mp4").is_file(), "the video is kept in the project like a picture");

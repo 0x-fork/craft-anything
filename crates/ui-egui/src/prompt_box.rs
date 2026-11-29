@@ -599,7 +599,11 @@ mod tests {
                 String::new(),
             );
             h.run();
-            assert_eq!(h.query_by_label("The builder gets videos as files, not as pictures of their frames.").is_some(), video, "the note shows only while a video is attached");
+            assert_eq!(
+                h.query_by_label("The builder gets videos as files, not as pictures of their frames.").is_some(),
+                video,
+                "the note shows only while a video is attached"
+            );
             if video {
                 h.get_by_label("bug.mp4");
                 h.get_by_label("Remove bug.mp4");

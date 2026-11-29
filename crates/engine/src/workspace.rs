@@ -1906,10 +1906,7 @@ mod tests {
         let vid = root.join("attachments/video-1.mp4");
         assert_eq!(with_attachments("Fix it", &[], root), "Fix it");
         let only_pictures = with_attachments("Fix it", std::slice::from_ref(&pic), root);
-        assert_eq!(
-            only_pictures,
-            "Fix it\n\nAttached pictures: attachments/picture-1.png. Open each one with the Read tool; they show what the person means."
-        );
+        assert_eq!(only_pictures, "Fix it\n\nAttached pictures: attachments/picture-1.png. Open each one with the Read tool; they show what the person means.");
         let both = with_attachments("Fix it", &[vid.clone(), pic], root);
         assert!(both.contains("Attached pictures: attachments/picture-1.png."), "{both}");
         assert!(both.contains("Attached videos: attachments/video-1.mp4."), "{both}");
