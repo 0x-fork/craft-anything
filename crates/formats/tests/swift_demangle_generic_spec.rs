@@ -7,6 +7,11 @@ fn dm(symbol: &str) -> String {
 }
 
 #[test]
+fn generic_specialization_serialized_q5_decode() {
+    assert_eq!(dm("_$sSa5countSivgs5UInt8V_Tgq5"), "generic specialization <serialized, Swift.UInt8> of Swift.Array.count.getter : Swift.Int");
+}
+
+#[test]
 fn generic_specialization_symbols_from_the_corpus_decode() {
     assert_eq!(dm("_$sSa5countSivgs5UInt8V_Tg5"), "generic specialization <Swift.UInt8> of Swift.Array.count.getter : Swift.Int");
     assert_eq!(dm("_$sSa15reserveCapacityyySiFSf_Tg5"), "generic specialization <Swift.Float> of Swift.Array.reserveCapacity(Swift.Int) -> ()");

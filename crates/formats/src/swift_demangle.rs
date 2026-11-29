@@ -1232,11 +1232,14 @@ impl<'a> D<'a> {
     }
 
     /// `Tg` or `TB` and one digit: a generic specialization of the declaration before the digit, such
-    /// as `generic specialization <Swift.UInt8> of Swift.Array.count.getter : Swift.Int`. Both kind
-    /// letters print as a generic specialization with the same operands in `swift-demangle`. The
-    /// operand is an underscore (popped as `FirstMarker`), then the declaration it specializes, then
-    /// the type it is specialized for, in that order. The digit is consumed and not printed.
+    /// as `generic specialization <Swift.UInt8> of Swift.Array.count.getter : Swift.Int`. An optional
+    /// `q` before the digit says the specialization is serialized, printed as `serialized` before
+    /// the type. Both kind letters print as a generic specialization with the same operands in
+    /// `swift-demangle`. The operand is an underscore (popped as `FirstMarker`), then the
+    /// declaration it specializes, then the type it is specialized for, in that order. The digit is
+    /// consumed and not printed.
     fn generic_specialization(&mut self) -> R<()> {
+        let serialized = self.next_if(b'q');
         let kind = self.next()?;
         if !kind.is_ascii_digit() {
             return Err("expected a generic specialization kind digit".into());
@@ -1249,7 +1252,12 @@ impl<'a> D<'a> {
             return Err("expected a type".into());
         }
         let base = self.pop_type()?;
-        self.push(N::Global { prefix: format!("generic specialization <{}> of", render(&arg, 0)), inner: Box::new(base), suffix: String::new() })
+        let mut entries = Vec::new();
+        if serialized {
+            entries.push("serialized".to_string());
+        }
+        entries.push(render(&arg, 0));
+        self.push(N::Global { prefix: format!("generic specialization <{}> of", entries.join(", ")), inner: Box::new(base), suffix: String::new() })
     }
 
     /// `Tf`: a function signature specialization of the function before it, such as
