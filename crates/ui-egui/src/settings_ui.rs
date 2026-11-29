@@ -292,38 +292,6 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
             app.set_mode(if i == 0 { Mode::Beginner } else { Mode::Experienced });
         }
     });
-    row(ui, "UI scale", "", |ui| {
-        const STEP: f64 = 10.0;
-        let percent = |scale: f32| (scale * 100.0).round() as u32;
-        let mut value = percent(crate::bounded_zoom(ui.ctx().zoom_factor()));
-        let range = percent(*crate::ZOOM_RANGE.start())..=percent(*crate::ZOOM_RANGE.end());
-        let (lo, hi) = (f64::from(*range.start()), f64::from(*range.end()));
-        controls(ui, |ui| {
-            // The built-in slider's value editor can take over its response ID when focused.
-            // Give the track and the editable percentage their own stable names.
-            let track = ui.add(egui::Slider::new(&mut value, range.clone()).step_by(STEP).show_value(false));
-            let track = widgets::named(track, "UI scale");
-            // Keep the slider's gentler pointer sensitivity without reducing keyboard and AT steps.
-            let speed = if ui.input(|i| i.pointer.primary_down()) { (hi - lo) / f64::from(track.rect.width().max(1.0)) } else { STEP };
-            let input = egui::DragValue::from_get_set(|next| {
-                if let Some(next) = next.filter(|n| n.is_finite()) {
-                    value = (lo + ((next.clamp(lo, hi) - lo) / STEP).round() * STEP) as u32;
-                }
-                f64::from(value)
-            })
-            .range(range)
-            .speed(speed)
-            .max_decimals(0)
-            .suffix("%");
-            let input = widgets::named(ui.add(input), "UI scale percentage");
-            if track.changed() || input.changed() {
-                app.set_ui_scale(ui.ctx(), value as f32 / 100.0);
-            }
-            if widgets::secondary(ui, Some("refresh-cw"), "Reset UI scale").clicked() {
-                app.set_ui_scale(ui.ctx(), 1.0);
-            }
-        });
-    });
     let dir = app.settings.projects_dir();
     one_control(ui, "New projects go in", &dir.display().to_string(), |ui| {
         if widgets::secondary(ui, Some("folder-open"), "Change…").clicked() {
@@ -382,6 +350,39 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     if LANGUAGES.len() > 1 {
         language(app, ui);
     }
+    // Keep the Language dropdown in its original position above the new scale row.
+    row(ui, "UI scale", "", |ui| {
+        const STEP: f64 = 10.0;
+        let percent = |scale: f32| (scale * 100.0).round() as u32;
+        let mut value = percent(crate::bounded_zoom(ui.ctx().zoom_factor()));
+        let range = percent(*crate::ZOOM_RANGE.start())..=percent(*crate::ZOOM_RANGE.end());
+        let (lo, hi) = (f64::from(*range.start()), f64::from(*range.end()));
+        controls(ui, |ui| {
+            // The built-in slider's value editor can take over its response ID when focused.
+            // Give the track and the editable percentage their own stable names.
+            let track = ui.add(egui::Slider::new(&mut value, range.clone()).step_by(STEP).show_value(false));
+            let track = widgets::named(track, "UI scale");
+            // Keep the slider's gentler pointer sensitivity without reducing keyboard and AT steps.
+            let speed = if ui.input(|i| i.pointer.primary_down()) { (hi - lo) / f64::from(track.rect.width().max(1.0)) } else { STEP };
+            let input = egui::DragValue::from_get_set(|next| {
+                if let Some(next) = next.filter(|n| n.is_finite()) {
+                    value = (lo + ((next.clamp(lo, hi) - lo) / STEP).round() * STEP) as u32;
+                }
+                f64::from(value)
+            })
+            .range(range)
+            .speed(speed)
+            .max_decimals(0)
+            .suffix("%");
+            let input = widgets::named(ui.add(input), "UI scale percentage");
+            if track.changed() || input.changed() {
+                app.set_ui_scale(ui.ctx(), value as f32 / 100.0);
+            }
+            if widgets::secondary(ui, Some("refresh-cw"), "Reset UI scale").clicked() {
+                app.set_ui_scale(ui.ctx(), 1.0);
+            }
+        });
+    });
     one_control(ui, "Show the welcome again", "Runs the first-run steps next time.", |ui| {
         if widgets::secondary(ui, Some("refresh-cw"), "Reset").clicked() {
             app.settings.first_run_done = false;
