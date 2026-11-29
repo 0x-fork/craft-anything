@@ -200,7 +200,6 @@ Build with {name} instead	Xây dựng bằng {name} thay thế
 Build without it	Xây dựng mà không dùng nó
 Builder's questions:	Câu hỏi của trình xây dựng:
 Building	Đang xây dựng
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	Việc xây dựng cần một tác tử lập trình trên máy tính này (Claude Code, Codex hoặc Gemini CLI: cài một cái và đăng nhập một lần trong cửa sổ riêng của nó), hoặc một AI có khóa API. Craft Anything không bao giờ nhìn thấy tài khoản của bạn.
 Building needs a coding agent such as Claude Code, or an AI with an API key.	Việc xây dựng cần một tác tử lập trình như Claude Code, hoặc một AI có khóa API.
 Builds	Các lượt xây dựng
 Builds and answers may use it again.	Các lượt xây dựng và câu trả lời có thể dùng lại nó.
@@ -742,7 +741,6 @@ Not compared yet: {what}	Chưa so sánh: {what}
 Not installed	Chưa cài đặt
 Not now	Để sau
 Nothing allowed yet.	Chưa cho phép gì cả.
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	Chưa thể xây dựng gì: hãy cài Claude Code (và đăng nhập một lần), hoặc thêm một AI bằng khóa API bên dưới.
 Nothing found	Không tìm thấy gì
 Nothing inside it is read.	Chúng tôi không đọc bất cứ thứ gì bên trong.
 Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	Chúng tôi không đọc bất cứ thứ gì bên trong; Craft Anything chỉ làm việc dựa trên những gì bạn nhìn thấy. Phiên bản của bạn sẽ có hình ảnh riêng.
@@ -1416,7 +1414,6 @@ your files there are the app, edited in place	các tệp của bạn ở đó ch
 ← Back	← Quay lại
 ↑↓ to move · Enter to run · Esc to close	↑↓ để di chuyển · Enter để chạy · Esc để đóng
 Providers	Nhà cung cấp
-Harnesses	Khung chạy tác tử
 Nothing of this kind was found.	Không tìm thấy mục nào thuộc loại này.
 Another model	Mô hình khác
 Fold a project's plan	Thu gọn kế hoạch của dự án
@@ -1507,7 +1504,6 @@ Installed: {reply}	Đã cài: {reply}
 It lists no models yet.	Chưa liệt kê mô hình nào.
 Looking for models…	Đang tìm mô hình…
 Name	Tên
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Chưa tìm thấy gì. Chúng tôi tìm khóa API, máy chủ mô hình cục bộ (llama.cpp, LM Studio) và các ứng dụng tác tử bạn đã có. Nếu có một cái ở cổng khác hoặc máy tính khác, bạn có thể thêm nó ở thẻ Điểm cuối tùy chỉnh.
 OpenAI API	API OpenAI
 OpenRouter	OpenRouter
 Service	Dịch vụ

@@ -200,7 +200,6 @@ Build with {name} instead	改用 {name} 构建
 Build without it	不使用它，继续构建
 Builder's questions:	构建助手的问题：
 Building	构建中
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	构建需要此计算机上的编程智能体 (Claude Code、Codex 或 Gemini CLI：安装其中一个，并在其窗口中登录一次)，或配置了 API 密钥的 AI。Craft Anything 不会接触你的账户。
 Building needs a coding agent such as Claude Code, or an AI with an API key.	构建需要 Claude Code 等编程智能体，或配置了 API 密钥的 AI。
 Builds	构建
 Builds and answers may use it again.	构建和回答时可以再次使用它。
@@ -742,7 +741,6 @@ Not compared yet: {what}	尚未比较：{what}
 Not installed	未安装
 Not now	暂时不要
 Nothing allowed yet.	尚未允许任何操作。
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	尚无可用的构建助手：请安装 Claude Code (并先登录一次)，或在下方添加配置了 API 密钥的 AI。
 Nothing found	未找到内容
 Nothing inside it is read.	不会读取其内部内容。
 Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	不会读取其内部内容；Craft Anything 仅依据你能看到的内容工作。你的版本会使用自己的美术素材。
@@ -1418,7 +1416,6 @@ Showing {n}. Use the filter to find the rest.	当前显示 {n} 项。使用筛�
 ← Back	← 返回
 ↑↓ to move · Enter to run · Esc to close	↑↓ 选择 · Enter 运行 · Esc 关闭
 Providers	提供商
-Harnesses	代理
 Nothing of this kind was found.	没有找到这类项目。
 Another model	其他模型
 Fold a project's plan	折叠项目的计划
@@ -1521,7 +1518,6 @@ OpenAI API	OpenAI API
 OpenRouter	OpenRouter
 Gemini API	Gemini API
 Coding agent	编码代理
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	尚未找到。我们会查找 API 密钥、本地模型服务器(llama.cpp、LM Studio)以及你已有的代理应用。其他端口或其他电脑上的服务器可在“自定义端点”标签页添加。
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	你可以稍后在 设置 → AI 中添加 Claude、ChatGPT 或 OpenRouter 密钥、本地模型(llama.cpp、LM Studio)或你已在用的代理。按地址添加的服务器放在“自定义端点”标签页。
 Checkpoint	检查点
 Workflow	工作流

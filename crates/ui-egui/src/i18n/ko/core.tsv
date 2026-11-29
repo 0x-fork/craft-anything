@@ -200,7 +200,6 @@ Build with {name} instead	대신 {name}에서 만들기
 Build without it	없이 만들기
 Builder's questions:	빌더의 질문:
 Building	만드는 중
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	만들려면 이 컴퓨터에 코딩 에이전트(Claude Code, Codex, Gemini CLI 중 하나를 설치하고 그 창에서 한 번 로그인)나 API 키가 있는 AI가 필요합니다. Craft Anything은 계정 정보를 보지 않습니다.
 Building needs a coding agent such as Claude Code, or an AI with an API key.	만들려면 Claude Code 같은 코딩 에이전트나 API 키가 있는 AI가 필요합니다.
 Builds	빌드
 Builds and answers may use it again.	빌드와 답변에서 다시 쓸 수 있습니다.
@@ -742,7 +741,6 @@ Not compared yet: {what}	아직 비교 안 함: {what}
 Not installed	설치 안 됨
 Not now	나중에
 Nothing allowed yet.	아직 허용한 것이 없습니다.
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	아직 만들 수 있는 것이 없습니다. Claude Code를 설치하고 한 번 로그인하거나, 아래에서 API 키로 AI를 추가하세요.
 Nothing found	찾은 것 없음
 Nothing inside it is read.	안의 내용은 읽지 않습니다.
 Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	안의 내용은 읽지 않습니다. Craft Anything은 눈에 보이는 것만으로 작업합니다. 내가 만드는 버전에는 따로 그린 그림이 들어갑니다.
@@ -1418,7 +1416,6 @@ Showing {n}. Use the filter to find the rest.	{n}개 표시 중. 나머지는 �
 ← Back	← 뒤로
 ↑↓ to move · Enter to run · Esc to close	↑↓ 이동 · Enter 실행 · Esc 닫기
 Providers	제공자
-Harnesses	에이전트
 Nothing of this kind was found.	이런 종류는 찾지 못했습니다.
 Another model	다른 모델
 Fold a project's plan	프로젝트 계획 접기
@@ -1521,7 +1518,6 @@ OpenAI API	OpenAI API
 OpenRouter	OpenRouter
 Gemini API	Gemini API
 Coding agent	코딩 에이전트
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	아직 찾은 것이 없습니다. API 키, 로컬 모델 서버(llama.cpp, LM Studio), 이미 있는 에이전트 앱을 찾습니다. 다른 포트나 다른 컴퓨터에 있는 서버는 사용자 지정 엔드포인트 탭에서 추가할 수 있습니다.
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	Claude, ChatGPT, OpenRouter 키나 로컬 모델(llama.cpp, LM Studio), 이미 쓰는 에이전트는 나중에 설정 → AI에서 추가할 수 있습니다. 주소로 지정하는 서버는 사용자 지정 엔드포인트 탭에 추가합니다.
 Checkpoint	체크포인트
 Workflow	워크플로

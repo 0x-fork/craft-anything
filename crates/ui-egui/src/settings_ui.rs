@@ -1102,6 +1102,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
             tab
         })
         .inner;
+    crate::detect_tabs::blurb(ui, tab);
     ui.add_space(theme::space::XS);
     if tab == crate::detect_tabs::DetectTab::Custom {
         server_form(app, ui);
@@ -1109,7 +1110,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     }
     if detected.is_empty() && !app.detecting {
         ui.label(
-            RichText::new(tr("Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab."))
+            RichText::new(tr("Nothing found yet. We look for coding agents (Claude Code, Codex, Gemini CLI: many need no API key once you sign in), API keys and local model servers (llama.cpp, LM Studio). One on another port or computer can be added on the Custom endpoint tab."))
                 .color(t.text_faint),
         );
     }
@@ -2919,6 +2920,10 @@ mod model_options_tests {
         );
         h.run_steps(3);
 
+        // A coding agent was found, so the list opens on Coding agents (#186): open Providers.
+        h.get_by_label("Providers (4)").click();
+        h.run_steps(2);
+
         // Read the AccessKit tree: hosted API providers expose labelled editable key fields, while
         // local servers do not.
         let openai_field = h.get_by_label("OpenAI key");
@@ -2996,8 +3001,8 @@ mod model_options_tests {
         assert!(h.state().hub.saved_backend_key("Requesty").unwrap(), "pasted Requesty key was saved");
         assert_eq!(store.get("Requesty").as_deref(), Some("sk-requesty-custom"));
 
-        // Switch to Harnesses and confirm coding agents do not get an API key field.
-        h.get_by_label("Harnesses (1)").click();
+        // Switch to Coding agents and confirm they do not get an API key field.
+        h.get_by_label("Coding agents (1)").click();
         h.run_steps(2);
         assert!(h.query_by_label("Claude Code key").is_none(), "harnesses must not show an API key field");
 

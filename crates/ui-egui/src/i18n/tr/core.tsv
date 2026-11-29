@@ -200,7 +200,6 @@ Build with {name} instead	Bunun yerine {name} ile derle
 Build without it	Onsuz derle
 Builder's questions:	Oluşturucunun soruları:
 Building	Derleniyor
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	Derlemek için bu bilgisayarda bir kodlama ajanı (Claude Code, Codex veya Gemini CLI: birini kurun ve kendi penceresinde bir kez oturum açın) ya da API anahtarı olan bir AI gerekir. Craft Anything hesabınızı hiçbir zaman görmez.
 Building needs a coding agent such as Claude Code, or an AI with an API key.	Derlemek için Claude Code gibi bir kodlama ajanı ya da API anahtarı olan bir AI gerekir.
 Builds	Derlemeler
 Builds and answers may use it again.	Derlemeler ve yanıtlar bunu yeniden kullanabilir.
@@ -742,7 +741,6 @@ Not compared yet: {what}	Henüz karşılaştırılmadı: {what}
 Not installed	Kurulu değil
 Not now	Şimdi değil
 Nothing allowed yet.	Henüz hiçbir şeye izin verilmedi.
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	Henüz hiçbir şey derleyemez: Claude Code'u kurun (ve bir kez oturum açın) ya da aşağıda API anahtarı olan bir AI ekleyin.
 Nothing found	Hiçbir şey bulunamadı
 Nothing inside it is read.	İçindeki hiçbir şey okunmaz.
 Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	İçindeki hiçbir şey okunmaz; Craft Anything görebildiklerinizden çalışır. Sizin sürümünüz kendi görsellerini alır.
@@ -1416,7 +1414,6 @@ your files there are the app, edited in place	oradaki dosyalarınız uygulamanı
 ← Back	← Geri
 ↑↓ to move · Enter to run · Esc to close	↑↓ gezinmek · Enter çalıştırmak · Esc kapatmak için
 Providers	Sağlayıcılar
-Harnesses	Ajan ortamları
 Nothing of this kind was found.	Bu türden hiçbir şey bulunamadı.
 Another model	Başka bir model
 Fold a project's plan	Bir projenin planını katla
@@ -1507,7 +1504,6 @@ Installed: {reply}	Yüklü: {reply}
 It lists no models yet.	Henüz hiç model listelemiyor.
 Looking for models…	Modeller aranıyor…
 Name	Ad
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Henüz bir şey bulunamadı. API anahtarlarını, yerel model sunucularını (llama.cpp, LM Studio) ve hâlihazırda sahip olduğunuz ajan uygulamalarını ararız. Başka bir bağlantı noktasında veya bilgisayarda olan biri Özel uç nokta sekmesinden eklenebilir.
 OpenAI API	OpenAI API
 OpenRouter	OpenRouter
 Service	Hizmet
