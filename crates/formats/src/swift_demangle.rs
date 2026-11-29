@@ -1241,15 +1241,35 @@ impl<'a> D<'a> {
         if !kind.is_ascii_digit() {
             return Err("expected a generic specialization kind digit".into());
         }
+        // The specialization's type operands are spread across the stack: the first
+        // sits just above the base, then a `FirstMarker`, then any further operands
+        // (`swift-demangle` allows several, printed comma-separated). Collect the
+        // trailing operands before consuming the marker.
+        let mut trailing = Vec::new();
+        while !matches!(self.stack.last(), Some(N::FirstMarker)) {
+            if self.stack.is_empty() {
+                return Err("generic specialization without a marker".into());
+            }
+            trailing.push(self.pop_type()?);
+        }
+        trailing.reverse();
         if !matches!(self.pop()?, N::FirstMarker) {
             return Err("generic specialization without a marker".into());
         }
-        let arg = self.pop_type()?;
-        if !type_arg_allowed(&arg) {
+        let first = self.pop_type()?;
+        if !type_arg_allowed(&first) {
             return Err("expected a type".into());
         }
+        let mut params = vec![first];
+        for n in trailing {
+            if !type_arg_allowed(&n) {
+                return Err("expected a type".into());
+            }
+            params.push(n);
+        }
         let base = self.pop_type()?;
-        self.push(N::Global { prefix: format!("generic specialization <{}> of", render(&arg, 0)), inner: Box::new(base), suffix: String::new() })
+        let texts: Vec<String> = params.iter().map(|n| render(n, 0)).collect();
+        self.push(N::Global { prefix: format!("generic specialization <{}> of", texts.join(", ")), inner: Box::new(base), suffix: String::new() })
     }
 
     /// `Tf`: a function signature specialization of the function before it, such as
