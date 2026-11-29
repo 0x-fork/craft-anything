@@ -269,6 +269,110 @@ fn decoded_name_value(data: &[u8], value: &Tlv) -> String {
     encoded
 }
 
+/// Compare two X.509 distinguished `Name` values (DER) by their canonical components,
+/// so an equivalent re-encoding (different string tag, case or spacing) compares equal.
+pub fn names_equal(a: &[u8], b: &[u8]) -> bool {
+    let (Some(ta), Some(tb)) = (read(a, 0), read(b, 0)) else {
+        return a == b;
+    };
+    if ta.tag != 0x30 || tb.tag != 0x30 {
+        return a == b;
+    }
+    let Some(mut ra) = parse_name(a, &ta) else {
+        return a == b;
+    };
+    let Some(mut rb) = parse_name(b, &tb) else {
+        return a == b;
+    };
+    if ra.len() != rb.len() {
+        return false;
+    }
+    for (left, right) in ra.iter_mut().zip(rb.iter_mut()) {
+        if left.len() != right.len() {
+            return false;
+        }
+        left.sort();
+        right.sort();
+        if left != right {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct NameAttribute {
+    oid: Vec<u8>,
+    value: NameValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NameValue {
+    Text(String),
+    Binary(u8, Vec<u8>),
+}
+
+fn parse_name(data: &[u8], name_tlv: &Tlv) -> Option<Vec<Vec<NameAttribute>>> {
+    let mut rdns = Vec::new();
+    for set in children(data, name_tlv) {
+        if set.tag != 0x31 {
+            return None;
+        }
+        let mut attrs = Vec::new();
+        for atv in children(data, &set) {
+            if atv.tag != 0x30 {
+                return None;
+            }
+            let kids = children(data, &atv);
+            let (Some(oid_tlv), Some(value_tlv)) = (kids.first(), kids.get(1)) else {
+                return None;
+            };
+            if oid_tlv.tag != 0x06 {
+                return None;
+            }
+            let oid = oid_tlv.bytes(data)?.to_vec();
+            let value = match string_value(value_tlv.tag, value_tlv.bytes(data)?) {
+                Some(text) => NameValue::Text(normalize_name_text(&text)),
+                None => NameValue::Binary(value_tlv.tag, value_tlv.bytes(data)?.to_vec()),
+            };
+            attrs.push(NameAttribute { oid, value });
+        }
+        rdns.push(attrs);
+    }
+    Some(rdns)
+}
+
+fn string_value(tag: u8, bytes: &[u8]) -> Option<String> {
+    match tag {
+        0x0c => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        0x12 | 0x13 | 0x16 | 0x1a if bytes.is_ascii() => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        0x14 => Some(bytes.iter().copied().map(char::from).collect()),
+        0x1e if bytes.len().is_multiple_of(2) => bytes.as_chunks::<2>().0.iter().map(|unit| char::from_u32(u32::from(u16::from_be_bytes(*unit)))).collect(),
+        0x1c if bytes.len().is_multiple_of(4) => bytes.as_chunks::<4>().0.iter().map(|unit| char::from_u32(u32::from_be_bytes(*unit))).collect(),
+        _ => None,
+    }
+}
+
+fn normalize_name_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut previous_space = false;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !previous_space {
+                out.push(' ');
+            }
+            previous_space = true;
+        } else {
+            previous_space = false;
+            // Case folding for case-insensitive matching of DirectoryString values.
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
 /// A distinguished name as `CN=…, O=…`.
 pub fn name(data: &[u8], seq: &Tlv) -> String {
     let mut parts = Vec::new();
