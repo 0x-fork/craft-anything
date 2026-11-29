@@ -74,3 +74,6 @@ Send the answer
 Read the conversation
 Reading the conversation
 Sending your answer…
+UI scale
+UI scale percentage
+Reset UI scale

@@ -2500,6 +2500,113 @@ fn zoom_stays_between_half_and_double() {
     assert_eq!(craft_anything_ui_egui::bounded_zoom(f32::NAN), 1.0);
 }
 
+#[test]
+fn saved_ui_scale_and_keyboard_reset_do_not_change_native_display_scale() {
+    // Physical 760×520 at a native 150%. The app independently loads a saved 150%.
+    let size = egui::vec2(760.0, 520.0) / 1.5;
+    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        let mut app = demo::app(demo::engine(Mode::Beginner, false));
+        app.settings.ui_scale = Some(1.5);
+        app.state.first_run = FirstRunStep::Brain;
+        app
+    });
+    h.run_steps(4);
+    assert_eq!(h.ctx.zoom_factor(), 1.5);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25);
+    let viewport = h.ctx.content_rect();
+    let back = h.get_by_label("Back").rect();
+    let next = h.get_by_label("Continue").rect();
+    assert!(viewport.contains_rect(back) && viewport.contains_rect(next));
+    assert!(back.right() < next.left(), "fixed navigation fits at the combined scale");
+
+    // A context zoom change is not run over on every frame by the saved preference.
+    h.ctx.set_zoom_factor(1.4);
+    h.run_steps(3);
+    assert_eq!(h.ctx.zoom_factor(), 1.4);
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+    h.run_steps(3);
+    assert_eq!(h.ctx.zoom_factor(), 1.0);
+    assert_eq!(h.ctx.pixels_per_point(), 1.5);
+    assert_eq!(h.state().settings.ui_scale, Some(1.0));
+}
+
+#[test]
+fn ui_scale_settings_have_a_keyboard_reachable_reset() {
+    use egui_kittest::kittest::NodeT;
+
+    let size = egui::vec2(760.0, 520.0) / 1.5;
+    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.settings.ui_scale = Some(1.5);
+        app.state.settings_open = true;
+        app.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::General;
+        app
+    });
+    h.run_steps(4);
+    assert_eq!(h.ctx.zoom_factor(), 1.5);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25);
+    h.query_all_by_role(egui::accesskit::Role::Slider)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("UI scale"))
+        .expect("named scale slider")
+        .scroll_to_me();
+    h.run_steps(3);
+    h.query_all_by_role(egui::accesskit::Role::Slider)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("UI scale"))
+        .expect("named scale slider")
+        .focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::ArrowLeft);
+    h.run_steps(3);
+    assert_eq!(h.state().settings.ui_scale, Some(1.4));
+    assert_eq!(h.ctx.zoom_factor(), 1.4);
+
+    h.query_all_by_role(egui::accesskit::Role::Slider)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("UI scale"))
+        .expect("named scale slider")
+        .focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(3);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25);
+
+    h.get_by_label("UI scale percentage").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("UI scale percentage").focus();
+    h.run_steps(2);
+    let input = h.get_by_label("UI scale percentage");
+    assert!(input.is_focused(), "the actual percentage editor keeps its name after entering edit mode");
+    assert!(h.ctx.content_rect().contains_rect(input.rect()), "the named value fits at the narrow combined scale");
+    assert!(
+        h.query_all_by_role(egui::accesskit::Role::Slider).any(|node| node.accesskit_node().label().as_deref() == Some("UI scale")),
+        "the track keeps its name while its percentage is edited"
+    );
+    input.type_text("143");
+    h.run_steps(3);
+    assert_eq!(h.state().settings.ui_scale, Some(1.4), "typing a percentage retains ten-point stepping");
+    assert_eq!(h.ctx.zoom_factor(), 1.4);
+    assert!(h.get_by_label("UI scale percentage").is_focused());
+
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(3);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25, "step up returns to 150% while keeping the 150% native display scale");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.query_by_label("UI scale percentage").is_some(), "the value has the same name after editing");
+
+    h.get_by_label("Reset UI scale").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("Reset UI scale").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.ctx.zoom_factor(), 1.0);
+    assert_eq!(h.ctx.pixels_per_point(), 1.5);
+    assert_eq!(h.state().settings.ui_scale, Some(1.0));
+}
+
 /// macOS keeps its own window buttons beside the title bar, and they don't zoom, so the bar
 /// doesn't either: at 50%, 100% and 150% its controls keep their size and place on screen (zoomed
 /// points times the zoom), while the body below does zoom.
