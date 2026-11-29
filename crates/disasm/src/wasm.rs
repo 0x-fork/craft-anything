@@ -51,13 +51,27 @@ pub struct WasmLimits {
     pub max_body: usize,
     /// `br_table` targets kept as operands of one operator.
     pub max_table_targets: usize,
+    /// `br_table` targets kept across the whole module. Each one is an [`Op::Addr`] and a
+    /// pending fix-up, so a module of nothing but large tables is bounded by this, not only by
+    /// its operator count. Decoding stops at the `br_table` that reaches it.
+    pub max_total_targets: usize,
 }
 
 impl Default for WasmLimits {
     fn default() -> Self {
-        WasmLimits { max_functions: 100_000, max_insns_per_function: 200_000, max_total_insns: 1_000_000, max_body: 16 << 20, max_table_targets: 4096 }
+        WasmLimits {
+            max_functions: 100_000,
+            max_insns_per_function: 200_000,
+            max_total_insns: 1_000_000,
+            max_body: 16 << 20,
+            max_table_targets: 4096,
+            max_total_targets: 1_000_000,
+        }
     }
 }
+
+/// `br_table` label depths written out in an operator's text; longer tables are summarised.
+const TABLE_TEXT_DEPTHS: usize = 32;
 
 /// One decoded function body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -71,6 +85,10 @@ pub struct WasmFunctionCode {
     /// File offset of the first operator, after the local declarations.
     pub code_offset: Option<u64>,
     pub insns: Vec<Insn>,
+    /// `br_table` targets read into this function's operators. Targets whose block never
+    /// closed (the body stopped early) are dropped afterwards but still counted here, since they
+    /// were held while decoding.
+    pub table_targets: usize,
     /// The body was read to its final `end` with every branch target resolved.
     pub complete: bool,
     /// Decoding stopped at an operator limit, or a `br_table` kept only some of its targets.
@@ -84,6 +102,9 @@ pub struct WasmFunctionCode {
 pub struct WasmCode {
     pub functions: Vec<WasmFunctionCode>,
     pub total_insns: usize,
+    /// `br_table` targets read across every decoded function (at most
+    /// [`WasmLimits::max_total_targets`]); see [`WasmFunctionCode::table_targets`].
+    pub total_targets: usize,
     /// Some functions or operators were left out: by these limits, or because the module
     /// listing itself was cut short.
     pub truncated: bool,
@@ -107,22 +128,41 @@ pub fn decode_module(data: &[u8], limits: &WasmLimits, ctl: &dyn Control) -> Res
         return Err(DisasmError::Unsupported(format!("WebAssembly {}: only core modules have a code section to decode", report.encoding)));
     }
     let bodies: HashMap<u32, u64> = report.functions.iter().map(|f| (f.index, f.body_offset)).collect();
-    let mut out = WasmCode { functions: Vec::new(), total_insns: 0, truncated: report.truncated, module_error: report.parse_error.clone(), limits: *limits };
+    let mut out = WasmCode {
+        functions: Vec::new(),
+        total_insns: 0,
+        total_targets: 0,
+        truncated: report.truncated,
+        module_error: report.parse_error.clone(),
+        limits: *limits,
+    };
     for f in &report.functions {
         if ctl.cancelled() {
             return Err(DisasmError::Cancelled);
         }
-        if out.functions.len() >= limits.max_functions || out.total_insns >= limits.max_total_insns {
+        if out.functions.len() >= limits.max_functions || out.total_insns >= limits.max_total_insns || out.total_targets >= limits.max_total_targets {
             out.truncated = true;
             break;
         }
-        let budget = limits.max_insns_per_function.min(limits.max_total_insns.saturating_sub(out.total_insns));
+        let budget = Budget {
+            insns: limits.max_insns_per_function.min(limits.max_total_insns.saturating_sub(out.total_insns)),
+            targets: limits.max_total_targets.saturating_sub(out.total_targets),
+        };
         let code = decode_function(data, f.index, f.name.clone(), f.body_offset, f.body_size, &bodies, limits, budget, ctl)?;
         out.total_insns = out.total_insns.saturating_add(code.insns.len());
+        out.total_targets = out.total_targets.saturating_add(code.table_targets);
         out.truncated |= code.truncated;
         out.functions.push(code);
     }
     Ok(out)
+}
+
+/// What one function may still keep of the module's limits.
+#[derive(Debug, Clone, Copy)]
+struct Budget {
+    insns: usize,
+    /// `br_table` targets.
+    targets: usize,
 }
 
 /// A branch target not known yet: a forward branch waits for its block's `end`.
@@ -167,11 +207,21 @@ fn decode_function(
     body_size: u64,
     bodies: &HashMap<u32, u64>,
     limits: &WasmLimits,
-    budget: usize,
+    budget: Budget,
     ctl: &dyn Control,
 ) -> Result<WasmFunctionCode, DisasmError> {
-    let mut code =
-        WasmFunctionCode { index, name, body_offset, body_size, code_offset: None, insns: Vec::new(), complete: false, truncated: false, error: None };
+    let mut code = WasmFunctionCode {
+        index,
+        name,
+        body_offset,
+        body_size,
+        code_offset: None,
+        insns: Vec::new(),
+        table_targets: 0,
+        complete: false,
+        truncated: false,
+        error: None,
+    };
     let Some(bytes) = body_bytes(data, body_offset, body_size) else {
         code.error = Some(format!("the body at {body_offset:#x} ({body_size} bytes) is outside the file"));
         return Ok(code);
@@ -201,9 +251,9 @@ fn decode_function(
             code.error = Some(format!("operators after the function's final end at {start:#x}"));
             break;
         }
-        if code.insns.len() >= budget {
+        if code.insns.len() >= budget.insns {
             code.truncated = true;
-            code.error = Some(format!("stopped after {budget} operators at {start:#x}"));
+            code.error = Some(format!("stopped after {} operators at {start:#x}", budget.insns));
             break;
         }
         let op = match reader.read() {
@@ -213,12 +263,17 @@ fn decode_function(
                 break;
             }
         };
-        let len = reader.original_position().saturating_sub(start);
+        // A `br_table` can be far longer than any x86 or ARM instruction; its whole length is
+        // kept, so the next operator starts at `insn.end()`.
+        let Ok(len) = u32::try_from(reader.original_position().saturating_sub(start)) else {
+            code.error = Some(format!("the operator at {start:#x} is over {} bytes long", u32::MAX));
+            break;
+        };
         let mut raw = Raw::default();
         raw.visit_operator(&op);
         let mut insn = Insn {
             addr: start,
-            len: u8::try_from(len).unwrap_or(u8::MAX),
+            len,
             mnemonic: wat_name(raw.visit),
             operands: raw.text.join(" "),
             kind: Kind::Other,
@@ -234,10 +289,24 @@ fn decode_function(
         if let Some(m) = insn.ops.iter_mut().find_map(|o| if let Op::Mem(m) = o { Some(m) } else { None }) {
             m.size = access_size(&insn.mnemonic);
         }
-        match control(&op, &mut insn, &mut code.insns, start, &mut stack, bodies, limits) {
+        let tables = Tables { per_op: limits.max_table_targets, left: budget.targets.saturating_sub(code.table_targets) };
+        match control(&op, &mut insn, &mut code.insns, start, &mut stack, bodies, tables) {
             Ok(Step::Next) => {}
             Ok(Step::FunctionEnd) => ended = true,
-            Ok(Step::TargetsCut) => code.truncated = true,
+            Ok(Step::Targets { kept, cut: false }) => code.table_targets = code.table_targets.saturating_add(kept),
+            Ok(Step::Targets { kept, cut: true }) => {
+                code.table_targets = code.table_targets.saturating_add(kept);
+                code.truncated = true;
+            }
+            Ok(Step::TargetsExhausted { kept }) => {
+                // The module's target budget is spent: keep this table's share and stop, as the
+                // operator limits do.
+                code.table_targets = code.table_targets.saturating_add(kept);
+                code.truncated = true;
+                code.error = Some(format!("stopped after {} br_table targets across the module at {start:#x}", limits.max_total_targets));
+                code.insns.push(insn);
+                break;
+            }
             Err(e) => {
                 code.error = Some(format!("{e} at {start:#x}"));
                 code.insns.push(insn);
@@ -273,7 +342,24 @@ fn body_bytes(data: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
 enum Step {
     Next,
     FunctionEnd,
-    TargetsCut,
+    /// A `br_table` kept `kept` targets; `cut` when its own limit left some out.
+    Targets {
+        kept: usize,
+        cut: bool,
+    },
+    /// A `br_table` reached the module's target limit after keeping `kept` targets.
+    TargetsExhausted {
+        kept: usize,
+    },
+}
+
+/// How many `br_table` targets the next operator may keep.
+#[derive(Debug, Clone, Copy)]
+struct Tables {
+    /// [`WasmLimits::max_table_targets`].
+    per_op: usize,
+    /// What is left of [`WasmLimits::max_total_targets`] for the module.
+    left: usize,
 }
 
 fn set_target(insns: &mut [Insn], fix: Fix, target: u64) {
@@ -308,7 +394,7 @@ fn control(
     start: u64,
     stack: &mut Vec<Frame>,
     bodies: &HashMap<u32, u64>,
-    limits: &WasmLimits,
+    tables: Tables,
 ) -> Result<Step, String> {
     let at = insns.len();
     let open = |stack: &mut Vec<Frame>, kind| stack.push(Frame { kind, start, if_fix: None, pending: Vec::new() });
@@ -365,29 +451,36 @@ fn control(
             insn.flow = Flow::IndirectJump { slot: None };
             insn.kind = Kind::Branch;
             insn.ops.clear();
-            let mut cut = false;
             let total = u64::from(targets.len()).saturating_add(1);
+            let cap = tables.per_op.min(tables.left);
             let mut depths = Vec::new();
+            let mut cut = false;
             for t in targets.targets() {
-                if depths.len() >= limits.max_table_targets {
+                if depths.len() >= cap {
                     cut = true;
                     break;
                 }
                 depths.push(t.map_err(|e| e.to_string())?);
             }
             if !cut {
-                depths.push(targets.default());
-                insn.operands = depths.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+                if depths.len() >= cap {
+                    cut = true;
+                } else {
+                    depths.push(targets.default());
+                }
             }
+            insn.operands = table_text(&depths, total, cut);
+            let kept = depths.len();
             for depth in depths {
                 let fix = Fix { insn: at, op: insn.ops.len(), flow: false };
                 insn.ops.push(Op::Addr(UNRESOLVED));
                 label(stack, depth, fix, insn)?;
             }
-            if cut {
-                insn.operands = format!("{} targets, {} kept", total, limits.max_table_targets);
-                return Ok(Step::TargetsCut);
+            // The module's budget, not this table's own limit, is what ran out.
+            if cut && cap < tables.per_op {
+                return Ok(Step::TargetsExhausted { kept });
             }
+            return Ok(Step::Targets { kept, cut });
         }
         Operator::Return => {
             insn.flow = Flow::Return;
@@ -425,6 +518,19 @@ fn control(
         _ => {}
     }
     Ok(Step::Next)
+}
+
+/// A `br_table`'s operand text: every label depth (the default last) for a short table; for a
+/// long or cut one the first few, then how many there are, so the text stays bounded.
+fn table_text(depths: &[u32], total: u64, cut: bool) -> String {
+    let shown = depths.iter().take(TABLE_TEXT_DEPTHS).map(u32::to_string).collect::<Vec<_>>().join(" ");
+    if cut {
+        format!("{shown} ... ({total} targets, {} kept)", depths.len())
+    } else if depths.len() > TABLE_TEXT_DEPTHS {
+        format!("{shown} ... ({total} targets)")
+    } else {
+        shown
+    }
 }
 
 fn branch(insn: &mut Insn, at: usize, depth: u32, stack: &mut [Frame], flow: Flow) -> Result<(), String> {
@@ -839,6 +945,19 @@ pub(crate) mod tests {
         m
     }
 
+    /// A body of `tables` `br_table`s inside one block, each with `targets` label depths (all 0)
+    /// and a default, so every one branches to the block's `end`.
+    pub(crate) fn tables_body(tables: usize, targets: usize) -> Vec<u8> {
+        let mut body = vec![0x02, 0x40]; // block
+        for _ in 0..tables {
+            body.extend_from_slice(&[0x20, 0, 0x0e]); // local.get 0; br_table
+            leb(&mut body, targets);
+            body.extend(std::iter::repeat_n(0u8, targets + 1)); // the depths, then the default
+        }
+        body.extend_from_slice(&[0x0b, 0x41, 0, 0x0b]); // end; i32.const 0; end
+        body
+    }
+
     fn decoded(bodies: &[&[u8]], limits: &WasmLimits) -> WasmCode {
         decode_module(&module(bodies), limits, &NoControl).unwrap()
     }
@@ -903,7 +1022,8 @@ pub(crate) mod tests {
         let f = &report.functions[0];
         // Stop the body right after `br_if 1`, before the block it leaves is closed.
         let bodies = HashMap::new();
-        let code = decode_function(&m, f.index, None, f.body_offset, 1 + 8, &bodies, &WasmLimits::default(), usize::MAX, &NoControl).unwrap();
+        let budget = Budget { insns: usize::MAX, targets: usize::MAX };
+        let code = decode_function(&m, f.index, None, f.body_offset, 1 + 8, &bodies, &WasmLimits::default(), budget, &NoControl).unwrap();
         assert!(!code.complete);
         assert!(code.error.as_deref().is_some_and(|e| e.contains("still open")), "{:?}", code.error);
         assert_eq!(code.insns.len(), 4);
@@ -941,6 +1061,52 @@ pub(crate) mod tests {
         let f = code.function(1).unwrap();
         assert!(f.truncated && !f.complete && code.truncated);
         assert_eq!(f.insns[3].ops.len(), 1);
+    }
+
+    #[test]
+    fn many_large_tables_stop_at_the_module_target_limit() {
+        // Three functions of three 4,000-target tables each (12,003 targets a function): 36,009
+        // wanted, 15,000 allowed. The first function fits; the second stops in its first table.
+        let body = tables_body(3, 4000);
+        let limits = WasmLimits { max_total_targets: 15_000, ..WasmLimits::default() };
+        let code = decoded(&[&body, &body, &body], &limits);
+        assert!(code.truncated);
+        assert_eq!(code.total_targets, 15_000);
+        assert_eq!(code.functions.len(), 2);
+        let targets = |f: &WasmFunctionCode| f.insns.iter().map(|i| i.ops.iter().filter(|o| matches!(o, Op::Addr(_))).count()).sum::<usize>();
+        let (first, stopped) = (&code.functions[0], &code.functions[1]);
+        assert!(first.complete && first.error.is_none(), "{:?}", first.error);
+        assert_eq!((first.table_targets, targets(first)), (12_003, 12_003));
+        // The function holding the table that reached the limit says so and stops there.
+        assert!(stopped.truncated && !stopped.complete);
+        assert!(stopped.error.as_deref().is_some_and(|e| e.contains("br_table targets across the module")), "{:?}", stopped.error);
+        assert_eq!(stopped.table_targets, 2_997);
+        assert_eq!(stopped.insns.last().map(|i| (i.mnemonic.as_str(), i.flow)), Some(("br_table", Flow::IndirectJump { slot: None })));
+        // Its block never closed, so none of those targets is made up.
+        assert!(stopped.insns.iter().all(|i| !i.ops.contains(&Op::Addr(UNRESOLVED))));
+        // Operand text stays short however many targets a table has.
+        assert!(code.functions.iter().flat_map(|f| &f.insns).all(|i| i.operands.len() < 200), "operand text over 200 bytes");
+
+        // The default limit holds too: 300 tables of 4,001 targets ask for 1,200,300.
+        let big = tables_body(300, 4000);
+        let code = decoded(&[&big], &WasmLimits::default());
+        assert!(code.truncated && code.total_targets == WasmLimits::default().max_total_targets, "{}", code.total_targets);
+    }
+
+    #[test]
+    fn a_long_table_keeps_its_whole_length() {
+        // 300 depths: the operator is 1 + 2 (LEB count) + 300 + 1 (default) = 304 bytes.
+        let body = tables_body(1, 300);
+        let code = decoded(&[&body], &WasmLimits::default());
+        let f = code.function(1).unwrap();
+        assert!(f.complete, "{f:?}");
+        let i = &f.insns;
+        assert_eq!((i[2].mnemonic.as_str(), i[2].len), ("br_table", 304));
+        assert_eq!(i[3].addr, i[2].addr + u64::from(i[2].len));
+        assert_eq!(i[3].addr, i[2].end());
+        assert!(i.windows(2).all(|w| w[0].end() == w[1].addr));
+        assert_eq!(i[2].ops.len(), 301);
+        assert!(i[2].operands.ends_with("... (301 targets)"), "{}", i[2].operands);
     }
 
     #[test]
