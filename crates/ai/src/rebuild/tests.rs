@@ -1,14 +1,14 @@
 use super::check::build_check;
 use super::*;
 
+#[path = "website_language_tests.rs"]
+mod website_language;
+
 #[path = "note_progress_tests.rs"]
 mod note_progress;
 
 #[path = "stall_tests.rs"]
 mod stall;
-
-#[path = "website_language_tests.rs"]
-mod website_language;
 
 // Helpers that take a built-in kind's id, so each test reads as one line.
 fn kind(id: &str) -> Arc<dyn TargetKind> {
