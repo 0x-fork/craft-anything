@@ -155,6 +155,10 @@ enum N {
         reqs: Vec<String>,
         /// Whether the generic parameter names (`A`, `B`, ...) are printed before `where`.
         list_params: bool,
+        /// The highest generic parameter index the signature declares itself, when the mangling
+        /// says: a plain `l` signature declares one parameter (index 0). `None` takes the count
+        /// from the entity the signature belongs to.
+        declared_max_param: Option<u64>,
     },
     Generic {
         sig: Box<N>,
@@ -1247,6 +1251,59 @@ impl<'a> D<'a> {
         self.push(N::Global { prefix: format!("generic specialization <{}> of", render(&arg, 0)), inner: Box::new(base), suffix: String::new() })
     }
 
+    /// `Tf`: a function signature specialization of the function before it, such as
+    /// `function signature specialization <Arg[1] = Dead> of …`. An optional `q` says the
+    /// specialization is serialized, then one digit follows; neither is printed. One letter per
+    /// argument follows, then `_`, then the return's letter. `n` leaves that argument as it is and
+    /// prints nothing; the other letters are the phrases below, and an `X` after `d`, `e`, `g` or
+    /// `o` adds ` and Exploded`. Any other letter, a missing digit or a missing `_` is reported
+    /// invalid rather than guessed.
+    fn function_signature_specialization(&mut self) -> R<()> {
+        let serialized = self.next_if(b'q');
+        if !self.next()?.is_ascii_digit() {
+            return Err("expected a function signature specialization kind digit".into());
+        }
+        let mut entries = Vec::new();
+        if serialized {
+            entries.push("serialized".to_string());
+        }
+        let mut index = 0u64;
+        loop {
+            let c = self.next()?;
+            if c == b'_' {
+                break;
+            }
+            self.specialization_entry(&mut entries, &format!("Arg[{index}]"), c)?;
+            index = index.saturating_add(1);
+        }
+        let ret = self.next()?;
+        self.specialization_entry(&mut entries, "Return", ret)?;
+        let prefix = format!("function signature specialization <{}> of", entries.join(", "));
+        let inner = self.pop()?;
+        self.push(N::Global { prefix, inner: Box::new(inner), suffix: String::new() })
+    }
+
+    /// One letter of a `Tf` specialization list, appended to `entries` as `<place> = <phrase>`
+    /// unless it is `n`, which prints nothing.
+    fn specialization_entry(&mut self, entries: &mut Vec<String>, place: &str, c: u8) -> R<()> {
+        let phrase = match c {
+            b'd' => "Dead",
+            b'e' => "Existential To Protocol Constrained Generic",
+            b'g' => "Owned To Guaranteed",
+            b'i' => "Value Promoted from Box",
+            b'n' => return Ok(()),
+            b'o' => "Guaranteed To Owned",
+            b'r' => "InOut Converted to Out",
+            b's' => "Stack Promoted from Box",
+            b'x' => "Exploded",
+            _ => return Err("unsupported function signature specialization kind".into()),
+        };
+        let exploded = matches!(c, b'd' | b'e' | b'g' | b'o') && self.next_if(b'X');
+        let and_exploded = if exploded { " and Exploded" } else { "" };
+        entries.push(format!("{place} = {phrase}{and_exploded}"));
+        Ok(())
+    }
+
     /// `WT`: a conformance, the path of an associated type, and the protocol that type conforms
     /// to. The path is a first element, then `_`, then any further elements; an element is a name,
     /// optionally followed by the protocol that declares it.
@@ -1505,7 +1562,7 @@ impl<'a> D<'a> {
             b'E' => {
                 let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
                 let (constraints, list_params) = match sig {
-                    Some(N::Sig { reqs, list_params }) => (reqs, list_params),
+                    Some(N::Sig { reqs, list_params, .. }) => (reqs, list_params),
                     _ => (Vec::new(), true),
                 };
                 let module = self.pop_context()?;
@@ -2114,6 +2171,7 @@ impl<'a> D<'a> {
                         return self.async_thunk(format!("({i}) {phrase} partial function for"));
                     }
                     b'l' => return self.associated_type_descriptor(),
+                    b'f' => return self.function_signature_specialization(),
                     b'n' => return self.associated_conformance_descriptor(),
                     b'v' => return self.outlined_variable(),
                     b's' => {
@@ -2368,9 +2426,13 @@ impl<'a> D<'a> {
                 }
                 reqs.reverse();
                 let list_params = !self.constrained_sig;
+                // A plain `l` declares one generic parameter, `A`, and names it before `where`; a
+                // constrained signature (`rl`) declares none here. Other parameters the signature
+                // mentions (`B` in `merge`'s requirements) are not declared by it.
+                let declared_max_param = if list_params { Some(0) } else { None };
                 self.constrained_sig = false;
                 self.note_param(0);
-                self.push(N::Sig { reqs, list_params })
+                self.push(N::Sig { reqs, list_params, declared_max_param })
             }
             b'm' => {
                 let t = self.pop_type()?;
@@ -2671,7 +2733,8 @@ fn params_text(p: &N, labels: &[Option<String>], depth: usize) -> String {
 }
 
 fn sig_text(sig: &N, max_param: u64) -> String {
-    let N::Sig { reqs, list_params } = sig else { return String::new() };
+    let N::Sig { reqs, list_params, declared_max_param } = sig else { return String::new() };
+    let max_param = declared_max_param.unwrap_or(max_param);
     let params: Vec<String> = if *list_params { (0..=max_param.min(1023)).map(|i| param_name(0, i)).collect() } else { Vec::new() };
     if reqs.is_empty() {
         if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) }
@@ -2840,6 +2903,7 @@ fn render(n: &N, depth: usize) -> String {
             // followed by `#N`. Render them as `prefix name #N … in containing`,
             // where the containing (type or module) moves after `in `. Repeated
             // discriminators (`L_` operands) are all decoded, so no NUL leaks.
+            // A local variable's accessor goes before its name (`getter of x #1`).
             // Kinds that write their context after `of` or `in` keep it whole there.
             let ctx_follows = matches!(
                 kind,
@@ -2874,8 +2938,17 @@ fn render(n: &N, depth: usize) -> String {
                 EKind::PropertyWrapperBackingInitializer => format!("property wrapper backing initializer of {c}"),
                 EKind::PropertyWrapperInitFromProjected => format!("property wrapper init from projected value of {c}"),
                 EKind::Var => {
-                    let acc = accessor.filter(|a| !a.is_empty()).map(|a| format!(".{a}")).unwrap_or_default();
-                    format!("{c}{sep}{}{acc} : {}", name_str, ty.as_ref().map(|t| render(t, d)).unwrap_or_default())
+                    let rendered = ty.as_ref().map(|t| render(t, d)).unwrap_or_default();
+                    let acc = accessor.filter(|a| !a.is_empty());
+                    // A local variable's accessor names the accessor before the name, next to the
+                    // discriminator: `getter of x #1 : Swift.Int`. A member's comes after it.
+                    match acc {
+                        Some(a) if discriminated => format!("{a} of {name_str} : {rendered}"),
+                        _ => {
+                            let acc = acc.map(|a| format!(".{a}")).unwrap_or_default();
+                            format!("{c}{sep}{name_str}{acc} : {rendered}")
+                        }
+                    }
                 }
                 // With an accessor the accessor comes right after `subscript` and the type follows
                 // a colon, as for a variable: `X.subscript.getter : (Swift.Int) -> A`. Without one
