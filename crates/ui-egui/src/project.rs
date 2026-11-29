@@ -2287,6 +2287,9 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
             let asked = app.workspace.as_ref().and_then(|w| app.asked.get(&w.root)).map_or(&[][..], Vec::as_slice);
             crate::just_ask::prompts(&app.state.feed, asked)
         };
+        // Looked up here so the check of shown strings (`cargo xtask i18n-coverage`) sees it;
+        // the paperclip button looks it up again, which leaves a translated tooltip as it is.
+        let attach_tip = tr("Attach pictures or videos (or drop them here; paste pictures)");
         let out = prompt_box::show(
             ui,
             &mut app.state.project_input,
@@ -2297,7 +2300,7 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
                 min_rows: 2,
                 viewport_height: prompt_box::ViewportHeight::Pane(pane_height),
                 text_height_limit: Some(text_limit),
-                attach: Some("Attach pictures or videos (or drop them here; paste pictures)"),
+                attach: Some(&attach_tip),
                 previews: &previews,
                 // The one way to pause (Continue picks up where it stopped).
                 stop_button: running.then_some("Pause"),
@@ -2645,7 +2648,7 @@ impl CraftApp {
                 return self.toast(format!("{} {}", tr("Couldn't attach the pictures:"), e), true);
             }
         };
-        let message = prompt_box::with_attachments(&text, &files, &ws.root);
+        let message = craft_anything_engine::workspace::with_attachments(&text, &files, &ws.root);
         let shown = [text.clone(), prompt_box::attached_line(&files)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         match self.open_run() {
             Some(run) if run.is_running() => {

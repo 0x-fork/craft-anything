@@ -439,12 +439,6 @@ pub fn as_typed(shown: &str) -> &str {
     if attached { text } else { shown }
 }
 
-/// The text the agent gets: the message, then where its pictures and videos are
-/// (`workspace::with_attachments`).
-pub fn with_attachments(text: &str, files: &[PathBuf], root: &std::path::Path) -> String {
-    craft_anything_engine::workspace::with_attachments(text, files, root)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
