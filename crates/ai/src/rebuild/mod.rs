@@ -1226,10 +1226,14 @@ impl Worker {
         }
         ws.set_status(Status::Ready, summary.clone())?;
         self.emit(RunEvent::Step { step: Step::Done, text: summary.clone() });
-        if matches!(ws.manifest.target, TargetRef::Website { .. })
-            && let Some(list) = kinds::carry_over::carry_over(&kinds::carry_over::pages(ws))
-        {
-            self.emit(RunEvent::Step { step: Step::Done, text: list });
+        if matches!(ws.manifest.target, TargetRef::Website { .. }) {
+            let list = match kinds::carry_over::pages(ws) {
+                Ok(pages) => kinds::carry_over::carry_over(&pages),
+                Err(e) => Some(e.for_people()),
+            };
+            if let Some(list) = list {
+                self.emit(RunEvent::Step { step: Step::Done, text: list });
+            }
         }
         Ok(summary)
     }

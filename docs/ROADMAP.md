@@ -1873,6 +1873,12 @@ Owner: open · Status: in progress
       to add them (`kinds/website.rs`), so a translated rebuild is told to put them back. A
       matching declared language doesn't show the words were translated
 
+- [x] Keep an unreadable website study inventory from silently dropping captured pages or
+      opened controls from the rebuild check. Distinguish absent route and state inventories
+      from broken records, bound the reads, and preserve the recorded files on failure.
+      An interrupted state study without its final inventory does not block later checks
+      — claimed: Afloat16, branch bugfix/r2.7-website-capture-inventories
+
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
 - [x] A remote (SSH) builder needs a craft-anything-cli that knows `--deep` and `--clean-room`.
