@@ -1588,20 +1588,76 @@ impl<'a> D<'a> {
             }
             b'G' => {
                 let mut args = Vec::new();
+                let mut leading_markers = 0usize;
                 loop {
                     if self.pop_if(|n| matches!(n, N::EmptyList)).is_some() {
                         break;
+                    }
+                    if self.pop_if(|n| matches!(n, N::FirstMarker)).is_some() {
+                        if args.is_empty() {
+                            leading_markers += 1;
+                            continue;
+                        }
+                        return Err("expected a type".into());
                     }
                     if args.len() > 64 {
                         return Err("too many generic arguments".into());
                     }
                     args.push(self.pop_type()?);
                 }
+                fn ctx_has_extension(n: &N) -> bool {
+                    match n {
+                        N::Extension { .. } => true,
+                        N::Nominal { ctx, .. } | N::Bound { base: ctx, .. } => ctx_has_extension(ctx),
+                        _ => false,
+                    }
+                }
+                let mut deep_bind = leading_markers > 0;
+                if deep_bind
+                    && let Some(N::Nominal { ctx, .. }) = self.stack.last()
+                    && ctx_has_extension(ctx)
+                {
+                    deep_bind = false;
+                }
+                if !deep_bind && leading_markers > 0 {
+                    return Err("expected a type".into());
+                }
                 args.reverse();
-                let base = self.pop_type()?;
-                let n = N::Bound { base: Box::new(base), args };
-                self.add_sub(&n)?;
-                self.push(n)
+                if deep_bind {
+                    let depth = leading_markers;
+                    match self.stack.pop() {
+                        Some(nom @ N::Nominal { .. }) => {
+                            // Bind the generic arguments `depth` levels into the nominal's context
+                            // chain (e.g. `_Backtracing.ElfImage<A, B>.Notes.NoteIterator`).
+                            fn bind_at(n: N, depth: usize, args: Vec<N>) -> N {
+                                if depth == 0 {
+                                    return N::Bound { base: Box::new(n), args };
+                                }
+                                match n {
+                                    N::Nominal { kind, ctx, name } => N::Nominal { kind, ctx: Box::new(bind_at(*ctx, depth - 1, args)), name },
+                                    other => other,
+                                }
+                            }
+                            let n = bind_at(nom, depth, args);
+                            self.add_sub(&n)?;
+                            self.push(n)
+                        }
+                        other => {
+                            if let Some(n) = other {
+                                self.stack.push(n);
+                            }
+                            let base = self.pop_type()?;
+                            let n = N::Bound { base: Box::new(base), args };
+                            self.add_sub(&n)?;
+                            self.push(n)
+                        }
+                    }
+                } else {
+                    let base = self.pop_type()?;
+                    let n = N::Bound { base: Box::new(base), args };
+                    self.add_sub(&n)?;
+                    self.push(n)
+                }
             }
             b'H' => {
                 let k = self.next()?;
