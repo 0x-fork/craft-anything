@@ -6,7 +6,7 @@ use crate::model_pick::{self, Ask, Slot};
 use crate::state::SettingsTab;
 use crate::theme::{self, ThemeKind, Tokens};
 use crate::{CraftApp, Pick, ServerForm, icons, widgets};
-use craft_anything_ai::{BackendConfig, BackendKind, BackendOptions, Detected};
+use craft_anything_ai::{BackendConfig, BackendKind, BackendOptions, Billing, Detected};
 use craft_anything_engine::Mode;
 use egui::{RichText, Ui, Vec2};
 use std::path::PathBuf;
@@ -499,6 +499,35 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
     }
 }
 
+/// How an AI is paid for (a plan's sign-in, an API key or a server of the person's own) and, when
+/// a coding agent's own check named one, the account it's signed in to (#170). From memory only:
+/// the saved settings and the last check's result.
+fn billing_line(ui: &mut Ui, t: &Tokens, b: &BackendConfig, checked: Option<&(Billing, Option<String>)>) {
+    let billing = checked.map_or_else(|| craft_anything_ai::billing_of(b), |(billing, _)| *billing);
+    let (label, explanation) = billing_words(billing, tr);
+    let account = checked.and_then(|(_, account)| account.as_deref());
+    let text = match account {
+        Some(account) => {
+            // Outside `format!`, so `cargo xtask i18n-coverage` sees the lookup.
+            let account = trf("Account: {account}", &[("account", account)]);
+            format!("{label} · {account}")
+        }
+        None => label,
+    };
+    ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(theme::CAPTION)).truncate()).on_hover_text(explanation);
+}
+
+/// The words for a billing kind, through `tr`: its name and what it means for cost. The
+/// translator is a parameter so a test can read the keys themselves, whatever the language.
+fn billing_words(billing: Billing, tr: impl Fn(&str) -> String) -> (String, String) {
+    match billing {
+        Billing::Subscription => (tr("Subscription sign-in"), tr("Uses your plan's limits; requests aren't billed to an API key.")),
+        Billing::ApiKey => (tr("API key"), tr("Each request is billed to the key's account.")),
+        Billing::OwnServer => (tr("Your own server"), tr("Runs on a server you control; no account is billed.")),
+        Billing::AgentSignIn => (tr("The app's own sign-in"), tr("Uses whatever the app is signed in with: a plan or a key. Check it to find out which.")),
+    }
+}
+
 /// Keep both selectors in place while their model-specific choices load or fail. Loading is
 /// scheduled after drawing, and a failed lookup stays visible until explicitly retried.
 fn model_options_loading(ui: &mut Ui, backend: &str) {
@@ -580,6 +609,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     let what = if model_in_use.is_some() && b.kind != BackendKind::AgentCli { String::new() } else { format!(" · {}", b.model) };
                     let ssh = b.ssh_host.as_ref().map(|h| format!(" · ssh {h}")).unwrap_or_default();
                     ui.add(egui::Label::new(RichText::new(format!("{}{what}{ssh}", kind_label(b))).color(t.text_faint).size(theme::CAPTION)).truncate());
+                    billing_line(ui, &t, b, app.agent_sign_ins.get(&b.name));
                     // An agent app on this computer: which program runs it, for one installed
                     // where it isn't looked for (#53).
                     if b.kind == BackendKind::AgentCli && b.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty()) {
@@ -1072,6 +1102,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
             tab
         })
         .inner;
+    crate::detect_tabs::blurb(ui, tab);
     ui.add_space(theme::space::XS);
     if tab == crate::detect_tabs::DetectTab::Custom {
         server_form(app, ui);
@@ -1079,7 +1110,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     }
     if detected.is_empty() && !app.detecting {
         ui.label(
-            RichText::new(tr("Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab."))
+            RichText::new(tr("Nothing found yet. We look for coding agents (Claude Code, Codex, Gemini CLI: many need no API key once you sign in), API keys and local model servers (llama.cpp, LM Studio). One on another port or computer can be added on the Custom endpoint tab."))
                 .color(t.text_faint),
         );
     }
@@ -1971,6 +2002,61 @@ mod tests {
         assert!(text.contains("Agent test is installed but is not signed in."));
     }
 
+    /// #170: each AI says how it's billed, and an agent whose check named an account shows it;
+    /// a failed check stops showing the account it named before.
+    #[test]
+    fn each_ai_says_how_it_is_billed_and_a_checked_agent_names_its_account() {
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        let backend = |name: &str, kind, model: &str, base_url: Option<&str>| BackendConfig {
+            name: name.into(),
+            kind,
+            model: model.into(),
+            base_url: base_url.map(str::to_string),
+            ssh_host: None,
+            enabled: true,
+        };
+        app.backends = vec![
+            backend("Claude API", BackendKind::Anthropic, "claude-opus-5-5", None),
+            backend("Ollama", BackendKind::OpenaiCompatible, "llama", Some("http://127.0.0.1:11434/v1")),
+            backend("Claude Code", BackendKind::AgentCli, "claude-code", None),
+            backend("Codex", BackendKind::AgentCli, "codex", None),
+        ];
+        app.agent_sign_ins.insert("Claude Code".into(), (Billing::Subscription, Some("someone@example.com".into())));
+        let text = ai_text(&mut app);
+        assert!(text.contains("API key"), "{text}");
+        assert!(text.contains("Your own server"), "{text}");
+        assert!(text.contains("Subscription sign-in · Account: someone@example.com"), "{text}");
+        assert!(text.contains("The app's own sign-in"), "an unchecked agent says only that it uses its own sign-in: {text}");
+        app.handle_done(crate::jobs::Finished {
+            job: 7,
+            result: Ok(crate::Done::AgentConnection("Claude Code".into(), Err("Claude Code is installed but is not signed in.".into()), None)),
+        });
+        let text = ai_text(&mut app);
+        assert!(!text.contains("someone@example.com"), "{text}");
+    }
+
+    /// The AI settings' text, drawn once.
+    fn ai_text(app: &mut CraftApp) -> String {
+        let context = egui::Context::default();
+        theme::install_fonts(&context);
+        let mut output = context.run_ui(Default::default(), |ui| ai(app, ui));
+        output.textures_delta.clear();
+        let shapes = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        });
+        shapes.collect::<Vec<_>>().join("\n")
+    }
+
+    /// The words the app looks up are the engine's, so the CLI and the app say the same. The
+    /// keys are compared untranslated, so this holds in every UI language.
+    #[test]
+    fn billing_words_match_the_engine() {
+        for billing in [Billing::Subscription, Billing::ApiKey, Billing::OwnServer, Billing::AgentSignIn] {
+            assert_eq!(billing_words(billing, str::to_string), (billing.label().to_string(), billing.explanation().to_string()));
+        }
+    }
+
     #[test]
     fn settings_distinguishes_chat_from_the_open_projects_builder() {
         use craft_anything_engine::workspace::{TargetRef, Workspace};
@@ -2216,8 +2302,12 @@ mod tests {
         app.agent_connections.insert("Finished agent".into(), Some(Ok("already checked".into())));
         app.agent_connection_jobs.insert(41, "Failed agent".into());
         app.agent_connection_jobs.insert(42, "Running agent".into());
+        app.agent_sign_ins.insert("Failed agent".into(), (Billing::Subscription, Some("someone@example.com".into())));
+        app.agent_sign_ins.insert("Running agent".into(), (Billing::ApiKey, None));
         // Jobs::spawn emits this same Err completion if the thread cannot start (or panics).
         app.handle_done(Finished { job: 41, result: Err("Couldn't start a worker thread: test failure".into()) });
+        assert!(!app.agent_sign_ins.contains_key("Failed agent"), "a check that couldn't run stops naming the account");
+        assert!(app.agent_sign_ins.contains_key("Running agent"), "only the failed agent's account goes");
         assert!(matches!(app.agent_connections.get("Failed agent"), Some(Some(Err(error))) if error.contains("Couldn't start a worker thread")));
         assert!(!app.agent_connection_jobs.contains_key(&41));
         assert_eq!(app.agent_connections.get("Running agent"), Some(&None));
@@ -2225,7 +2315,7 @@ mod tests {
         assert_eq!(app.agent_connections.get("Finished agent"), Some(&Some(Ok("already checked".into()))));
         app.handle_done(Finished { job: 99, result: Err("unrelated job failed".into()) });
         assert_eq!(app.agent_connections.get("Running agent"), Some(&None));
-        app.handle_done(Finished { job: 42, result: Ok(Done::AgentConnection("Running agent".into(), Ok("checked".into()))) });
+        app.handle_done(Finished { job: 42, result: Ok(Done::AgentConnection("Running agent".into(), Ok("checked".into()), None)) });
         assert!(app.agent_connection_jobs.is_empty());
         assert_eq!(app.agent_connections.get("Running agent"), Some(&Some(Ok("checked".into()))));
         // The backend is intentionally absent: no real agent or credential access is needed.
@@ -2235,6 +2325,35 @@ mod tests {
         let count = app.jobs.list.len();
         app.check_agent_connection("Failed agent".into());
         assert_eq!(app.jobs.list.len(), count, "a pending retry cannot start a duplicate");
+    }
+
+    /// #170: a new program or folder can be another account, so the one the last check named is
+    /// dropped at once, and a check still running for the old setup doesn't bring it back.
+    #[test]
+    fn changing_an_agents_program_or_folder_forgets_its_account() {
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        let seen = || (Billing::Subscription, Some("someone@example.com".to_string()));
+        let checked = |name: &str| Done::AgentConnection(name.into(), Ok("signed in".into()), Some(seen()));
+        app.agent_sign_ins.insert("Claude Code".into(), seen());
+        app.agent_sign_ins.insert("Other agent".into(), seen());
+        app.set_agent_program("Claude Code", Some("/opt/other/claude".into()));
+        assert!(!app.agent_sign_ins.contains_key("Claude Code"));
+        assert!(app.agent_sign_ins.contains_key("Other agent"), "only the changed agent's account goes");
+        app.agent_sign_ins.insert("Claude Code".into(), seen());
+        app.set_agent_folder("Claude Code", Some("/home/someone/.claude-work".into()));
+        assert!(!app.agent_sign_ins.contains_key("Claude Code"));
+
+        // A check started before the change finishes after it: its account is the old setup's.
+        app.agent_connections.insert("Claude Code".into(), None);
+        app.agent_connection_jobs.insert(51, "Claude Code".into());
+        app.set_agent_folder("Claude Code", None);
+        app.handle_done(Finished { job: 51, result: Ok(checked("Claude Code")) });
+        assert!(!app.agent_sign_ins.contains_key("Claude Code"), "a check of the old folder doesn't name its account");
+        assert_eq!(app.agent_connections.get("Claude Code"), Some(&Some(Ok("signed in".into()))));
+        // The next check is of the current setup, and its account is shown.
+        app.agent_connection_jobs.insert(52, "Claude Code".into());
+        app.handle_done(Finished { job: 52, result: Ok(checked("Claude Code")) });
+        assert_eq!(app.agent_sign_ins.get("Claude Code"), Some(&seen()));
     }
 
     #[test]
@@ -2801,6 +2920,10 @@ mod model_options_tests {
         );
         h.run_steps(3);
 
+        // A coding agent was found, so the list opens on Coding agents (#186): open Providers.
+        h.get_by_label("Providers (4)").click();
+        h.run_steps(2);
+
         // Read the AccessKit tree: hosted API providers expose labelled editable key fields, while
         // local servers do not.
         let openai_field = h.get_by_label("OpenAI key");
@@ -2878,8 +3001,8 @@ mod model_options_tests {
         assert!(h.state().hub.saved_backend_key("Requesty").unwrap(), "pasted Requesty key was saved");
         assert_eq!(store.get("Requesty").as_deref(), Some("sk-requesty-custom"));
 
-        // Switch to Harnesses and confirm coding agents do not get an API key field.
-        h.get_by_label("Harnesses (1)").click();
+        // Switch to Coding agents and confirm they do not get an API key field.
+        h.get_by_label("Coding agents (1)").click();
         h.run_steps(2);
         assert!(h.query_by_label("Claude Code key").is_none(), "harnesses must not show an API key field");
 

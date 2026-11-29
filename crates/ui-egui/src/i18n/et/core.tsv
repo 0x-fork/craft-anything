@@ -200,7 +200,6 @@ Build with {name} instead	Ehita selle asemel {name} abil
 Build without it	Ehita ilma selleta
 Builder's questions:	Ehitaja küsimused:
 Building	Ehitan
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	Ehitamiseks on vaja selles arvutis programmeerimisagenti (Claude Code, Codex või Gemini CLI: paigalda üks ja logi selle oma aknas üks kord sisse) või AI-d API võtmega. Craft Anything ei näe kunagi sinu kontot.
 Building needs a coding agent such as Claude Code, or an AI with an API key.	Ehitamiseks on vaja programmeerimisagenti nagu Claude Code või AI-d API võtmega.
 Builds	Ehitused
 Builds and answers may use it again.	Ehitused ja vastused võivad seda uuesti kasutada.
@@ -742,7 +741,6 @@ Not compared yet: {what}	Veel pole võrreldud: {what}
 Not installed	Pole paigaldatud
 Not now	Mitte praegu
 Nothing allowed yet.	Veel pole midagi lubatud.
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	Veel ei saa midagi ehitada: paigalda Claude Code (ja logi sinna üks kord sisse) või lisa allpool AI API võtmega.
 Nothing found	Midagi ei leitud
 Nothing inside it is read.	Selle sees ei loeta midagi.
 Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	Selle sees ei loeta midagi; Craft Anything töötab selle põhjal, mida sa näed. Sinu versioon saab oma graafika.
@@ -1416,7 +1414,6 @@ your files there are the app, edited in place	sinu failid seal on rakendus, mida
 ← Back	← Tagasi
 ↑↓ to move · Enter to run · Esc to close	↑↓ liikumiseks · Enter käivitamiseks · Esc sulgemiseks
 Providers	Teenusepakkujad
-Harnesses	Agendid
 Nothing of this kind was found.	Seda liiki midagi ei leitud.
 Another model	Teine mudel
 Fold a project's plan	Ahenda projekti plaan
@@ -1507,7 +1504,6 @@ Installed: {reply}	Paigaldatud: {reply}
 It lists no models yet.	See ei loetle veel ühtegi mudelit.
 Looking for models…	Otsin mudeleid…
 Name	Nimi
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Veel ei leitud midagi. Otsime API võtmeid, kohalikke mudeliservereid (llama.cpp, LM Studio) ja agendirakendusi, mis sul juba on. Teise pordi või arvuti oma saab lisada vahekaardil Oma otspunkt.
 OpenAI API	OpenAI API
 OpenRouter	OpenRouter
 Service	Teenus

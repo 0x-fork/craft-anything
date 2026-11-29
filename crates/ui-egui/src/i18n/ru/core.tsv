@@ -186,7 +186,6 @@ Build with {name} instead	Собрать с помощью {name} вместо �
 Build without it	Собрать без этого
 Builder's questions:	Вопросы конструктора:
 Building	Сборка
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	Для сборки нужен агент кодирования на этом компьютере (Claude Code, Codex или Gemini CLI: установите его и один раз войдите в нём в отдельном окне) или ИИ с ключом API. Craft Anything никогда не видит ваш аккаунт.
 Building needs a coding agent such as Claude Code, or an AI with an API key.	Для сборки нужен агент кодирования, например Claude Code, или ИИ с ключом API.
 Builds	Сборки
 Builds and answers may use it again.	Сборки и ответы могут использовать его снова.
@@ -732,7 +731,6 @@ Not compared yet: {what}	Пока не сравнено: {what}
 Not installed	Не установлено
 Not now	Не сейчас
 Nothing allowed yet.	Пока ничего не разрешено.
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	Пока ничего нельзя собрать: установите Claude Code (и один раз войдите в него) или добавьте ИИ с ключом API ниже.
 Nothing found	Ничего не найдено
 Nothing inside it is read.	Внутри ничего не читается.
 Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	Внутри ничего не читается; Craft Anything работает с тем, что вы можете увидеть. Ваша версия получит собственную графику.
@@ -1418,7 +1416,6 @@ Showing {n}. Use the filter to find the rest.	Показано: {n}. Испол�
 ← Back	← Назад
 ↑↓ to move · Enter to run · Esc to close	↑↓ для перемещения · Enter для запуска · Esc для закрытия
 Providers	Провайдеры
-Harnesses	Агенты
 Nothing of this kind was found.	Ничего такого не найдено.
 Another model	Другая модель
 Fold a project's plan	Свернуть план проекта
@@ -1521,7 +1518,6 @@ OpenAI API	API OpenAI
 OpenRouter	OpenRouter
 Gemini API	API Gemini
 Coding agent	Кодовый агент
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Пока ничего не найдено. Мы ищем ключи API, локальные серверы моделей (llama.cpp, LM Studio) и приложения-агенты, которые у вас уже есть. Сервер на другом порту или компьютере можно добавить на вкладке «Свой адрес».
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	Ключ Claude, ChatGPT или OpenRouter, локальную модель (llama.cpp, LM Studio) или уже используемого агента можно добавить позже в Настройки → ИИ. Сервер по адресу добавляется на вкладке «Свой адрес».
 Checkpoint	Чекпойнт
 Workflow	Рабочий процесс

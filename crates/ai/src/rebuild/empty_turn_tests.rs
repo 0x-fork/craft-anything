@@ -22,7 +22,7 @@ fn stand_in(ws: &Workspace, body: &str) -> crate::cli_agents::CliConversation {
     let script =
         format!("#!/bin/sh\ncat >> prompts\nprintf '\\n===\\n' >> prompts\nprintf 'attempt\\n' >> attempts\nn=$(wc -l < attempts | tr -d ' ')\n{body}\n");
     std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let config = crate::BackendConfig {
         name: "Scripted CLI".into(),
         kind: BackendKind::AgentCli,
