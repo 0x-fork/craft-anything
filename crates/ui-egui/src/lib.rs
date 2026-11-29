@@ -1135,6 +1135,8 @@ impl CraftApp {
                 s.detach_workspace_investigation()
                     && s.active_id().is_none()
                     && chat
+                    && params.get("path").is_none()
+                    && params.get("target_id").is_none()
                     && matches!(id.as_str(), "core_target_triage" | "core_overview_show" | "native_overview")
             } else {
                 false
