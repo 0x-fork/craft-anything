@@ -200,6 +200,7 @@ fn encode_answer(answer: &Answer) -> Result<Vec<u8>, ToolError> {
 // first. The waiter itself must let an already accepted submission finish before withdrawing.
 const ANSWER_LOCK_WAIT: Duration = Duration::from_secs(2);
 const WAIT_READ_RETRY: Duration = Duration::from_secs(2);
+const WAIT_FINALIZATION_RETRY: Duration = Duration::from_secs(2);
 const LOCK_POLL: Duration = Duration::from_millis(5);
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const MAX_ANSWER_BYTES: u64 = 64 * 1024 * 1024;
@@ -515,7 +516,7 @@ impl Inbox {
         withdraw: impl FnOnce(&Path, &std::fs::File) -> Result<(), ToolError>,
     ) -> Result<Answer, ToolError> {
         // This confirms publication evidence, not acknowledgement by the caller. Confirmation
-        // or sync errors retain the answer and request so the same wait can be retried.
+        // or sync errors retain the answer and request for the active waiter's bounded retry.
         receipt.map_or(Ok(()), |receipt| delivery::confirm(&self.dir, receipt))?;
         sync(&self.dir)?;
         // End the request before handing the answer to the caller. Even if answer cleanup
@@ -582,6 +583,7 @@ impl Inbox {
         let (req, ans) = (self.path(id, "request")?, self.path(id, "answer")?);
         let start = Instant::now();
         let mut read_error_since = None;
+        let mut finalization_error_since = None;
         loop {
             let request = match craft_anything_platform::fs::open_lock_file(&req, false) {
                 Ok(request) => request,
@@ -641,7 +643,29 @@ impl Inbox {
                             return Ok(None);
                         }
                         Ok(Observation::Published(answer, receipt)) => {
-                            return self.finish_wait_using(id, &request, answer, receipt, &mut sync, withdraw_request).map(Some);
+                            match self.finish_wait_using(id, &request, answer, receipt, &mut sync, withdraw_request) {
+                                Ok(answer) => return Ok(Some(answer)),
+                                Err(mut error) => {
+                                    // The tool callers wait only once for this ID. Retry transient
+                                    // finalization failures here, releasing the reservation below
+                                    // and re-reading publication before another attempt. A healthy
+                                    // Published read must not reset this separate, anchored budget.
+                                    if !matches!(error.code, ErrorCode::FileError | ErrorCode::NoPermission)
+                                        || finalization_error_since.get_or_insert_with(Instant::now).elapsed() >= WAIT_FINALIZATION_RETRY
+                                        || cancelled()
+                                        || start.elapsed() >= timeout
+                                    {
+                                        let guidance = format!(
+                                            "No answer was returned for inbox request {id}. Keep its saved answer and delivery record unchanged and restore access to the inbox. Recovery requires an inbox caller to wait on this same ID; asking the question or approval tool again creates a new request."
+                                        );
+                                        let guidance = match error.remediation.take() {
+                                            Some(previous) => format!("{previous} {guidance}"),
+                                            None => guidance,
+                                        };
+                                        return Err(error.with_remediation(guidance));
+                                    }
+                                }
+                            }
                         }
                         Ok(Observation::Pending) => {
                             read_error_since = None;

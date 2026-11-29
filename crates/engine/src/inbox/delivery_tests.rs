@@ -527,6 +527,94 @@ fn a_new_receipt_does_not_confirm_an_older_reply_with_the_same_shown_text() {
 }
 
 #[test]
+fn a_transient_confirmation_sync_error_recovers_in_the_same_wait() {
+    for approval in [false, true] {
+        let (_dir, ws, inbox) = workspace();
+        let kind = if approval { RequestKind::Approval } else { RequestKind::Question };
+        let id = inbox.post(kind, "May I continue?", "", vec![], !approval, None).unwrap();
+        let answer = if approval { Answer { allow: Some(true), ..Default::default() } } else { reply("Yes") };
+        let submission = inbox.answer_recorded(&ws, &id, &answer, "Yes").unwrap();
+        let mut syncs = 0;
+        let received = inbox
+            .try_wait_using(&id, Duration::from_secs(30), &|| false, |dir| {
+                syncs += 1;
+                if syncs == 1 { Err(ToolError::new(ErrorCode::FileError, "Directory sync temporarily failed.")) } else { delivery::sync_directory(dir) }
+            })
+            .expect("a single wait must recover its published answer after a transient finalization failure");
+        assert_eq!(syncs, 2);
+        assert_eq!(received, Some(answer));
+        assert!(inbox.request_withdrawn(&id).unwrap());
+        assert!(inbox.submission_delivered(&id, &submission).unwrap());
+        assert!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap().is_none(), "the recovered answer is handed out only once");
+    }
+}
+
+#[test]
+fn persistent_confirmation_errors_stop_without_handing_out_an_answer() {
+    for code in [ErrorCode::FileError, ErrorCode::NoPermission] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Keep it?");
+        let submission = inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+        let request_path = inbox.path(&id, "request").unwrap();
+        let answer_path = inbox.path(&id, "answer").unwrap();
+        let receipt_path = inbox.path(&id, "delivery").unwrap();
+        let request_bytes = std::fs::read(&request_path).unwrap();
+        let answer_bytes = std::fs::read(&answer_path).unwrap();
+        let mut receipt_bytes = None;
+        let mut syncs = 0;
+        let error = inbox
+            .try_wait_using(&id, Duration::from_secs(30), &|| false, |_| {
+                syncs += 1;
+                // A healthy Published read between failures must not restart the short
+                // finalization budget and consume the question's full timeout.
+                assert!(syncs < 20, "persistent finalization failures must not use the question's full timeout");
+                let current = std::fs::read(&receipt_path).unwrap();
+                if let Some(previous) = &receipt_bytes {
+                    assert_eq!(&current, previous, "retries retain the same publication evidence");
+                } else {
+                    receipt_bytes = Some(current);
+                }
+                Err(ToolError::new(code, "Directory sync remains inaccessible."))
+            })
+            .expect_err("an uncompleted finalization must not hand out an answer");
+        assert!(syncs > 1, "the active waiter must attempt bounded recovery before returning the error");
+        assert_eq!(error.code, code);
+        let guidance = error.remediation.unwrap();
+        assert!(guidance.contains(&id), "persistent recovery errors must identify the original request");
+        assert!(guidance.contains("No answer was returned"));
+        assert!(guidance.contains("creates a new request"));
+        assert!(!inbox.request_withdrawn(&id).unwrap());
+        assert_eq!(std::fs::read(&request_path).unwrap(), request_bytes);
+        assert_eq!(std::fs::read(&answer_path).unwrap(), answer_bytes);
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_bytes.unwrap());
+        assert!(inbox.submission_delivered(&id, &submission).unwrap(), "publication evidence is retained without claiming a caller handoff");
+        assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(reply("Yes")));
+        assert!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap().is_none());
+    }
+}
+
+#[test]
+fn finalization_retries_recheck_the_published_answer() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Keep it?");
+    inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+    let answer_path = inbox.path(&id, "answer").unwrap();
+    let changed = serde_json::to_vec(&reply("Changed outside the inbox")).unwrap();
+    let mut syncs = 0;
+    let error = inbox
+        .try_wait_using(&id, Duration::from_secs(30), &|| false, |_| {
+            syncs += 1;
+            assert_eq!(syncs, 1, "a retry must re-read publication before finalizing it again");
+            std::fs::write(&answer_path, &changed).unwrap();
+            Err(ToolError::new(ErrorCode::FileError, "Directory sync temporarily failed."))
+        })
+        .expect_err("changed publication must not borrow the previously read answer");
+    assert_eq!(error.code, ErrorCode::GarbledOutput);
+    assert!(inbox.request_withdrawn(&id).unwrap());
+    assert_eq!(std::fs::read(&answer_path).unwrap(), changed);
+}
+
+#[test]
 fn a_failed_confirmation_sync_keeps_publication_evidence_for_retry() {
     let (_dir, ws, inbox) = workspace();
     let id = question(&inbox, "Keep it?");

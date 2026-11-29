@@ -116,11 +116,17 @@ withdrawal is reported as such, with no claim that the request ended.
 The receipt's `delivered` state is retained proof of publication, not acknowledgement that an
 agent received the answer. A readable matching answer already supplies that proof while its
 receipt is still `staged`. Before handing the answer to its caller, the waiter confirms and
-syncs the receipt, then removes or tombstones the request. Confirmation or sync failure,
-or a withdrawal failure that leaves the request live or unreadable, returns an error without
-handing out an answer. Publication evidence is retained;
-when the request remains live, an exact wait retry can complete the handoff, while changed
-replies remain refused. The request is not retired ahead of confirmation, because a failed
+syncs the receipt, then removes or tombstones the request. Potentially transient finalization
+access failures get a separate two-second budget inside that same active wait, bounded also
+by cancellation and the ask deadline. Between attempts the waiter releases the reservation
+and re-reads the answer and receipt; a successful read does not reset this finalization budget.
+The question and approval tools do not need to issue a second wait for a transient failure.
+A permanent failure, or an exhausted finalization budget, returns an error without handing
+out an answer. Publication evidence is retained, and the error identifies the original inbox
+ID. If the request remains live, an inbox caller can retry that same ID after access is
+restored; asking the question or approval tool again creates a new request and does not
+resume this saved answer. Changed replies remain refused. The request is not retired ahead
+of confirmation, because a failed
 confirmation would otherwise leave no live request for that recovery. If withdrawal reports
 an error after making the request absent or empty (for example, a tombstone sync failure),
 the waiter checks that terminal state again while holding its reservation, logs the failure,
