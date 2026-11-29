@@ -31,6 +31,44 @@ pub fn open_regular_file(path: &Path) -> Result<(std::fs::File, std::fs::Metadat
     Ok((file, metadata))
 }
 
+/// Open an owner-only regular file for an OS lock, without following a symlink or creating
+/// its parent directory. A lock file's identity must remain in place while anyone may use it.
+/// `create` is false when the existing file itself (such as an inbox request) owns the lock.
+pub fn open_lock_file(path: &Path, create: bool) -> Result<std::fs::File, ToolError> {
+    let invalid = || ToolError::invalid(format!("{} is not a regular lock file", path.display()));
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => return Err(invalid()),
+        Ok(_) => {}
+        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(ToolError::io(path.display(), error)),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: inspect a raced-in link itself, not its destination.
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|error| ToolError::io(path.display(), error))?;
+    let metadata = file.metadata().map_err(|error| ToolError::io(path.display(), error))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|error| ToolError::io(path.display(), error))?;
+    }
+    Ok(file)
+}
+
 /// Chunk size for bounded file reads so growth stays predictable without a giant stack buffer.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -95,11 +133,20 @@ fn read_capped_with_hint<R: std::io::Read>(reader: &mut R, path: &Path, size_hin
 /// returns `OverLimit` instead of aborting the process.
 pub fn read_file_capped(path: &Path, max: u64) -> Result<Vec<u8>, ToolError> {
     let (mut file, metadata) = open_regular_file(path)?;
+    read_open_file_capped(&mut file, path, &metadata, max)
+}
+
+/// Read an already opened regular file with the same cap, including when its caller holds an
+/// OS lock and must not reopen a second handle to read it. The caller supplies handle metadata.
+pub fn read_open_file_capped(file: &mut std::fs::File, path: &Path, metadata: &std::fs::Metadata, max: u64) -> Result<Vec<u8>, ToolError> {
+    if !metadata.is_file() {
+        return Err(ToolError::invalid(format!("{} is not a regular file", path.display())));
+    }
     if metadata.len() > max {
         return Err(ToolError::new(ErrorCode::OverLimit, format!("{} is {} bytes; the limit is {max}", path.display(), metadata.len()))
             .with_remediation("Raise the size limit parameter if you really want to read it."));
     }
-    read_capped_with_hint(&mut file, path, metadata.len(), max)
+    read_capped_with_hint(file, path, metadata.len(), max)
 }
 
 /// Write `bytes` to `path` atomically, keeping the existing file's permissions when it exists.
@@ -257,6 +304,30 @@ pub fn clone_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_files_are_regular_private_and_do_not_create_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.lock");
+        let first = open_lock_file(&path, true).unwrap();
+        first.try_lock().unwrap();
+        let second = open_lock_file(&path, false).unwrap();
+        assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(first);
+        second.try_lock().unwrap();
+        assert!(path.is_file(), "dropping a lock leaves its identity in place");
+        assert!(open_lock_file(&dir.path().join("absent/lock"), true).is_err());
+        assert!(!dir.path().join("absent").exists());
+        assert!(open_lock_file(dir.path(), true).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(second.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            let link = dir.path().join("linked.lock");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(open_lock_file(&link, true).is_err());
+        }
+    }
 
     #[test]
     fn a_clone_probe_leaves_nothing_behind() {

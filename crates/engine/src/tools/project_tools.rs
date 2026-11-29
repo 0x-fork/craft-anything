@@ -609,7 +609,7 @@ fn project_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
 fn project_show(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ShowParams = parse_params(params)?;
     let ws = open(&p.project)?;
-    let items = feed::load(&ws);
+    let items = feed::for_display(&ws);
     let limit = p.limit.unwrap_or(MAX_ITEMS).clamp(1, MAX_ITEMS);
     let offset = p.offset.unwrap_or_else(|| items.len().saturating_sub(limit)).min(items.len());
     let page: Vec<&feed::FeedItem> = items.iter().skip(offset).take(limit).collect();
@@ -627,11 +627,6 @@ fn project_inbox_answer(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let p: AnswerParams = parse_params(params)?;
     let ws = open(&p.project)?;
     let inbox = Inbox::new(ws.inbox_dir());
-    // Taken before it's answered: the session that asked may read and remove it right after.
-    let Some(question) = inbox.pending().into_iter().find(|r| r.id == p.id) else {
-        return Err(ToolError::new(ErrorCode::NotFound, format!("No question {} is waiting in this project.", p.id))
-            .with_remediation("Use project_show to see the questions still waiting."));
-    };
     let answer = Answer { choice: p.choice, text: p.text, allow: p.allow, always: p.always };
     let shown = match answer.allow {
         Some(true) if answer.always => "Always allowed".to_string(),
@@ -639,11 +634,7 @@ fn project_inbox_answer(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         Some(false) => "Not allowed".to_string(),
         None => answer.as_text(),
     };
-    inbox.answer(&p.id, &answer)?;
-    // Into the saved conversation; a running build keeps answers it finds there when it saves.
-    if let Err(e) = feed::record_answer(&ws, &question, &shown) {
-        log::warn!("answer not added to the conversation: {}", e.message);
-    }
+    inbox.answer_recorded(&ws, &p.id, &answer, &shown)?;
     Ok(ToolOutput::Value(json!({"answered": p.id, "shown": shown})))
 }
 

@@ -2296,6 +2296,17 @@ mod tests {
         assert!(clashes(&app, ExistingFiles::Edit).is_empty());
         assert!(Workspace::create_at(&app, "x", "x", TargetRef::None, Some(ExistingFiles::Edit)).is_ok());
         assert!(!checks.join(MANIFEST).exists());
+        let locked = d.path().join("their-lock");
+        std::fs::create_dir_all(locked.join("inbox")).unwrap();
+        let lock = locked.join(crate::feed::FEED_LOCK);
+        std::fs::write(&lock, b"Their existing file").unwrap();
+        for how in [ExistingFiles::Edit, ExistingFiles::StartFrom] {
+            assert_eq!(clashes(&locked, how), ["inbox"]);
+            let error = Workspace::create_at(&locked, "x", "x", TargetRef::None, Some(how)).unwrap_err();
+            assert!(error.message.contains("inbox"));
+            assert_eq!(std::fs::read(&lock).unwrap(), b"Their existing file");
+            assert!(!locked.join(MANIFEST).exists());
+        }
     }
 
     #[test]
@@ -2352,10 +2363,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
         let ws = Workspace::create_at(d.path(), "Site", "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
-        for own in ["craft.json", "feed.json", "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
+        for own in ["craft.json", "feed.json", crate::feed::FEED_LOCK, "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
             assert!(ws.is_own_record(&ws.root.join(own)), "{own}");
         }
-        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak"] {
+        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak", "feed.lock"] {
             assert!(!ws.is_own_record(&ws.root.join(theirs)), "{theirs}");
         }
         if cfg!(windows) {
@@ -2505,6 +2516,8 @@ mod tests {
         ws.manifest.agent_session = Some("old".into());
         ws.save().unwrap();
         std::fs::write(ws.agent_session_path(), "{}\n").unwrap();
+        crate::feed::save(&ws.root, &mut crate::feed::load_for_write(&ws)).unwrap();
+        assert!(ws.root.join(crate::feed::FEED_LOCK).is_file());
 
         ws.rename("  Snake II ").unwrap();
         assert_eq!(Workspace::open(&ws.root).unwrap().manifest.name, "Snake II");
@@ -2522,6 +2535,7 @@ mod tests {
         assert!(!copy.app_dir().join("target").exists(), "compiler output is made again, not copied");
         assert!(copy.manifest.agent_session.is_none(), "a copy has its own conversation");
         assert!(!copy.agent_session_path().exists(), "and doesn't carry the original's");
+        assert!(!copy.root.join(crate::feed::FEED_LOCK).exists(), "a copy does not share the original's feed lock");
 
         ws.delete().unwrap();
         assert!(!d.path().join("snake").exists(), "a project of its own goes with its folder");
@@ -2530,15 +2544,28 @@ mod tests {
         let mine = d.path().join("mine");
         std::fs::create_dir_all(&mine).unwrap();
         std::fs::write(mine.join("index.html"), "<p>hi</p>").unwrap();
-        let ws = Workspace::create_at(&mine, "Site", "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+        // Older in-place projects never reserved this root name. It stays app content
+        // even after saving a conversation creates our lock in the reserved inbox.
+        let personal_lock = b"The app's own lock record";
+        std::fs::write(mine.join("feed.lock"), personal_lock).unwrap();
+        let ws = Workspace::create_at(&mine, "Site", "x", TargetRef::None, Some(ExistingFiles::Edit))
+            .expect("an existing root feed.lock must remain the person's app content");
+        assert!(!ws.is_own_record(&mine.join("feed.lock")), "the older app filename remains unowned");
         std::fs::create_dir_all(ws.inbox_dir()).unwrap();
         std::fs::write(ws.agent_session_path(), "{}\n").unwrap();
+        crate::feed::save(&ws.root, &mut crate::feed::load_for_write(&ws)).unwrap();
+        assert!(mine.join(crate::feed::FEED_LOCK).is_file());
         let copy = ws.duplicate("Site copy").unwrap();
         assert!(copy.app_dir().join("index.html").is_file() && !copy.manifest.app_in_root, "the copy's app is in its app/");
         assert!(!copy.app_dir().join(MANIFEST).exists(), "without the original's records");
+        assert!(!copy.app_dir().join(crate::feed::FEED_LOCK).exists(), "the lock is an owned record, not app content");
+        assert_eq!(std::fs::read(mine.join("feed.lock")).unwrap(), personal_lock);
+        assert_eq!(std::fs::read(copy.app_dir().join("feed.lock")).unwrap(), personal_lock, "a root app lock is copied as app content");
         ws.delete().unwrap();
         assert_eq!(std::fs::read_to_string(mine.join("index.html")).unwrap(), "<p>hi</p>");
+        assert_eq!(std::fs::read(mine.join("feed.lock")).unwrap(), personal_lock, "ordinary deletion preserves the app's root lock");
         assert!(!mine.join(MANIFEST).exists() && !mine.join("inbox").exists() && !mine.join(AGENT_SESSION_FILE).exists());
+        assert!(!mine.join(crate::feed::FEED_LOCK).exists(), "an ordinary delete removes the owned lock record");
     }
 
     #[test]

@@ -311,6 +311,20 @@ pub enum Done {
         pictures: Option<String>,
         /// The folder already held a project: the request is its follow-up, not a new project's.
         attached: bool,
+        /// Existing conversation and delivery receipts, read on the creation worker.
+        feed: Vec<state::FeedItem>,
+    },
+    /// A conversation's display copy was read or projected on a worker.
+    ProjectFeed {
+        root: PathBuf,
+        items: Vec<state::FeedItem>,
+    },
+    /// A question's answer was saved and published on a worker.
+    ProjectAnswer {
+        root: PathBuf,
+        id: String,
+        shown: String,
+        result: Result<String, ToolError>,
     },
     /// A message's pictures were copied into its project (see `CraftApp::deliver`).
     Attached {
@@ -585,6 +599,8 @@ pub struct CraftApp {
     last_run: std::collections::HashMap<PathBuf, usage::RunTally>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
+    /// Conversation reads and answer writes never wait for the filesystem while drawing.
+    conversation_jobs: project::ConversationJobs,
     /// Every project in the projects folder, newest first.
     pub projects: Vec<craft_anything_engine::workspace::Workspace>,
     /// A preview server for a project opened without a run.
@@ -746,6 +762,7 @@ impl CraftApp {
             session_usage: Default::default(),
             last_run: Default::default(),
             workspace: None,
+            conversation_jobs: Default::default(),
             projects: Vec::new(),
             preview: None,
             pins: Vec::new(),
@@ -1246,9 +1263,10 @@ impl CraftApp {
             ("project_build_finish", Ok(v)) => {
                 if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
                     let _ = ws.reload();
-                    // What the tool added to the saved conversation.
-                    let text = craft_anything_engine::tools::project_tools::CALLED_DONE.to_string();
-                    self.state.feed.push(craft_anything_engine::feed::FeedItem::Step { step: craft_anything_engine::workspace::Step::Done, text });
+                    // The tool saved the completion. Replace any older read so this row is
+                    // shown once whether that worker saw the save before or after it finished.
+                    let ws = ws.clone();
+                    self.read_conversation(&ws);
                 }
                 self.toast(tr("Called done. A new message carries on from here."), false);
             }
@@ -1870,6 +1888,7 @@ impl CraftApp {
             Ok(d) => d,
             Err(e) => {
                 self.log(true, e.clone());
+                self.conversation_job_failed(job);
                 // A Game files job that failed in the worker settles only its own request; one a
                 // newer pick replaced is logged above and says nothing.
                 if let Some(pending) = self.state.game.finish(job) {
@@ -1915,7 +1934,9 @@ impl CraftApp {
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
-            Done::Created { ws, request, backend, pictures, attached } => self.created(*ws, request, backend, pictures, attached),
+            Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
+            Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
+            Done::ProjectAnswer { root, id, shown, result } => self.answer_written(job, root, id, shown, result),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
             Done::Preview { path, image } => self.preview_ready(path, image),
             Done::Tool { tool, params, route, result, detach_workspace, detached_no_target } => {
