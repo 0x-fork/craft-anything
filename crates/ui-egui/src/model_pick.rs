@@ -591,6 +591,8 @@ mod tests {
             version_only: false,
             program: None,
             saved_program_replaced: None,
+            billing: None,
+            account: None,
         };
         let words = row_test_words(&r);
         assert!(words.starts_with("Answered in 1.2 s: ") || words.starts_with("Answered in 1.3 s: "), "{words}");
