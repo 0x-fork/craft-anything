@@ -844,6 +844,16 @@ Owner: open · Status: todo
 - [x] A key from the model's maker pasted for OpenRouter (Kimi's own, for Kimi K3.1 Pro) got only
       "OpenRouter answered 401: Missing Authentication header" (#1506): OpenRouter's 401 now says
       it takes its own key (`sk-or-…`), and Detect's hint says so before it's pasted
+- [x] OpenRouter's free models were in the list a key brings, but nothing said which were free or
+      which couldn't call tools (#2504). The list now reads each entry's `pricing`,
+      `supported_parameters` and `context_length`: its rows say "free" and "no tools", the status
+      line counts the free ones, and a picked model that is free, can't call tools or has a window
+      under 32k tokens says so before it's added. `ai models` returns the same as `details`
+      - claimed: ilijachrchev, branch feature/2504-openrouter-models
+- [ ] Check #2504 live with a real OpenRouter key: the free models are marked, and a build on one
+      runs (or stops at its daily limit with a plain message)
+- [ ] An OpenRouter AI has no headless way to list its models from MCP (`ai_models_list` covers
+      catalogue-capable coding agents only); the CLI's `ai models` does
 - [x] A saved fal.ai key reaches an API-key build's asset tools; every call said "No fal.ai key"
       (#923). Outside a project the tools now say that instead. Not checked with a real fal.ai key
       or API build
@@ -2634,6 +2644,28 @@ Gaps found while using the app for real projects.
       loads the workbench list in Deep mode; it used to only switch screens, so the workbench showed nothing (#1107)
       A busy session retries its snapshot on a timer, including when no previous target was open.
       — claimed: Agapenordev, branch bugfix/r2.9-workbench-opens-project-target
+- [x] A raw stream per agent (#547): what each AI is sent and sends back (messages, tool calls with
+      their JSON, tool results, summaries), capped and redacted as the journal redacts, in a Raw tab
+      of the Advanced console (one tab per agent, filters) that is off by default, and from the CLI
+      (`chat --raw`)
+      - claimed: ilijachrchev, branch feature/547-raw-agent-stream
+- [ ] Coding agents in the raw stream: their tool results in full and their own compactions. Today
+      it gets what their events carry (text, tool calls with input, a result's one-line summary);
+      only the built-in API loop sends full results and summaries. Part of #547.
+- [ ] The raw stream also keeps each turn's request as sent (system prompt, tool list, the
+      history), behind its own filter, so a turn's input tokens can be read. Part of #547.
+- [ ] A build's other agents (checker, extractor, questions about the build) and compare mode's two
+      AIs get raw streams under their own names; today a build's agent events go to one
+      "Build: <project>" stream. Part of #547.
+- [ ] Read an agent's raw stream over MCP. The record lives in `crates/ai` (L5), so it needs a way
+      for that layer to register tools (R1.7) or a home in the engine. Part of #547.
+- [x] The workbench's Saved findings list shows what studies already saved, by kind (functions,
+      strings, imports, call graph, decompiled, other; `core_evidence_groups_list`), without running
+      anything again, and "Ask about this" on a record attaches it to the next chat message, so the
+      AI reads it with `core_evidence_browse` and looks further (#57)
+      - claimed: ilijachrchev, branch feature/57-browse-deep-findings
+- [ ] Ask about one row inside a saved record (one function of a saved functions list, one
+      string), not only the whole record (#57)
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
@@ -3023,6 +3055,18 @@ Owner: open · Status: in progress
       skipped names count against the walk's entry and consecutive-failure limits. Inventories
       retain readable siblings and disclose partial coverage (CodeRabbit on #2101).
       — claimed: Afloat16, branch bugfix/r3.11-unreadable-entry-names-20261119
+- [x] Decode every WebAssembly function body in `crates/disasm` into the same `Insn` shape the
+      x86 and ARM decoders produce, with structured branch targets resolved to file offsets,
+      bounded and never panicking on hostile input (#175, first of three PRs)
+      - claimed: ilijachrchev, branch feature/175-wasm-decode
+      `disasm::wasm::decode_module`; not reachable from a tool yet (the third PR below).
+- [ ] Build WebAssembly basic blocks and a control-flow graph from the decoded bodies (block,
+      loop, if/else, br, br_if, br_table, the br_on family, try_table and legacy try/catch), and
+      a call graph from direct calls, with calls to imports kept as edges to the import (#175,
+      second PR). Exception edges from `try_table` catches are not decoded as branches yet.
+- [ ] List and show WebAssembly functions through the existing native function tools in Clean
+      room, with honest coverage and no pseudo-C at first (#175, third PR); until then
+      `image::mode_for` still maps WebAssembly to no mode.
 
 ### R3.12 Format parser correctness
 

@@ -200,7 +200,6 @@ Build with {name} instead	Stattdessen mit {name} bauen
 Build without it	Ohne bauen
 Builder's questions:	Fragen des Builders:
 Building	Wird gebaut
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	Zum Bauen braucht es einen Coding-Agent auf diesem Computer (Claude Code, Codex oder Gemini CLI: installiere einen und melde dich einmal in seinem eigenen Fenster an) oder eine KI mit API-Schlüssel. Craft Anything sieht dein Konto nie.
 Building needs a coding agent such as Claude Code, or an AI with an API key.	Zum Bauen braucht es einen Coding-Agent wie Claude Code oder eine KI mit API-Schlüssel.
 Builds	Builds
 Builds and answers may use it again.	Builds und Antworten dürfen es erneut verwenden.
@@ -742,7 +741,6 @@ Not compared yet: {what}	Noch nicht verglichen: {what}
 Not installed	Nicht installiert
 Not now	Jetzt nicht
 Nothing allowed yet.	Noch nichts erlaubt.
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	Es kann noch nichts gebaut werden: Installiere Claude Code (und melde dich einmal dort an) oder füge unten eine KI mit API-Schlüssel hinzu.
 Nothing found	Nichts gefunden
 Nothing inside it is read.	Darin wird nichts gelesen.
 Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	Darin wird nichts gelesen; Craft Anything arbeitet mit dem, was du sehen kannst. Deine Version bekommt eigene Grafiken.
@@ -1418,7 +1416,6 @@ Showing {n}. Use the filter to find the rest.	{n} angezeigt. Nutze den Filter, u
 ← Back	← Zurück
 ↑↓ to move · Enter to run · Esc to close	↑↓ zum Bewegen · Enter zum Ausführen · Esc zum Schließen
 Providers	Anbieter
-Harnesses	Agenten
 Nothing of this kind was found.	Nichts dieser Art wurde gefunden.
 Another model	Anderes Modell
 Fold a project's plan	Den Plan eines Projekts einklappen
@@ -1521,7 +1518,6 @@ OpenAI API	OpenAI-API
 OpenRouter	OpenRouter
 Gemini API	Gemini-API
 Coding agent	Coding-Agent
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Noch nichts gefunden. Wir suchen nach API-Schlüsseln, lokalen Modellservern (llama.cpp, LM Studio) und Agent-Apps, die Sie schon haben. Ein Server auf einem anderen Port oder Computer lässt sich im Tab Eigener Endpunkt hinzufügen.
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	Einen Claude-, ChatGPT- oder OpenRouter-Schlüssel, ein lokales Modell (llama.cpp, LM Studio) oder einen Agenten, den Sie schon nutzen, können Sie später unter Einstellungen → KI hinzufügen. Ein Server per Adresse gehört in den Tab Eigener Endpunkt.
 Checkpoint	Checkpoint
 Workflow	Workflow

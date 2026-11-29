@@ -24,8 +24,8 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
                 chat.push(ChatItem::Assistant { text, backend: None, streaming: true });
             }
         }
-        // For logs, not the conversation.
-        AgentEvent::Output { .. } => {}
+        // For logs and the Raw tab, not the conversation.
+        AgentEvent::Output { .. } | AgentEvent::Raw { .. } => {}
         AgentEvent::Status { text } => {
             if let Some(ChatItem::Status(s)) = chat.last_mut() {
                 *s = text;
@@ -333,6 +333,14 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, dense: bool) {
     let hint = if dense { tr("Ask the agent…") } else { tr("Ask anything, e.g. \"What does this program do?\"") };
     ui.allocate_ui_with_layout(Vec2::new(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
         disabled_backend_recovery(app, ui);
+        if let Some(a) = app.state.chat_attachment.clone() {
+            attachment_chip(app, ui, &a);
+        }
+        if std::mem::take(&mut app.state.focus_composer) {
+            // The same id the prompt box gives its editor, made in the same place.
+            let editor = ui.make_persistent_id(("prompt-box", "Ask a question"));
+            ui.memory_mut(|m| m.request_focus(editor));
+        }
         let disabled = app.backends.iter().any(|b| Some(&b.name) == app.state.backend.as_ref() && !b.enabled);
         let history = || {
             app.state
@@ -369,6 +377,19 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, dense: bool) {
         if out.send && !answering && !disabled {
             let text = std::mem::take(&mut app.state.input);
             app.send(&text, !dense);
+        }
+    });
+}
+
+/// The saved item the next message is about, with a way to take it off.
+fn attachment_chip(app: &mut CraftApp, ui: &mut Ui, a: &crate::state::ChatAttachment) {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        crate::icons::show(ui, "paperclip", crate::theme::icon::SM, t.text_dim);
+        let text = crate::i18n::trf("Attached: {what}", &[("what", &a.label)]);
+        ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(crate::theme::CAPTION)).truncate());
+        if crate::icons::button(ui, "x", crate::theme::ControlSize::Small, false, "Remove the attachment").clicked() {
+            app.state.chat_attachment = None;
         }
     });
 }

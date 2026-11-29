@@ -35,6 +35,7 @@ pub mod paste;
 pub mod pins;
 pub mod project;
 pub mod prompt_box;
+pub mod raw_view;
 pub mod report;
 pub mod schema_form;
 pub mod settings_ui;
@@ -178,7 +179,9 @@ pub enum Done {
     },
     /// What a scan found, and why an expected coding agent may be missing.
     Detected(Vec<Detected>, Vec<craft_anything_ai::detect::DetectHint>),
-    AgentConnection(String, Result<String, String>),
+    /// A local agent's check: its status or error, and how it's billed and the account its own
+    /// status names, when the check found out (#170).
+    AgentConnection(String, Result<String, String>, Option<(craft_anything_ai::Billing, Option<String>)>),
     /// The configured backends, selected roles, options, replaced programs, and the ones that need
     /// a key and have none (see [`backends`]).
     Backends(BackendSnapshot),
@@ -187,7 +190,7 @@ pub enum Done {
     ModelsListed {
         slot: model_pick::Slot,
         seq: u64,
-        result: Result<Vec<String>, ToolError>,
+        result: Result<Vec<craft_anything_ai::openai::ListedModel>, ToolError>,
     },
     /// The endpoint in the form answered a tiny request (or didn't).
     EndpointTested {
@@ -533,6 +536,8 @@ pub struct CraftApp {
     view_project_root: Option<PathBuf>,
     pub jobs: jobs::Jobs<Done>,
     pub conversation: Option<Box<dyn Conversation>>,
+    /// Each agent's raw stream (#547), in memory only: the console's AI and every build's.
+    pub raw: craft_anything_ai::raw::RawStreams,
     /// Whether `conversation` was started with workspace detachment (Beginner Ask vs workbench).
     conversation_detaches: bool,
     pub backends: Vec<BackendConfig>,
@@ -565,6 +570,12 @@ pub struct CraftApp {
     pub detecting: bool,
     /// Local agent checks: None while the worker runs, then a credential-free status or error.
     pub agent_connections: std::collections::BTreeMap<String, Option<Result<String, String>>>,
+    /// What each agent's last check said about its billing and account (#170); gone when a
+    /// check fails, so a signed-out agent doesn't keep naming an account.
+    pub agent_sign_ins: std::collections::BTreeMap<String, (craft_anything_ai::Billing, Option<String>)>,
+    /// Agents whose program or folder changed while their check ran: that check's account is
+    /// the old setup's, so it isn't kept.
+    pub(crate) stale_agent_checks: std::collections::BTreeSet<String>,
     /// Which agent owns each pending check, including failures before the worker body starts.
     pub(crate) agent_connection_jobs: std::collections::BTreeMap<u64, String>,
     /// Counts AI choices, so an add that finishes later doesn't undo one made meanwhile.
@@ -741,6 +752,7 @@ impl CraftApp {
             view_project_root: None,
             jobs: jobs::Jobs::default(),
             conversation: None,
+            raw: Default::default(),
             conversation_detaches: false,
             backends: Vec::new(),
             backend_options: Default::default(),
@@ -763,6 +775,8 @@ impl CraftApp {
             detect_hints: Vec::new(),
             detecting: false,
             agent_connections: Default::default(),
+            agent_sign_ins: Default::default(),
+            stale_agent_checks: Default::default(),
             agent_connection_jobs: Default::default(),
             backend_choices: 0,
             log: Vec::new(),
@@ -1518,7 +1532,8 @@ impl CraftApp {
         let kind = self.state.rail;
         // A stale snapshot (the session was busy) would pick the old target's tool; the
         // workbench asks again each frame while the list is idle.
-        if kind == RailKind::Targets || self.view.active.is_none() || self.view_dirty {
+        // Saved findings come from the evidence, so they show with nothing open too.
+        if kind == RailKind::Targets || (self.view.active.is_none() && kind != RailKind::Saved) || self.view_dirty {
             return;
         }
         if matches!(self.state.lists.get(&kind), None | Some(Fill::Idle)) {
@@ -1527,6 +1542,10 @@ impl CraftApp {
     }
 
     pub fn load_rail(&mut self, kind: RailKind) {
+        if kind == RailKind::Saved {
+            self.load_saved();
+            return;
+        }
         let target = self.view.active_target().map(|t| (t.kind, t.path.display().to_string()));
         let Some(tool) = self.first_tool(kind.tools(target.as_ref().map(|t| t.0))) else {
             self.state.lists.insert(kind, Fill::Unavailable(i18n::trf("{name} isn't available yet in this build.", &[("name", &tr(kind.title()))])));
@@ -1539,6 +1558,18 @@ impl CraftApp {
         let path = target.map(|t| t.1).unwrap_or_default();
         let params = self.params_for(tool, &[("offset", json!(0)), ("limit", json!(2000)), ("input_path", json!(path))]);
         self.run_tool(tool, params, Route::Rail(kind), Consent::NotAsked);
+    }
+
+    /// Read one kind of saved findings (`core_evidence_groups_list`) into the Saved findings list.
+    pub fn load_saved(&mut self) {
+        use craft_anything_engine::tools::evidence_groups::GROUPS_TOOL;
+        self.state.saved_seen = Some(self.view.ledger_len);
+        if let Some(blocked) = self.blocked(GROUPS_TOOL) {
+            self.state.lists.insert(RailKind::Saved, blocked);
+            return;
+        }
+        let params = json!({"group": self.state.saved_group, "offset": 0, "limit": 500});
+        self.run_tool(GROUPS_TOOL, params, Route::Rail(RailKind::Saved), Consent::NotAsked);
     }
 
     /// `Some(Fill::Blocked)` when a tool can't run right now (checked without waiting).
@@ -1671,8 +1702,10 @@ impl CraftApp {
         let hub = self.hub.clone();
         let agent = name.clone();
         let job = self.jobs.spawn("Check", true, move |_| {
-            let status = hub.test_backend(&agent).map(|report| report.reply).map_err(|error| error.for_people());
-            Ok(Done::AgentConnection(agent, status))
+            let report = hub.test_backend(&agent);
+            let sign_in = report.as_ref().ok().and_then(|r| r.billing.map(|billing| (billing, r.account.clone())));
+            let status = report.map(|report| report.reply).map_err(|error| error.for_people());
+            Ok(Done::AgentConnection(agent, status, sign_in))
         });
         self.agent_connection_jobs.insert(job, name);
     }
@@ -1719,7 +1752,13 @@ impl CraftApp {
         if text.is_empty() {
             return;
         }
-        self.state.chat.push(ChatItem::User(text.clone()));
+        // A saved item attached with "Ask about this" goes with this message, and is shown with it.
+        let attachment = self.state.chat_attachment.take();
+        let shown = match &attachment {
+            Some(a) => format!("{text}\n\n{}", i18n::trf("Attached: {what}", &[("what", &a.label)])),
+            None => text.clone(),
+        };
+        self.state.chat.push(ChatItem::User(shown));
         if self.state.backend.is_some() {
             // Each message to this AI is a choice too: an AI that finishes connecting meanwhile
             // doesn't take over (and stop) the answer.
@@ -1756,6 +1795,11 @@ impl CraftApp {
             } else {
                 text
             };
+            let sent = match &attachment {
+                Some(a) => format!("{sent}\n\n{}", a.for_ai()),
+                None => sent,
+            };
+            self.raw.record_sent(&raw_view::console_agent(self.state.backend.as_deref()), &sent);
             c.send(&sent);
             return;
         }
@@ -1796,6 +1840,7 @@ impl CraftApp {
         if events.is_empty() {
             return;
         }
+        self.raw.record(&raw_view::console_agent(self.state.backend.as_deref()), &events);
         for e in events {
             chat::apply_event(&mut self.state.chat, e.clone());
             match e {
@@ -2003,6 +2048,9 @@ impl CraftApp {
                     return;
                 }
                 if let Some(agent) = checked_agent {
+                    // A check that couldn't run says nothing about the account: stop naming it.
+                    self.agent_sign_ins.remove(&agent);
+                    self.stale_agent_checks.remove(&agent);
                     self.agent_connections.insert(agent, Some(Err(e.clone())));
                 }
                 self.detecting = false;
@@ -2103,7 +2151,12 @@ impl CraftApp {
                 self.log(false, format!("Found {} AI option(s) on this computer", d.len()));
                 self.detected = Some(d);
             }
-            Done::AgentConnection(name, result) => {
+            Done::AgentConnection(name, result, sign_in) => {
+                let stale = self.stale_agent_checks.remove(&name);
+                match sign_in.filter(|_| !stale) {
+                    Some(seen) => self.agent_sign_ins.insert(name.clone(), seen),
+                    None => self.agent_sign_ins.remove(&name),
+                };
                 self.agent_connections.insert(name, Some(result));
             }
             Done::Backends(snapshot) => {

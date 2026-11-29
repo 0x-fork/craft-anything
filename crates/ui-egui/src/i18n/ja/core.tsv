@@ -95,7 +95,6 @@ Build with {name}	{name} でビルド
 Build with {name} instead	代わりに {name} でビルド
 Build without it	それなしでビルド
 Builder's questions:	ビルダーからの質問:
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	ビルドには、このコンピュータ上のコーディングエージェント(Claude Code、Codex、Gemini CLI のいずれかをインストールし、それぞれのウィンドウで一度サインイン)か、API キーを使う AI が必要です。Craft Anything がアカウントを見ることはありません。
 Building needs a coding agent such as Claude Code, or an AI with an API key.	ビルドには Claude Code などのコーディングエージェントか、API キーを使う AI が必要です。
 Builds	ビルド
 Builds and answers may use it again.	ビルドと回答が再びこの AI を使えるようになります。
@@ -422,7 +421,6 @@ Not compared yet: {what}	未比較: {what}
 Not installed	未インストール
 Not now	後で
 Nothing allowed yet.	まだ何も許可されていません。
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	まだビルドできません。Claude Code をインストールして一度サインインするか、下で API キーを使って AI を追加してください。
 Nothing found	何も見つかりません
 Craft Anything reads its code and files with every tool it has. For your private use.	Craft Anything が持つすべてのツールで、コードとファイルを読みます。私的利用のためのモードです。
 Nothing inside it is read.	中身は一切読みません。
@@ -853,7 +851,6 @@ Showing {n}. Use the filter to find the rest.	{n} 件を表示中。残りは絞
 ← Back	← 戻る
 ↑↓ to move · Enter to run · Esc to close	↑↓ で移動 · Enter で実行 · Esc で閉じる
 Providers	プロバイダ
-Harnesses	ハーネス
 Nothing of this kind was found.	この種類のものは見つかりませんでした。
 Another model	別のモデル
 Fold a project's plan	プロジェクトのプランを畳む
@@ -981,7 +978,6 @@ Gemini API	Gemini API
 Coding agent	コーディングエージェント
 Server address	サーバーのアドレス
 AI name	AI の名前
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	まだ見つかっていません。API キー、ローカルのモデルサーバー(llama.cpp、LM Studio)、すでにあるエージェントアプリを探します。別のポートや別のコンピュータにあるサーバーは、「カスタムエンドポイント」タブで追加できます。
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	Claude、ChatGPT、OpenRouter のキー、ローカルモデル(llama.cpp、LM Studio)、すでに使っているエージェントは、後から 設定 → AI で追加できます。アドレスで指定するサーバーは「カスタムエンドポイント」タブに追加します。
 Checkpoint	チェックポイント
 Workflow	ワークフロー

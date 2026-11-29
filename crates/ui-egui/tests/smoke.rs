@@ -131,6 +131,79 @@ fn first_run_ai_step_can_add_a_server_by_its_address() {
     assert!(h.query_by_label("We didn't find an AI on this computer yet").is_none());
 }
 
+fn found(name: &str, kind: BackendKind, needs_key: bool) -> craft_anything_ai::Detected {
+    craft_anything_ai::Detected {
+        suggestion: BackendConfig { name: name.into(), kind, model: "fixture".into(), base_url: None, ssh_host: None, enabled: true },
+        reason: "Controlled discovery result".into(),
+        needs_key,
+    }
+}
+
+/// #186: people thought they needed an API key. When a signed-in coding agent is found beside
+/// key-based providers, the first run's AI step opens on the coding agent, says many need no key
+/// (not all: Aider and Codex can run on one), and asks for no key until the person opens the providers' tab themselves.
+#[test]
+fn first_run_offers_a_found_coding_agent_first_and_says_it_needs_no_key() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, false));
+        a.backends.clear();
+        a.state.backend = None;
+        a.detecting = false;
+        a.detected = Some(vec![found("Fixture key provider", BackendKind::Anthropic, true), found("Fixture agent", BackendKind::AgentCli, false)]);
+        a.state.first_run = FirstRunStep::Brain;
+        a
+    });
+    h.run_steps(3);
+    assert_eq!(h.state().state.detect_tab, None, "nothing was clicked: the automatic choice is under test");
+    h.get_by_label("Fixture agent");
+    h.get_by_label("Coding agents (1)");
+    h.get_by_label("Many sign in with your own subscription, so no key is needed.");
+    assert!(h.query_by_label("Fixture key provider").is_none(), "the key-based provider waits on its own tab");
+    assert!(h.query_by_label("Paste your API key (kept in your system keychain)").is_none(), "no key is asked for up front");
+    // The other tab is one click away, and says what it costs.
+    h.get_by_label("Providers (1)").click();
+    h.run_steps(3);
+    h.get_by_label("Fixture key provider");
+    h.get_by_label_contains("billed per use");
+}
+
+/// #186: with nothing found, the first run says a coding agent works without a key before it
+/// mentions keys at all.
+#[test]
+fn first_run_with_nothing_found_explains_the_no_key_path() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, false));
+        a.backends.clear();
+        a.state.backend = None;
+        a.detecting = false;
+        a.detected = Some(Vec::new());
+        a.state.first_run = FirstRunStep::Brain;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("We didn't find an AI on this computer yet");
+    h.get_by_label_contains("then press Look again. Many sign in with your own subscription, so no API key is needed.");
+    h.get_by_label_contains("Nothing can build yet: install a coding agent such as Claude Code, Codex or Gemini CLI");
+}
+
+/// #186: Settings → AI opens what it found on the coding agents, with the same no-key line.
+#[test]
+fn settings_ai_opens_on_found_coding_agents_with_the_no_key_line() {
+    let mut h = harness_sized(egui::vec2(1280.0, 1000.0), || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.backends.clear();
+        a.detecting = false;
+        a.detected = Some(vec![found("Fixture key provider", BackendKind::Openai, true), found("Fixture agent", BackendKind::AgentCli, false)]);
+        a.state.settings_open = true;
+        a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+        a
+    });
+    h.run_steps(4);
+    h.get_by_label("Fixture agent");
+    h.get_by_label("Many sign in with your own subscription, so no key is needed.");
+    assert!(h.query_by_label("Fixture key provider").is_none());
+}
+
 /// A message (such as a server that couldn't be reached) shows on the first run too.
 #[test]
 fn first_run_shows_messages() {
@@ -2062,6 +2135,40 @@ fn workbench_lists_fall_back_gracefully() {
         h.get_by_label(tab).click();
         h.run_steps(2);
     }
+}
+
+/// #547: the console's Raw tab is there only once Settings turns it on, and shows what an agent
+/// was sent and sent back, with a secret in it hidden.
+#[test]
+fn the_raw_tab_shows_only_when_turned_on_and_hides_secrets() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+        demo::fill_workbench(&mut a);
+        a.raw.record_sent("Claude", "What does main do?");
+        a.raw.record(
+            "Claude",
+            &[craft_anything_ai::AgentEvent::ToolStarted {
+                call_id: "c1".into(),
+                tool: "native_function_pseudocode".into(),
+                input: serde_json::json!({"function": "main", "api_key": "plain-value-123"}),
+            }],
+        );
+        a
+    });
+    h.run_steps(4);
+    assert!(h.query_by_label("Raw").is_none(), "no Raw tab until it's turned on");
+    h.state_mut().state.show_raw = true;
+    h.run_steps(2);
+    h.get_by_label("Raw").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("What does main do?").is_some(), "the message sent is shown");
+    assert!(h.query_by_label_contains("native_function_pseudocode").is_some(), "the tool call is shown");
+    assert!(h.query_by_label_contains("plain-value-123").is_none(), "the secret is hidden");
+    // Turning it off again leaves the tab, and the console goes back to the agent.
+    h.state_mut().state.show_raw = false;
+    h.run_steps(2);
+    assert!(h.query_by_label("Raw").is_none());
+    assert_eq!(h.state().state.bottom, craft_anything_ui_egui::state::BottomTab::Agent);
 }
 
 #[test]
@@ -4602,16 +4709,17 @@ fn ai_discovery_controls_have_even_spacing() {
             a
         });
         h.run_steps(4);
+        // Coding agents come first (#186), then providers, then Detect.
+        let harnesses = h.get_by_label(&format!("Coding agents ({count})")).rect();
         let providers = h.get_by_label(&format!("Providers ({count})")).rect();
-        let harnesses = h.get_by_label(&format!("Harnesses ({count})")).rect();
         let custom = h.get_by_label("Custom endpoint").rect();
         let detect = h.get_by_label("Detect").rect();
         assert!(
-            [providers, harnesses, custom].iter().all(|tab| !tab.intersects(detect)),
-            "controls overlap at {width}: {providers:?}, {harnesses:?}, {custom:?}, {detect:?}"
+            [harnesses, providers, custom].iter().all(|tab| !tab.intersects(detect)),
+            "controls overlap at {width}: {harnesses:?}, {providers:?}, {custom:?}, {detect:?}"
         );
         // The tabs are one segmented switch: its segments meet, and Detect follows the whole switch.
-        let seams = [harnesses.left() - providers.right(), custom.left() - harnesses.right()];
+        let seams = [providers.left() - harnesses.right(), custom.left() - providers.right()];
         assert!(seams.iter().all(|gap| gap.abs() <= 0.5), "the switch's segments part at {width}: {seams:?}");
         if detect.top() < custom.bottom() {
             // Detect fits on the switch's row: a visible gap after it, centred on it.
@@ -4622,13 +4730,13 @@ fn ai_discovery_controls_have_even_spacing() {
             // It wraps with them: the next row starts where the tabs do.
             // The switch sits in a tray a few points in from its row.
             assert!(
-                (detect.left() - providers.left()).abs() <= craft_anything_ui_egui::theme::space::XS + 0.5,
-                "Detect wrapped to {detect:?}, tabs start at {providers:?}"
+                (detect.left() - harnesses.left()).abs() <= craft_anything_ui_egui::theme::space::XS + 0.5,
+                "Detect wrapped to {detect:?}, tabs start at {harnesses:?}"
             );
         }
-        h.get_by_label(&format!("Harnesses ({count})")).click();
+        h.get_by_label(&format!("Providers ({count})")).click();
         h.run_steps(2);
-        assert_eq!(h.state().state.detect_tab, Some(craft_anything_ui_egui::detect_tabs::DetectTab::Harnesses));
+        assert_eq!(h.state().state.detect_tab, Some(craft_anything_ui_egui::detect_tabs::DetectTab::Providers));
     }
 }
 
@@ -5337,9 +5445,10 @@ fn the_custom_form_keeps_its_buttons_level_and_its_status_line_put() {
     assert_eq!(add.height(), test.height(), "Add {add:?} vs Test {test:?}");
     assert_eq!(add.top(), test.top());
     // Every control in the form has one left edge and one right edge, and Add ends there too.
+    // The form is drawn after the AI cards, whose billing line can also read "API key".
     let edges = |h: &Harness<'static, CraftApp>| {
         ["Service", "AI name", "Server address", "API key", "Model"].map(|l| {
-            let r = h.get_by_label(l).rect();
+            let r = h.get_all_by_label(l).last().expect("the form field").rect();
             (l, r.left(), r.right())
         })
     };
@@ -5421,6 +5530,9 @@ fn first_run_key_field_lines_up_with_its_card() {
         a.backends.clear();
         a
     });
+    h.run_steps(3);
+    // A coding agent is among what was found, so the list opens on it (#186): open Providers.
+    h.get_by_label_contains("Providers (").click();
     h.run_steps(3);
     let (field, name, connect) = (h.get_by_label("OpenRouter key").rect(), h.get_by_label("OpenRouter").rect(), h.get_by_label("Connect").rect());
     assert!((field.left() - name.left()).abs() < 1.0, "the field {field:?} starts under the name {name:?}");
@@ -5746,4 +5858,88 @@ fn the_project_screen_looks_where_the_sessions_cargo_environment_says() {
     assert!(!opened(CargoEnv::default()).state().facts.program, "nothing names the shared folder");
     let mut h = opened(CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() });
     assert!(wait(&mut h, |a| a.facts.program), "the build the given CARGO_TARGET_DIR holds is found");
+}
+
+/// #57: what a study saved can be browsed by kind without running anything again, by keyboard: the
+/// kinds are buttons that say which one is showing, a record is picked with Enter, and "Ask about
+/// this" puts the keyboard in the agent's box with that record attached to the next message.
+#[test]
+fn saved_findings_are_browsed_and_asked_about_by_keyboard() {
+    use craft_anything_ui_egui::state::Fill;
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+        demo::fill_workbench(&mut a);
+        a.state.rail = RailKind::Saved;
+        a
+    });
+    h.run_steps(4);
+    assert!(wait(&mut h, |a| matches!(a.state.lists.get(&RailKind::Saved), Some(Fill::Value(_)))), "the saved findings were read");
+    h.run_steps(2);
+    // A kind's button reads its name, then how many records it holds.
+    let label = |h: &Harness<'static, CraftApp>, kind: &str| {
+        let Some(Fill::Value(v)) = h.state().state.lists.get(&RailKind::Saved) else { panic!("no saved findings") };
+        let g = v["groups"].as_array().unwrap().iter().find(|g| g["title"] == kind).expect("the kind");
+        format!("{kind} {}", g["count"])
+    };
+    let selected =
+        |h: &Harness<'static, CraftApp>, kind: &str| h.get_by_label(&label(h, kind)).accesskit_node().toggled().map(|t| t == egui::accesskit::Toggled::True);
+    assert_eq!(selected(&h, "Functions"), Some(true), "the first kind shows first");
+    assert_eq!(selected(&h, "Decompiled"), Some(false));
+
+    // Tab from the first kind to Decompiled (Strings, Imports, Call graph come between), then Enter.
+    h.get_by_label(&label(&h, "Functions")).focus();
+    h.run_steps(2);
+    for _ in 0..4 {
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+    }
+    assert!(h.get_by_label(&label(&h, "Decompiled")).is_focused(), "Tab reaches the kinds in order");
+    h.key_press(egui::Key::Enter);
+    assert!(wait(&mut h, |a| a.state.saved_group == craft_anything_engine::tools::evidence_groups::Group::Decompiled
+        && matches!(a.state.lists.get(&RailKind::Saved), Some(Fill::Value(v)) if v["group"] == "decompiled")));
+    h.run_steps(2);
+    assert_eq!(selected(&h, "Decompiled"), Some(true), "the kind showing is reported as on (egui reports a selected state as toggled)");
+    assert_eq!(selected(&h, "Functions"), Some(false));
+    assert!(h.get_by_label(&label(&h, "Decompiled")).is_focused(), "focus stays on the kind after it loads");
+
+    // Past the last kind (Other) is the demo's saved pseudo-C record; Enter shows it.
+    h.key_press(egui::Key::Tab);
+    h.run_steps(1);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    let record = demo::percent_evidence().expect("the demo's pseudo-C record");
+    // The summary also shows in the Pseudo-C view; the row is the one with a selected state.
+    fn rows(h: &Harness<'static, CraftApp>, label: &str) -> Vec<(bool, bool)> {
+        h.query_all_by_label(label).filter_map(|n| n.accesskit_node().toggled().map(|t| (n.is_focused(), t == egui::accesskit::Toggled::True))).collect()
+    }
+    assert_eq!(rows(&h, &record.summary), vec![(true, false)], "Tab reaches the one row for the record, not yet selected");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().state.selected_evidence.as_deref(), Some(record.id.as_str()));
+    assert_eq!(rows(&h, &record.summary), vec![(true, true)], "the picked record is reported as on, and keeps focus");
+
+    // The Inspector offers to ask about it; Enter on it attaches the record and moves the keyboard.
+    h.get_by_label("Ask about this").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    let attached = h.state().state.chat_attachment.clone().expect("the record is attached");
+    assert_eq!(attached.evidence_id, record.id);
+    assert_eq!(attached.operation, "native_function_pseudocode");
+    assert!(h.get_by_label("Ask a question").is_focused(), "the keyboard is in the agent's box");
+    h.get_by_label_contains("Attached:");
+    h.get_by_label("Remove the attachment");
+
+    // Sent, the message shows what it was about; without an AI nothing more is sent anywhere.
+    h.state_mut().state.backend = None;
+    h.get_by_label("Ask a question").type_text("What calls this?");
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.state().state.chat_attachment.is_none(), "an attachment goes with one message");
+    assert!(
+        h.state().state.chat.iter().any(|i| matches!(i, ChatItem::User(t) if t.starts_with("What calls this?") && t.contains("Attached:"))),
+        "the message shows its attachment"
+    );
 }

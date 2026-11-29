@@ -236,7 +236,6 @@ Build with {name} instead	აწყობა {name}-ით, ნაცვლა�
 Build without it	აწყობა მის გარეშე
 Builder's questions:	ამწყობის კითხვები:
 Building	აწყობა მიმდინარეობს
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	ასაწყობად საჭიროა პროგრამირების აგენტი ამ კომპიუტერზე (Claude Code, Codex ან Gemini CLI: დააინსტალირეთ ერთ-ერთი და ერთხელ შედით მასში მის საკუთარ ფანჯარაში) ან AI API გასაღებით. Craft Anything თქვენს ანგარიშს ვერასოდეს ხედავს.
 Building needs a coding agent such as Claude Code, or an AI with an API key.	ასაწყობად საჭიროა პროგრამირების აგენტი, მაგალითად Claude Code, ან AI API გასაღებით.
 Builds	აწყობები
 Builds and answers may use it again.	აწყობებმა და პასუხებმა შეიძლება ის ხელახლა გამოიყენონ.
@@ -762,7 +761,6 @@ Not compared yet: {what}	ჯერ შეუდარებელია: {what}
 Not installed	არ არის დაინსტალირებული
 Not now	ახლა არა
 Nothing allowed yet.	ჯერ არაფერია დაშვებული.
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	ჯერ ვერაფერი აიწყობა: დააინსტალირეთ Claude Code (და ერთხელ შედით მასში) ან ქვემოთ დაამატეთ AI API გასაღებით.
 Nothing found	ვერაფერი მოიძებნა
 Nothing inside it is read.	შიგნით არაფერი იკითხება.
 Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	შიგნით არაფერი იკითხება; Craft Anything მუშაობს იმით, რასაც თქვენ ხედავთ. თქვენი ვერსია საკუთარ გრაფიკას მიიღებს.
@@ -1440,7 +1438,6 @@ Zoom	მასშტაბი
 Apply model options	მოდელის პარამეტრების გამოყენება
 Extended	გაფართოებული
 For example: add a dark mode	მაგალითად: ბნელი რეჟიმის დამატება
-Harnesses	აგენტები
 Model options	მოდელის პარამეტრები
 Providers	მომწოდებლები
 Reasoning	მსჯელობა
@@ -1507,7 +1504,6 @@ Installed: {reply}	დაინსტალირებულია: {reply}
 It lists no models yet.	მოდელები ჯერ არ ჩამოთვლილა.
 Looking for models…	ვეძებთ მოდელებს…
 Name	სახელი
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	ჯერ ვერაფერი მოიძებნა. ვეძებთ API გასაღებებს, მოდელების ლოკალურ სერვერებს (llama.cpp, LM Studio) და აგენტის აპებს, რომლებიც უკვე გაქვთ. სხვა პორტზე ან კომპიუტერზე არსებულის დამატება შეიძლება ჩანართზე „საკუთარი endpoint“.
 OpenAI API	OpenAI API
 OpenRouter	OpenRouter
 Service	სერვისი

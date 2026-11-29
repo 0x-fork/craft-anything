@@ -178,6 +178,12 @@ fn rail(app: &mut CraftApp, ui: &mut Ui) {
         targets_list(app, ui);
         return;
     }
+    if kind == RailKind::Saved {
+        let fill = app.state.lists.remove(&kind).unwrap_or_default();
+        saved_list(app, ui, &fill);
+        app.state.lists.entry(kind).or_insert(fill);
+        return;
+    }
     // Lent out while it's drawn, not copied every frame (a list can hold thousands of rows); a
     // reload started meanwhile (it puts Loading in its place) wins.
     let fill = app.state.lists.remove(&kind).unwrap_or_default();
@@ -264,6 +270,130 @@ fn rail_list(app: &mut CraftApp, ui: &mut Ui, kind: RailKind, fill: &Fill) {
             }
         }
     }
+}
+
+/// What studies already found, read from the saved evidence: one kind at a time (functions,
+/// strings, imports, the call graph, decompiled code), newest first. Nothing runs again to show it.
+fn saved_list(app: &mut CraftApp, ui: &mut Ui, fill: &Fill) {
+    use craft_anything_engine::tools::evidence_groups::Group;
+    let t = Tokens::get(ui.ctx());
+    let v = match fill {
+        Fill::Value(v) => Some(v),
+        _ => None,
+    };
+    // New evidence (a study or the agent saved more): read the list again.
+    if matches!(fill, Fill::Idle) || (!matches!(fill, Fill::Loading) && app.state.saved_seen != Some(app.view.ledger_len) && !app.view_dirty) {
+        app.load_saved();
+    }
+    ui.horizontal(|ui| {
+        panel_title(ui, RailKind::Saved.title(), v.and_then(|v| v.get("total")).and_then(Value::as_u64).map(|n| n as usize));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icons::button(ui, "refresh-cw", theme::ControlSize::Small, false, "Reload").clicked() {
+                app.load_saved();
+            }
+        });
+    });
+    ui.add_space(theme::space::XS);
+    let count = |g: Group| {
+        v.and_then(|v| v.get("groups"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.iter().find(|x| x.get("group").and_then(Value::as_str) == Some(g.id())))
+            .and_then(|x| x.get("count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    // One button per kind: its name, then how many records; the one showing is selected.
+    ui.horizontal_wrapped(|ui| {
+        for g in Group::ALL {
+            let on = app.state.saved_group == g;
+            let text = format!("{} {}", tr(g.title()), count(g));
+            if ui.add(egui::Button::selectable(on, text)).clicked() && !on {
+                app.state.saved_group = g;
+                app.state.rail_filter.clear();
+                app.load_saved();
+            }
+        }
+    });
+    ui.add_space(theme::space::SM);
+    match fill {
+        Fill::Idle | Fill::Loading => {
+            ui.add(crate::widgets::Spinner::new().color(t.accent));
+        }
+        Fill::Blocked(reason, rem) | Fill::Error(reason, rem) => widgets::empty_state(ui, "triangle-alert", reason, rem.as_deref().unwrap_or("")),
+        Fill::Unavailable(reason) => widgets::empty_state(ui, "hammer", "Not available yet", reason),
+        Fill::DeepNeeded => crate::engine_ui::deep_needed(app, ui),
+        Fill::Ready(_) | Fill::Value(_) => {
+            let records: &[Value] = v.and_then(|v| v.get("records")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+            if records.is_empty() {
+                widgets::empty_state(ui, RailKind::Saved.icon(), "No saved findings yet", "What tools find is saved here; nothing runs again to show it.");
+                return;
+            }
+            let mut clicked = None;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for r in records {
+                    let id = r.get("evidence_id").and_then(Value::as_str);
+                    let selected = id.is_some() && app.state.selected_evidence.as_deref() == id;
+                    if saved_row(ui, r, selected) {
+                        clicked = Some(r.clone());
+                    }
+                }
+                let shown = records.len() as u64;
+                let total = v.and_then(|v| v.get("total")).and_then(Value::as_u64).unwrap_or(shown);
+                if total > shown {
+                    ui.label(RichText::new(crate::i18n::trf("… {n} older", &[("n", &(total - shown).to_string())])).color(t.text_faint));
+                }
+            });
+            if let Some(r) = clicked {
+                select_saved(app, r);
+            }
+        }
+    }
+}
+
+/// One saved record: its summary, and the tool and engine that made it.
+fn saved_row(ui: &mut Ui, r: &Value, selected: bool) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let summary = Some(s("summary")).filter(|x| !x.is_empty()).unwrap_or_else(|| s("operation"));
+    let detail = format!("{} · {}", s("operation"), s("engine"));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), egui::Sense::click());
+    if selected {
+        ui.painter().rect_filled(rect, t.radius_sm, t.accent_soft);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &summary));
+    widgets::focus_ring(ui, &resp, rect);
+    let clip = rect.shrink2(Vec2::new(6.0, 0.0));
+    let x = rect.left() + 8.0;
+    let g = ui.painter().layout_no_wrap(truncate(&summary, 120), egui::FontId::proportional(theme::SMALL), t.text);
+    ui.painter().with_clip_rect(clip).galley(egui::pos2(x, rect.top() + 4.0), g, t.text);
+    let g = ui.painter().layout_no_wrap(detail, theme::mono(theme::TINY), t.text_faint);
+    ui.painter().with_clip_rect(clip).galley(egui::pos2(x, rect.top() + 23.0), g, t.text_faint);
+    resp.clicked()
+}
+
+/// Show a saved record in the Result view and the Inspector (with "Ask about this").
+fn select_saved(app: &mut CraftApp, r: Value) {
+    let Some(id) = r.get("evidence_id").and_then(Value::as_str).map(str::to_string) else { return };
+    app.state.selection = Some(r);
+    app.state.right = RightTab::Inspector;
+    app.state.views.remove(&CenterTab::Result);
+    app.state.center = CenterTab::Result;
+    // The Result view shows the newest records from memory; an older one is read by its id.
+    if !app.view.ledger.iter().any(|e| e.id == id) {
+        app.run_tool("core_evidence_show", json!({"evidence_id": id}), Route::View(CenterTab::Result), Consent::NotAsked);
+    }
+    app.state.selected_evidence = Some(id);
+}
+
+/// The saved item a selection stands for, when it is one (a row of the Saved findings list).
+pub fn saved_attachment(sel: &Value) -> Option<crate::state::ChatAttachment> {
+    let s = |k: &str| sel.get(k).and_then(Value::as_str).map(str::to_string);
+    let evidence_id = s("evidence_id")?;
+    let operation = s("operation")?;
+    let label = s("summary").filter(|x| !x.is_empty()).unwrap_or_else(|| operation.clone());
+    Some(crate::state::ChatAttachment { evidence_id, operation, label: truncate(&label, 80), item: None })
 }
 
 fn list_row(ui: &mut Ui, r: &Value, selected: bool, h: f32) -> bool {
@@ -798,7 +928,15 @@ fn inspector(app: &mut CraftApp, ui: &mut Ui) {
                     }
                 });
                 ui.add_space(theme::space::SM);
-                if widgets::secondary(ui, Some("message-square"), "Ask the agent about this").clicked() {
+                if let Some(a) = saved_attachment(&sel) {
+                    // A saved record: the chat carries it, so the AI can read it and look further.
+                    if widgets::secondary(ui, Some("message-square"), "Ask about this").clicked() {
+                        app.state.chat_attachment = Some(a);
+                        app.state.bottom = BottomTab::Agent;
+                        app.state.bottom_open = true;
+                        app.state.focus_composer = true;
+                    }
+                } else if widgets::secondary(ui, Some("message-square"), "Ask the agent about this").clicked() {
                     let what = row_name(&sel).or_else(|| row_address(&sel)).unwrap_or_default();
                     app.state.input = crate::i18n::trf("What does {what} do?", &[("what", &what)]);
                     app.state.bottom = BottomTab::Agent;
@@ -926,14 +1064,19 @@ fn bottom(app: &mut CraftApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let n_jobs = app.jobs.running().filter(|j| j.visible).count();
         let jobs_title = if n_jobs > 0 { crate::i18n::trf("Jobs ({n})", &[("n", &n_jobs.to_string())]) } else { tr("Jobs") };
-        let tabs = [("bot", "Agent"), ("activity", jobs_title.as_str()), ("terminal", "Log")];
-        let sel = match app.state.bottom {
-            BottomTab::Agent => 0,
-            BottomTab::Jobs => 1,
-            BottomTab::Log => 2,
-        };
+        // The Raw tab shows only when Settings turns it on (#547).
+        if !app.state.show_raw && app.state.bottom == BottomTab::Raw {
+            app.state.bottom = BottomTab::Agent;
+        }
+        let mut tabs = vec![("bot", "Agent"), ("activity", jobs_title.as_str()), ("terminal", "Log")];
+        let mut kinds = vec![BottomTab::Agent, BottomTab::Jobs, BottomTab::Log];
+        if app.state.show_raw {
+            tabs.push(("braces", "Raw"));
+            kinds.push(BottomTab::Raw);
+        }
+        let sel = kinds.iter().position(|k| *k == app.state.bottom).unwrap_or(0);
         if let Some(i) = tab_strip(ui, &tabs, sel) {
-            app.state.bottom = [BottomTab::Agent, BottomTab::Jobs, BottomTab::Log].get(i).copied().unwrap_or_default();
+            app.state.bottom = kinds.get(i).copied().unwrap_or_default();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::button(ui, "chevron-down", theme::ControlSize::Small, false, "Hide the console").clicked() {
@@ -948,6 +1091,7 @@ fn bottom(app: &mut CraftApp, ui: &mut Ui) {
         BottomTab::Agent => chat::conversation(app, ui, true),
         BottomTab::Jobs => jobs(app, ui),
         BottomTab::Log => log_view(app, ui),
+        BottomTab::Raw => crate::raw_view::show(app, ui),
     }
 }
 

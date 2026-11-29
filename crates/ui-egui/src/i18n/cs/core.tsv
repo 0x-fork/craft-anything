@@ -200,7 +200,6 @@ Build with {name} instead	Místo toho sestavit pomocí {name}
 Build without it	Sestavit bez něj
 Builder's questions:	Otázky sestavovacího agenta:
 Building	Probíhá sestavení
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	Sestavení vyžaduje programovacího agenta v tomto počítači (Claude Code, Codex nebo Gemini CLI: nainstalujte jej a jednou se přihlaste v jeho vlastním okně), nebo AI s klíčem API. Craft Anything nikdy nemá přístup k vašemu účtu.
 Building needs a coding agent such as Claude Code, or an AI with an API key.	Sestavení vyžaduje programovacího agenta, například Claude Code, nebo AI s klíčem API.
 Builds	Sestavení
 Builds and answers may use it again.	Při sestavování a odpovídání může být znovu použit.
@@ -742,7 +741,6 @@ Not compared yet: {what}	Zatím neporovnáno: {what}
 Not installed	Nenainstalováno
 Not now	Teď ne
 Nothing allowed yet.	Zatím není nic povoleno.
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	Zatím nelze sestavovat: nainstalujte Claude Code (a jednou se v něm přihlaste), nebo níže přidejte AI s klíčem API.
 Nothing found	Nic nenalezeno
 Nothing inside it is read.	Nic uvnitř se nečte.
 Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	Nic uvnitř se nečte; Craft Anything vychází z toho, co vidíte. Vaše verze dostane vlastní grafiku.
@@ -1418,7 +1416,6 @@ Showing {n}. Use the filter to find the rest.	Zobrazeno: {n}. Zbývající najde
 ← Back	← Zpět
 ↑↓ to move · Enter to run · Esc to close	↑↓ pro pohyb · Enter pro spuštění · Esc pro zavření
 Providers	Poskytovatelé
-Harnesses	Agenti
 Nothing of this kind was found.	Nic takového nebylo nalezeno.
 Another model	Jiný model
 Fold a project's plan	Sbalit plán projektu
@@ -1521,7 +1518,6 @@ OpenAI API	API OpenAI
 OpenRouter	OpenRouter
 Gemini API	API Gemini
 Coding agent	Programovací agent
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Zatím nic nenalezeno. Hledáme klíče API, místní servery modelů (llama.cpp, LM Studio) a aplikace agentů, které už máte. Server na jiném portu nebo jiném počítači můžete přidat na kartě Vlastní koncový bod.
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	Klíč Claude, ChatGPT nebo OpenRouter, místní model (llama.cpp, LM Studio) či agenta, kterého již používáte, můžete později přidat v Nastavení → AI. Server podle adresy patří na kartu Vlastní koncový bod.
 Checkpoint	Checkpoint
 Workflow	Workflow
