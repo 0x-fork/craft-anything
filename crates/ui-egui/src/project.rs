@@ -1103,7 +1103,9 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             // it already is (#1107). A website keeps what's open: it isn't looked inside like this,
             // and nor is anything in Clean room.
             match &ws.manifest.target {
-                TargetRef::Local { path } if app.settings.deep_mode && app.view.active_target().is_none_or(|t| t.path != *path) => app.open_path(path.clone()),
+                TargetRef::Local { path } if app.settings.deep_mode && app.view.active_target().is_none_or(|t| t.path != *path) => {
+                    app.open_path_with(path.clone(), false);
+                }
                 _ => app.ensure_rail_loaded(),
             }
         }

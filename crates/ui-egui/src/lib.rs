@@ -1351,12 +1351,20 @@ impl CraftApp {
 
     /// Open a file or folder as the active target.
     pub fn open_path(&mut self, path: PathBuf) {
+        self.open_path_with(path, true);
+    }
+
+    /// As [`CraftApp::open_path`], letting the caller choose whether to detach any attached build
+    /// workspace's `investigation.cany` before opening the target (#2341).
+    pub(crate) fn open_path_with(&mut self, path: PathBuf, detach_workspace: bool) {
         let path = if path.is_absolute() { path } else { std::env::current_dir().map(|d| d.join(&path)).unwrap_or(path) };
         let engine = self.engine.clone();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         self.toast(i18n::trf("Opening {name}…", &[("name", &name)]), false);
         self.jobs.spawn(i18n::trf("Open {name}", &[("name", &name)]), true, move |j| {
-            engine.session().detach_workspace_investigation();
+            if detach_workspace {
+                engine.session().detach_workspace_investigation();
+            }
             let params = json!({"path": path.to_string_lossy()});
             let result = engine.call("core_target_open", params, CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone())).map(|o| match o {
                 ToolOutput::Value(v) => v,
@@ -3015,6 +3023,39 @@ mod backend_snapshot_tests {
             drain_jobs(&mut app, &follow_up);
         }
 
+        // 1b. Opening a build project's own target in the workbench (`open_path_with(..., false)`)
+        //     keeps project A attached on the open worker (verified before `handle_done` can
+        //     trigger Beginner `first_look`).
+        attach();
+        let chat_before = app.chat_jobs.len();
+        app.open_path_with(file_b.clone(), false);
+        let wb_open_job = app.jobs.list.last().expect("open_path_with spawned a job").id;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut wb_opened = None;
+        while wb_opened.is_none() && std::time::Instant::now() < deadline {
+            for f in app.jobs.poll() {
+                if f.job == wb_open_job {
+                    wb_opened = Some(f);
+                } else {
+                    app.handle_done(f);
+                }
+            }
+            if wb_opened.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let wb_opened = wb_opened.expect("open_path_with job finished");
+        assert_eq!(
+            engine.session().project.as_ref().map(|p| p.root.clone()),
+            Some(inv_a.clone()),
+            "open_path_with(..., false) keeps build workspace A attached for Open in the workbench"
+        );
+        app.handle_done(wb_opened);
+        let follow_up: Vec<u64> = app.chat_jobs[chat_before..].to_vec();
+        if !follow_up.is_empty() {
+            drain_jobs(&mut app, &follow_up);
+        }
+
         // 2. `run_tool("web_site_open", ..., Route::Chat)` detaches build workspace A.
         attach();
         app.run_tool("web_site_open", json!({"url": "not-a-valid-url"}), Route::Chat { intro: String::new(), cta: false }, Consent::NotAsked);
@@ -3023,19 +3064,22 @@ mod backend_snapshot_tests {
         assert!(engine.session().project.is_none(), "web_site_open chat entry detached build workspace A");
 
         // 3. With no AI backend configured, `send()` falls back to `first_look` (`Route::Chat` ->
-        //    `core_target_triage`), which must detach build workspace A before running so A's
-        //    journal does not record `core_target_triage`.
+        //    `core_target_triage`), which must detach build workspace A (and close A's target)
+        //    before running so A's journal does not record `core_target_triage`.
         app.state.backend = None;
         app.conversation = None;
-        app.refresh_view();
-        assert!(app.view.active.is_some(), "opened target from step 1 is active");
         attach();
+        engine.session().add_target(craft_anything_engine::Target::from_bytes(file_b.clone(), "other.bin".into(), b"unrelated target B".to_vec()));
+        app.mark_dirty();
+        app.refresh_view();
+        assert!(app.view.active.is_some(), "attached build target is active before send()");
         let chat_before = app.chat_jobs.len();
         app.send("What is inside this file?", true);
         let first_look_jobs: Vec<u64> = app.chat_jobs[chat_before..].to_vec();
         assert!(!first_look_jobs.is_empty(), "send() without an AI backend spawned a first_look chat job");
         drain_jobs(&mut app, &first_look_jobs);
         assert!(engine.session().project.is_none(), "no-AI first_look chat detached build workspace A");
+        assert!(engine.session().active_id().is_none(), "detaching A also cleared A's target");
         let journal = journal_of_a();
         assert!(!journal.contains("core_target_triage"), "no-AI first_look must not leak core_target_triage into A's journal: {journal}");
 
