@@ -1796,11 +1796,12 @@ impl<'a> D<'a> {
                     self.push(n)
                 }
                 b'y' => {
-                    // Numbered like `q`: `Qy_` is the second generic parameter, `Qy0_` the third.
-                    let i = self.index()?.checked_add(1).ok_or("overflow")?;
+                    // Numbered like `q`, and the generic-parameter index can itself be a `d depth
+                    // index` pair (a nested generic parameter), not just a simple index.
+                    let (depth, i) = self.generic_param_index()?;
                     let name = self.pop_name()?;
                     self.note_param(i);
-                    let n = N::Member { base: Box::new(N::Param(0, i)), name };
+                    let n = N::Member { base: Box::new(N::Param(depth, i)), name };
                     self.add_sub(&n)?;
                     self.push(n)
                 }
