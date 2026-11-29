@@ -132,6 +132,10 @@ fn withdraw_request(path: &Path, request: &std::fs::File) -> Result<(), ToolErro
 }
 
 fn read_answer(path: &Path) -> Result<Option<Answer>, ToolError> {
+    read_answer_using(path, |path| craft_anything_platform::fs::read_file_capped(path, MAX_ANSWER_BYTES))
+}
+
+fn read_answer_using(path: &Path, read: impl FnOnce(&Path) -> Result<Vec<u8>, ToolError>) -> Result<Option<Answer>, ToolError> {
     let unreadable = |mut error: ToolError| {
         // The entry exists even when its link target disappeared. NotFound is reserved for
         // withdrawal at the submission boundary, so callers must not swallow this failure.
@@ -149,7 +153,14 @@ fn read_answer(path: &Path) -> Result<Option<Answer>, ToolError> {
     if metadata.is_dir() {
         return Ok(None);
     }
-    let bytes = craft_anything_platform::fs::read_file_capped(path, MAX_ANSWER_BYTES).map_err(unreadable)?;
+    let bytes = match read(path) {
+        Ok(bytes) => bytes,
+        // A waiter may remove an answer between its metadata check and this bounded read.
+        // Only a vanished entry is absence; a dangling link or other read failure stays an
+        // error. The caller can then recheck the receipt confirmed before consumption.
+        Err(error) if error.code == ErrorCode::NotFound && !request_entry_exists(path)? => return Ok(None),
+        Err(error) => return Err(unreadable(error)),
+    };
     Ok(serde_json::from_slice(&bytes).ok())
 }
 
@@ -241,8 +252,12 @@ impl Inbox {
 
     /// Return durable publication evidence, including a receipt retained after consumption.
     fn published(&self, id: &str) -> Result<Option<(String, Option<String>)>, ToolError> {
+        self.published_using(id, read_answer)
+    }
+
+    fn published_using(&self, id: &str, read: impl FnOnce(&Path) -> Result<Option<Answer>, ToolError>) -> Result<Option<(String, Option<String>)>, ToolError> {
         let receipt = delivery::read(&self.dir, id)?;
-        if let Some(answer) = read_answer(&self.path(id, "answer")?)? {
+        if let Some(answer) = read(&self.path(id, "answer")?)? {
             let hash = delivery::answer_hash(&answer)?;
             if receipt.as_ref().is_some_and(|receipt| receipt.answer_sha256 != hash) {
                 return Err(ToolError::new(ErrorCode::GarbledOutput, "The saved answer doesn't match its delivery record.")
@@ -250,6 +265,9 @@ impl Inbox {
             }
             return Ok(Some((hash, receipt.map(|receipt| receipt.submission))));
         }
+        // The waiter confirms before removing the answer. Observe that receipt after the
+        // absent answer, rather than projecting an earlier staged snapshot as undelivered.
+        let receipt = delivery::read(&self.dir, id)?;
         Ok(receipt.filter(|receipt| receipt.state == delivery::State::Delivered).map(|receipt| (receipt.answer_sha256, Some(receipt.submission))))
     }
 
@@ -276,7 +294,7 @@ impl Inbox {
     /// submission must use `answer_with`, so this path cannot bypass its persistence step.
     pub fn answer(&self, id: &str, answer: &Answer) -> Result<(), ToolError> {
         let bytes = encode_answer(answer)?;
-        self.answer_inner(id, answer, &bytes, None, |_, _| Ok(()))
+        self.answer_inner(id, answer, &bytes, None, |_, _| Ok(()), |path| craft_anything_platform::fs::open_lock_file(path, false))
     }
 
     /// Persist a project reply before publishing it to the waiting agent.
@@ -297,7 +315,14 @@ impl Inbox {
         let bytes = encode_answer(answer)?;
         let receipt = delivery::Receipt::new(id, answer, shown)?;
         let submission = receipt.submission.clone();
-        self.answer_inner(id, answer, &bytes, Some(&receipt), |request, _| persist(request, &submission))?;
+        self.answer_inner(
+            id,
+            answer,
+            &bytes,
+            Some(&receipt),
+            |request, _| persist(request, &submission),
+            |path| craft_anything_platform::fs::open_lock_file(path, false),
+        )?;
         Ok(submission)
     }
 
@@ -308,18 +333,22 @@ impl Inbox {
         answer_bytes: &[u8],
         receipt: Option<&delivery::Receipt>,
         persist: impl FnOnce(&Request, Option<&delivery::Receipt>) -> Result<(), ToolError>,
+        open_request: impl FnOnce(&Path) -> Result<std::fs::File, ToolError>,
     ) -> Result<(), ToolError> {
         if self.already_published(id, answer, receipt)? {
             return delivery::sync_directory(&self.dir);
         }
         let request_path = self.path(id, "request")?;
         let answer_path = self.path(id, "answer")?;
-        let metadata = std::fs::symlink_metadata(&request_path)
-            .map_err(|error| if error.kind() == std::io::ErrorKind::NotFound { no_longer_waiting() } else { ToolError::io(request_path.display(), error) })?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(ToolError::new(ErrorCode::FileError, "This question isn't a regular request file."));
-        }
-        let mut request_file = craft_anything_platform::fs::open_lock_file(&request_path, false)?;
+        let mut request_file = match open_request(&request_path) {
+            Ok(file) => file,
+            // The waiter can confirm and remove the request after the publication check.
+            // Recheck its receipt for either a missing metadata entry or a raced file open.
+            Err(error) if error.code == ErrorCode::NotFound && !request_entry_exists(&request_path)? => {
+                return if self.already_published(id, answer, receipt)? { delivery::sync_directory(&self.dir) } else { Err(no_longer_waiting()) };
+            }
+            Err(error) => return Err(error),
+        };
         let started = Instant::now();
         loop {
             match request_file.try_lock() {

@@ -189,6 +189,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("resume", "part of follow_up"), ("resume_with_notes", "part of follow_up and poll_run; carries saved waiting-note identities"),
     ("read_conversation", "requests an existing project's display snapshot without changing its conversation"),
     ("read_conversation_from", "dispatches receipt projection for an existing conversation snapshot"),
+    ("remember_queued_user", "keeps the waiting request visible until its run adopts it"),
     ("poll_run", "polling"), ("launch", "part of start_run: RunSet::start, the queue rebuild_start uses too"),
     ("thumb_ready", "a job's result"), ("thumb", "drawing"), ("refresh_side_panel", "a view tally"),
     ("previews", "drawing"), ("preview", "drawing"), ("preview_ready", "a job's result"),

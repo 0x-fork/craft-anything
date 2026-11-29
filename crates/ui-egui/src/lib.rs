@@ -1170,9 +1170,10 @@ impl CraftApp {
             ("project_build_finish", Ok(v)) => {
                 if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
                     let _ = ws.reload();
-                    // What the tool added to the saved conversation.
-                    let text = craft_anything_engine::tools::project_tools::CALLED_DONE.to_string();
-                    self.state.feed.push(craft_anything_engine::feed::FeedItem::Step { step: craft_anything_engine::workspace::Step::Done, text });
+                    // The tool saved the completion. Replace any older read so this row is
+                    // shown once whether that worker saw the save before or after it finished.
+                    let ws = ws.clone();
+                    self.read_conversation(&ws);
                 }
                 self.toast(tr("Called done. A new message carries on from here."), false);
             }

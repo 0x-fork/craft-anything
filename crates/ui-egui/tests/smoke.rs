@@ -3093,8 +3093,7 @@ fn builds_past_the_limit_wait_their_turn_on_screen() {
     assert!(h.query_by_label("Waiting for another build to finish: this one starts next.").is_none());
     h.state_mut().pause();
     assert!(runs.finish(&b.root));
-    h.run_steps(2);
-    assert!(!h.state().busy());
+    assert!(wait(&mut h, |app| !app.busy()), "the run and Beta's conversation read have finished");
 }
 
 #[test]
@@ -3494,7 +3493,12 @@ fn a_build_that_stopped_part_way_offers_to_continue() {
     assert!(h.query_all_by_label("Paused").count() >= 1);
     // #210: "enough now". It's kept as it is and stops offering to carry on.
     h.get_by_label("It's done").click();
-    assert!(wait(&mut h, |app| app.workspace.as_ref().is_some_and(|w| w.manifest.status == Status::Ready)), "called done");
+    assert!(
+        wait(&mut h, |app| app.workspace.as_ref().is_some_and(|w| w.manifest.status == Status::Ready)
+            && app.state.feed.iter().any(|item| matches!(item, craft_anything_ui_egui::state::FeedItem::Step { text, .. }
+            if text == craft_anything_engine::tools::project_tools::CALLED_DONE))),
+        "called done and its saved conversation is loaded"
+    );
     h.run_steps(3);
     assert_eq!(Workspace::open(&paused.root).unwrap().manifest.status, Status::Ready);
     assert!(h.query_by_label("Continue").is_none(), "nothing left to carry on");

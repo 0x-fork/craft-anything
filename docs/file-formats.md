@@ -111,13 +111,15 @@ remains answerable. Version 5 and earlier rows have no identity and keep their l
 Projection notices are not written back into the conversation. UI reply writes also run on a
 worker; a failed submission keeps the typed draft.
 
-Every feed save holds the permanent owner-only regular `<project>/feed.lock`, rereads the
+Every feed save holds the permanent owner-only regular `<project>/inbox/feed.lock`, rereads the
 latest feed, and keeps receipt-bound replies saved by other request writers. Lock ordering is
 request then feed; saving never takes a request lock. Competing submitters or feed writers
-report a busy error after two seconds. Lock acquisition creates no project directories and
-does not remove the lock file. The name is registered as a Craft Anything record: a picked
-folder cannot already contain it, copies exclude it, and ordinary deletion removes it with
-the other records. Stable lock identity is guaranteed during normal feed operations only;
+report a busy error after two seconds. An absent inbox is created only under an existing
+project root, without creating ancestors; a linked or non-directory inbox is refused. Saving
+does not remove the lock file. The inbox was already reserved by older project versions:
+copies exclude it, and ordinary deletion removes it with the other records. A root-level
+`feed.lock` remains the person's app content, including during copying and deletion. Stable
+lock identity is guaranteed during normal feed operations only;
 coordinating concurrent project deletion, recreation and copying with these identities remains
 the separate project-lifecycle change.
 

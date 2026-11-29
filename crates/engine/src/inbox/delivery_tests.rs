@@ -77,7 +77,7 @@ fn withdrawal_keeps_undelivered_words_without_an_answerable_old_card() {
 fn a_busy_feed_reports_failure_before_answer_publication() {
     let (_dir, ws, inbox) = workspace();
     let id = question(&inbox, "Which colour?");
-    let held = craft_anything_platform::fs::open_lock_file(&ws.root.join("feed.lock"), true).unwrap();
+    let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(feed::FEED_LOCK), true).unwrap();
     held.try_lock().unwrap();
     assert_eq!(inbox.answer_recorded(&ws, &id, &reply("Blue"), "Blue").unwrap_err().code, ErrorCode::TimedOut);
     assert!(!inbox.path(&id, "answer").unwrap().exists());
@@ -103,6 +103,79 @@ fn identical_retries_after_publication_and_consumption_do_not_persist_twice() {
         let other = Answer { always: false, ..answer.clone() };
         assert_eq!(inbox.answer_with(&id, &other, "Allowed", |_, _| panic!("different payload persisted")).unwrap_err().code, ErrorCode::NotFound);
     }
+}
+
+#[test]
+fn consumption_between_the_publication_check_and_request_open_keeps_exact_retries_idempotent() {
+    for same_reply in [true, false] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Which colour?");
+        let answer = reply("Blue");
+        let attempted = if same_reply { answer.clone() } else { reply("Red") };
+        let shown = attempted.as_text();
+        let receipt = delivery::Receipt::new(&id, &attempted, &shown).unwrap();
+        let result = inbox.answer_inner(
+            &id,
+            &attempted,
+            &encode_answer(&attempted).unwrap(),
+            Some(&receipt),
+            |_, _| panic!("a reply consumed during the retry must not persist again"),
+            |path| {
+                // The initial publication check already found no answer. Complete a real
+                // writer and waiter before the retry's safe request open can find the entry.
+                inbox.answer_recorded(&ws, &id, &answer, "Blue").unwrap();
+                assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(answer.clone()));
+                assert!(!path.exists());
+                craft_anything_platform::fs::open_lock_file(path, false)
+            },
+        );
+        if same_reply {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().code, ErrorCode::NotFound, "changed replies remain refused after consumption");
+        }
+        assert_eq!(saved_answer(&feed::for_display(&ws), &id).unwrap().0, "Blue");
+    }
+}
+
+#[test]
+fn consuming_an_answer_between_metadata_and_read_does_not_leave_a_false_read_error() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which colour?");
+    let answer = reply("Blue");
+    let submission = inbox.answer_recorded(&ws, &id, &answer, "Blue").unwrap();
+    let answer_path = inbox.path(&id, "answer").unwrap();
+    let read = read_answer_using(&answer_path, |path| {
+        assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(answer.clone()));
+        craft_anything_platform::fs::read_file_capped(path, MAX_ANSWER_BYTES)
+    });
+    assert_eq!(read.unwrap(), None, "a genuinely consumed file is absent, not an unreadable retained answer");
+    assert_eq!(inbox.answer_with(&id, &answer, "Blue", |_, _| panic!("the delivered reply persisted again")).unwrap(), submission);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(ws.root.join("missing-target"), &answer_path).unwrap();
+        assert_eq!(read_answer(&answer_path).unwrap_err().code, ErrorCode::FileError, "an existing dangling link is still a read failure");
+        assert!(std::fs::symlink_metadata(&answer_path).unwrap().file_type().is_symlink());
+    }
+}
+
+#[test]
+fn publication_reads_the_confirmed_receipt_after_an_answer_is_consumed() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which colour?");
+    let answer = reply("Blue");
+    let submission = inbox.answer_recorded(&ws, &id, &answer, "Blue").unwrap();
+    let published = inbox
+        .published_using(&id, |path| {
+            // `published` has read the staged receipt. The actual waiter now confirms it
+            // and removes the answer before this reader can inspect publication evidence.
+            assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(answer.clone()));
+            read_answer(path)
+        })
+        .unwrap();
+    assert_eq!(published, Some((delivery::answer_hash(&answer).unwrap(), Some(submission.clone()))), "consumption must not undo delivery evidence");
+    assert_eq!(saved_answer(&feed::for_display(&ws), &id), Some(("Blue".into(), Some(submission))));
 }
 
 #[test]
@@ -204,7 +277,7 @@ fn separate_requests_keep_both_replies_when_their_writers_loaded_the_same_feed()
     assert_eq!(saved_answer(&displayed, &second).unwrap().0, "Circle");
     assert_eq!(inbox.try_wait(&first, Duration::ZERO, &|| false).unwrap(), Some(reply("Blue")));
     assert_eq!(inbox.try_wait(&second, Duration::ZERO, &|| false).unwrap(), Some(reply("Circle")));
-    assert!(std::fs::metadata(ws.root.join("feed.lock")).unwrap().is_file(), "saving keeps the lock identity in place");
+    assert!(std::fs::metadata(ws.root.join(feed::FEED_LOCK)).unwrap().is_file(), "saving keeps the lock identity in place");
 }
 
 #[test]

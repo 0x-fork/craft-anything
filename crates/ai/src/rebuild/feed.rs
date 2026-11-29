@@ -71,7 +71,13 @@ pub fn apply(feed: &mut Vec<FeedItem>, e: &RunEvent) {
             end_stream(feed);
             feed.push(FeedItem::User(UserItem::new(shown.clone(), pictures.clone())));
         }
-        RunEvent::Ask(r) => feed.push(FeedItem::Ask { request: r.clone(), answer: None, submission: None }),
+        RunEvent::Ask(r) => {
+            // An answer worker may have persisted this request before the relay emits it.
+            // Keep that row's answer and delivery identity instead of reviving the question.
+            if !feed.iter().any(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == r.id)) {
+                feed.push(FeedItem::Ask { request: r.clone(), answer: None, submission: None });
+            }
+        }
         RunEvent::Checked(c) => feed.push(FeedItem::Check(c.clone())),
         RunEvent::Preview(_) => {}
         RunEvent::Finished { ok, message, paused } => {
@@ -191,6 +197,38 @@ impl FeedLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_ask_keeps_the_saved_reply_without_an_unanswered_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep my reply", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let mut log = FeedLog::open(&ws);
+        let id = inbox.post(craft_anything_engine::inbox::RequestKind::Question, "Which colour?", "", vec![], true, None).unwrap();
+        let relayed = inbox.pending().into_iter().find(|request| request.id == id).unwrap();
+        let submission = inbox
+            .answer_with(&id, &Answer { text: Some("Blue".into()), ..Default::default() }, "Blue", |request, submission| {
+                log.persist_submission(request, "Blue", submission)
+            })
+            .unwrap();
+
+        log.record(&RunEvent::Ask(relayed));
+        let rows: Vec<_> = log.items().iter().filter(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == id)).collect();
+        assert_eq!(rows.len(), 1, "a delayed relay must not revive an already answered request");
+        assert!(matches!(rows[0], FeedItem::Ask { answer: Some(shown), submission: Some(saved), .. } if shown == "Blue" && saved == &submission));
+        let mut displayed = log.items().to_vec();
+        project_deliveries(&ws.root, &mut displayed);
+        assert!(!displayed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id)));
+
+        let next = inbox.post(craft_anything_engine::inbox::RequestKind::Question, "Which shape?", "", vec![], true, None).unwrap();
+        let relayed = inbox.pending().into_iter().find(|request| request.id == next).unwrap();
+        log.record(&RunEvent::Ask(relayed.clone()));
+        log.record(&RunEvent::Ask(relayed));
+        assert_eq!(
+            log.items().iter().filter(|item| matches!(item, FeedItem::Ask { request, answer: None, submission: None } if request.id == next)).count(),
+            1
+        );
+    }
 
     #[test]
     fn a_failed_live_reply_save_does_not_become_an_in_memory_submission() {
