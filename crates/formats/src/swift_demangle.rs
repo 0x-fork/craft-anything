@@ -178,6 +178,8 @@ enum N {
         ty: Box<N>,
         proto: Box<N>,
         module: Box<N>,
+        constraints: Vec<String>,
+        list_params: bool,
     },
     Global {
         prefix: String,
@@ -982,6 +984,11 @@ impl<'a> D<'a> {
     }
 
     fn conformance(&mut self) -> R<N> {
+        let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
+        let (constraints, list_params) = match sig {
+            Some(N::Sig { reqs, list_params, .. }) => (reqs, list_params),
+            _ => (Vec::new(), false),
+        };
         let module = self.pop_context()?;
         let proto = match self.pop()? {
             n @ N::Nominal { kind: 'P', .. } => n,
@@ -992,7 +999,7 @@ impl<'a> D<'a> {
             _ => return Err("expected a protocol".into()),
         };
         let ty = self.pop_type()?;
-        Ok(N::Conformance { ty: Box::new(ty), proto: Box::new(proto), module: Box::new(module) })
+        Ok(N::Conformance { ty: Box::new(ty), proto: Box::new(proto), module: Box::new(module), constraints, list_params })
     }
 
     fn global(&mut self, prefix: &str) -> R<()> {
@@ -1064,9 +1071,11 @@ impl<'a> D<'a> {
     /// protocol (a protocol type, or a name inside a module or a type), then a whole type. Unlike
     /// `conformance`, a type, a member or a global is not accepted as the module.
     fn witness_conformance(&mut self) -> R<N> {
-        if matches!(self.stack.last(), Some(N::Sig { .. })) {
-            return Err("a conformance with generic requirements is not supported".into());
-        }
+        let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
+        let (constraints, list_params) = match sig {
+            Some(N::Sig { reqs, list_params, .. }) => (reqs, list_params),
+            _ => (Vec::new(), false),
+        };
         let module = self.witness_module()?;
         let proto = match self.pop()? {
             n @ N::Nominal { kind: 'P', .. } => n,
@@ -1081,7 +1090,7 @@ impl<'a> D<'a> {
             _ => return Err("expected a protocol".into()),
         };
         let ty = self.witness_type()?;
-        Ok(N::Conformance { ty: Box::new(ty), proto: Box::new(proto), module: Box::new(module) })
+        Ok(N::Conformance { ty: Box::new(ty), proto: Box::new(proto), module: Box::new(module), constraints, list_params })
     }
 
     /// `Wl` and `WL`: a type and the conformance it is used with. `what` is the thing the symbol
@@ -1673,7 +1682,13 @@ impl<'a> D<'a> {
                         };
                         // The conforming type is any whole type beneath.
                         let ty = self.pop_type()?;
-                        let conf = N::Conformance { ty: Box::new(ty), proto: Box::new(proto_node), module: Box::new(module) };
+                        let conf = N::Conformance {
+                            ty: Box::new(ty),
+                            proto: Box::new(proto_node),
+                            module: Box::new(module),
+                            constraints: Vec::new(),
+                            list_params: false,
+                        };
                         self.push(conf)
                     }
                     b'P' | b'p' => self.push(N::HpRef),
@@ -2637,7 +2652,9 @@ fn weight(n: &N, depth: usize) -> usize {
         N::Existential(v) => v.iter().fold(0usize, |a, x| a.saturating_add(weight(x, d))),
         N::Generic { sig, ty } => weight(sig, d).saturating_add(weight(ty, d)),
         N::Entity { ctx, ty, .. } => weight(ctx, d).saturating_add(ty.as_ref().map_or(0, |t| weight(t, d))),
-        N::Conformance { ty, proto, module } => weight(ty, d).saturating_add(weight(proto, d)).saturating_add(weight(module, d)),
+        N::Conformance { ty, proto, module, constraints, list_params: _ } => {
+            weight(ty, d).saturating_add(weight(proto, d)).saturating_add(weight(module, d)).saturating_add(constraints.iter().map(|c| c.len()).sum::<usize>())
+        }
         N::Global { inner, prefix, suffix } => weight(inner, d).saturating_add(prefix.len()).saturating_add(suffix.len()),
         N::Builtin(t) => t.len(),
         _ => 0,
@@ -2911,7 +2928,22 @@ fn render(n: &N, depth: usize) -> String {
         N::EmptyList | N::FirstMarker | N::HpRef | N::Throws | N::Async | N::FnMarker(_) => String::new(),
         N::Requirement(r) => r.clone(),
         N::Sig { .. } => sig_text(n, 0),
-        N::Conformance { ty, proto, module } => format!("{} : {} in {}", render(ty, d), path(proto, d), path(module, d)),
+        N::Conformance { ty, proto, module, constraints, list_params } => {
+            let base = format!("{} : {} in {}", render(ty, d), path(proto, d), path(module, d));
+            if constraints.is_empty() {
+                base
+            } else if *list_params {
+                let mp = max_param(ty, d + 1);
+                let params: Vec<String> = (0..=mp.min(1023)).map(|i| param_name(0, i)).collect();
+                if params.is_empty() {
+                    format!("< where {}> {}", constraints.join(", "), base)
+                } else {
+                    format!("<{} where {}> {}", params.join(", "), constraints.join(", "), base)
+                }
+            } else {
+                format!("< where {}> {}", constraints.join(", "), base)
+            }
+        }
         N::Global { prefix, inner, suffix } => {
             let inner = render(inner, d);
             let mut s = if inner.is_empty() { prefix.clone() } else { format!("{prefix} {inner}") };
