@@ -363,19 +363,22 @@ pub fn java_home(launcher: Option<&Path>, java_home: Option<&Path>, store: &Path
     java_home.filter(|p| p.is_dir()).map(Path::to_path_buf).or_else(|| managed_java(store, floor))
 }
 
-/// The managed Java with the highest major version that is at least `min`: the guided install
+/// The managed Java with the highest version that is at least `min`: the guided install
 /// unpacks one, and an older one beside it (left by an earlier Ghidra) must never be picked
-/// over it — 12.2 on Java 21 fails hours after it starts, or before it does.
+/// over it — 12.2 on Java 21 fails hours after it starts, or before it does. Two on the same
+/// major compare by the version in their `release` files, not by their folder names (macOS
+/// keeps the home under `Contents/Home`, which names no version), so the newer patch wins.
 fn managed_java(store: &Path, min: u32) -> Option<PathBuf> {
     let jdk = store.join(JAVA_FOLDER);
-    let mut homes: Vec<(u32, PathBuf)> =
-        std::fs::read_dir(&jdk).ok()?.flatten().map(|e| e.path()).filter_map(|d| java::home_in(&d)).filter_map(|h| java::major(&h).map(|m| (m, h))).collect();
-    homes.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| {
-            version_parse(&a.1.file_name().unwrap_or_default().to_string_lossy()).cmp(&version_parse(&b.1.file_name().unwrap_or_default().to_string_lossy()))
-        })
-    });
-    homes.into_iter().find(|(m, _)| *m >= min).map(|(_, h)| h)
+    let mut homes: Vec<(u32, Option<Version>, PathBuf)> = std::fs::read_dir(&jdk)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter_map(|d| java::home_in(&d))
+        .filter_map(|h| java::major(&h).map(|m| (m, java::version(&h), h)))
+        .collect();
+    homes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    homes.into_iter().find(|(m, _, _)| *m >= min).map(|(_, _, h)| h)
 }
 
 /// Download, check and unpack Java (unless one new enough is already managed) and Ghidra (unless
@@ -1112,6 +1115,20 @@ mod tests {
         let exe = if cfg!(windows) { "java.exe" } else { "java" };
         assert!(store.path().join("jdk").join("jdk-21.0.12.1+1").join("bin").join(exe).is_file());
         let _ = twenty_five;
+    }
+
+    /// Two managed JDKs on the same major compare by the version in their `release` files, not
+    /// by their folder names (macOS keeps the home under `Contents/Home`, which names no
+    /// version): the newer patch wins (#2526).
+    #[test]
+    fn the_newest_patch_of_a_major_is_picked() {
+        let store = tempfile::tempdir().unwrap();
+        let older = jdk(&store.path().join("jdk").join("jdk-25.0.1+1"), "25.0.1");
+        assert_eq!(managed_java(store.path(), 25), Some(older));
+        let newer = jdk(&store.path().join("jdk").join("jdk-25.0.5.1+2"), "25.0.5");
+        assert_eq!(managed_java(store.path(), 25), Some(newer), "the newer patch of Java 25 wins");
+        let mac = jdk(&store.path().join("jdk").join("jdk-25.0.9").join("Contents").join("Home"), "25.0.9");
+        assert_eq!(managed_java(store.path(), 25), Some(mac), "a home under Contents/Home names no version");
     }
 
     /// A kept 12.1.4 falls back to the managed Java it needs, not the one 12.2 wants: with only a
