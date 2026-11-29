@@ -182,7 +182,12 @@ fn main() -> eframe::Result {
     // On macOS a window icon replaces the Dock icon, and the bundle's own icon is the one padded to
     // Apple's icon grid (the full tile looked bigger than other apps', #102). An empty icon keeps
     // the bundle's; no icon at all would bring eframe's own.
-    let icon = if cfg!(target_os = "macos") { None } else { eframe::icon_data::from_png_bytes(craft_anything_ui_egui::APP_ICON_PNG).ok() };
+    let icon_bytes: &[u8] = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 {
+        include_bytes!("../../../assets/app-icon/craft-anything-nightly.png")
+    } else {
+        craft_anything_ui_egui::APP_ICON_PNG
+    };
+    let icon = if cfg!(target_os = "macos") { None } else { eframe::icon_data::from_png_bytes(icon_bytes).ok() };
     let viewport = viewport.with_icon(Arc::new(icon.unwrap_or_default()));
     let persistence_path = launch_profile::current().root().map(|root| root.join("app.ron"));
     let mut options = eframe::NativeOptions { viewport, persistence_path, ..Default::default() };

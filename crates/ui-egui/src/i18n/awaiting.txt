@@ -91,6 +91,12 @@ Nothing can build yet: install a coding agent such as Claude Code, Codex or Gemi
 Install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once, then press Look again. Many sign in with your own subscription, so no API key is needed. Or add any engine that speaks the OpenAI API, such as llama.cpp, or a hosted service with its key.
 Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window). Many sign in with your own subscription, so no API key is needed. Or add an AI with an API key. Craft Anything never sees your account.
 Nothing found yet. We look for coding agents (Claude Code, Codex, Gemini CLI: many need no API key once you sign in), API keys and local model servers (llama.cpp, LM Studio). One on another port or computer can be added on the Custom endpoint tab.
+Saved findings by kind
+No saved findings yet
+What tools find is saved here; nothing runs again to show it.
+Ask about this
+Attached: {what}
+Remove the attachment
 Extracted by
 No separate AI
 The builder takes what it needs itself.

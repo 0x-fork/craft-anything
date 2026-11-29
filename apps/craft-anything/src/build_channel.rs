@@ -15,9 +15,19 @@ pub fn is_nightly_version(version: &str) -> bool {
         && parts[3].strip_prefix('g').is_some_and(|sha| sha.len() == 12 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
+pub fn windows_icon_path(nightly: bool) -> &'static str {
+    if nightly { "../../assets/app-icon/craft-anything-nightly.ico" } else { "../../assets/app-icon/craft-anything.ico" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_resource_uses_the_flavor_specific_icon_without_changing_stable() {
+        assert_eq!(windows_icon_path(false), "../../assets/app-icon/craft-anything.ico");
+        assert_eq!(windows_icon_path(true), "../../assets/app-icon/craft-anything-nightly.ico");
+    }
 
     #[test]
     fn explicit_feed_identity_is_required_for_a_nightly_build() {

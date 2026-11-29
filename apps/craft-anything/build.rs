@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/build_channel.rs");
     println!("cargo:rerun-if-changed=../../assets/app-icon/craft-anything.ico");
+    println!("cargo:rerun-if-changed=../../assets/app-icon/craft-anything-nightly.ico");
     println!("cargo:rerun-if-env-changed=CRAFT_ANYTHING_REQUIRE_WINRES");
     println!("cargo:rerun-if-env-changed=CRAFT_ANYTHING_BUILD_SHA");
     println!("cargo:rerun-if-env-changed=CRAFT_ANYTHING_BUILD_CHANNEL");
@@ -45,7 +46,7 @@ fn main() {
         return;
     }
     let mut res = winresource::WindowsResource::new();
-    res.set_icon("../../assets/app-icon/craft-anything.ico")
+    res.set_icon(build_channel::windows_icon_path(nightly))
         .set("ProductName", if nightly { "CraftAnything Nightly" } else { "Craft Anything" })
         .set(
             "FileDescription",
