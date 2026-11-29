@@ -1199,7 +1199,9 @@ fn agent_env(builder: bool, effort: Option<crate::model::Effort>) -> Vec<(&'stat
         ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0".into()),
         // A builder waits for every tool result (Ghidra above all) instead of carrying on without it.
         ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", if builder { "0" } else { "120000" }.into()),
-        ("BASH_DEFAULT_TIMEOUT_MS", ms(shell / 2)),
+        // A command that names no timeout stops at 20 minutes; a stuck `find /` or an app left on its
+        // title screen held a builder for hours (#2429). A long build still asks for up to `shell`.
+        ("BASH_DEFAULT_TIMEOUT_MS", ms((shell / 2).min(20 * 60))),
         ("BASH_MAX_TIMEOUT_MS", ms(shell)),
         // After its last turn `claude -p` waits for the background subagents it started, but stops
         // them after 10 quiet minutes by default (#2428); a builder's may work for hours.
