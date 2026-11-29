@@ -1200,9 +1200,11 @@ this is not a security boundary for programs running with the person's permissio
 
 Only a `cd` the guard can follow is followed: `\cd`, `builtin cd`, `command cd`, `eval`,
 `source`/`.`, `env`, `trap`, aliases, quoted and assignment-prefixed forms, `time`/`!`, cmd's caret,
-glued `cd..`/`cd\` and `cd,\Windows`, a `cd` after another command, a cross-drive cmd `cd`,
-`shopt`/`autocd`/`cdable_vars`, and shell or PowerShell function/alias definitions change the
-folder too. A link swapped in before the `cd` is refused because the `cd` is then no longer first.
+glued `cd..`/`cd\`/`cd,\Windows`/`cd"\Windows"`, a `cd` after another command, a cross-drive cmd
+`cd`, `shopt`/`autocd`/`cdable_vars`, and shell or PowerShell function/alias definitions change
+the folder too. A link swapped in before the `cd` is refused because the `cd` is then no longer
+first, and a `..` is only resolved while every command before the delete was a plain `cd`: a
+`mv`/`ln` between the `cd` and the delete makes the folder unknown.
 When the folder is unknown, refuse every relative delete, not only `..` ones: `builtin cd &&
 rm -rf Documents` deletes in `$HOME`. Without a move, keep main's behaviour for a relative delete
 without `..`, even with `;`, `|`, `(`, `^`, a lone `&` or no workspace. A shell name as an operand

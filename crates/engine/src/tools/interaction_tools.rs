@@ -1141,11 +1141,14 @@ fn has_background(command: &str) -> bool {
 /// text and an assignment prefix leaves `cd` as its own word, so both are seen too. `chdir` is
 /// checked with the other location commands already; it is here as well.
 fn unseen_directory_change(word: &str) -> bool {
-    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
-    let lower = plain.to_ascii_lowercase();
-    if ["cd", "chdir"].iter().any(|name| lower.strip_prefix(name).is_some_and(|rest| rest.starts_with(['.', '/', '\\', ',', ';', '=']))) {
+    // cmd takes any non-alphanumeric character after `cd` as glued to it, including a quote
+    // (`cd"\Windows"`), so check the word as written before unescaping it.
+    let raw = word.trim_matches(['"', '\'']).to_ascii_lowercase();
+    if ["cd", "chdir"].iter().any(|name| raw.strip_prefix(name).is_some_and(|rest| rest.chars().next().is_some_and(|c| !c.is_ascii_alphanumeric()))) {
         return true;
     }
+    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
+    let lower = plain.to_ascii_lowercase();
     matches!(
         lower.as_str(),
         "cd" | "builtin"
@@ -1217,11 +1220,14 @@ fn different_drive(cwd: Option<&Path>, target: &str) -> bool {
 /// cmd command is a directory change the tracker didn't follow; Bash doesn't run those forms, so
 /// keeping the stricter reading there is only safer.
 fn cmd_glued_cd(command: &str) -> bool {
-    command
-        .split(['&', '|', '(', ')', '\n'])
-        .filter_map(|part| part.split_whitespace().next())
-        .map(|word| word.trim_matches(['"', '\'']).chars().filter(|ch| *ch != '^').collect::<String>().to_ascii_lowercase())
-        .any(|word| ["cd", "chdir"].iter().any(|name| word.strip_prefix(name).is_some_and(|rest| rest.starts_with(['.', '/', '\\', ',', ';', '=']))))
+    let glued = |word: &str| {
+        let word = word.trim_matches(['"', '\'']).chars().filter(|ch| *ch != '^').collect::<String>().to_ascii_lowercase();
+        ["cd", "chdir"].iter().any(|name| word.strip_prefix(name).is_some_and(|rest| rest.chars().next().is_some_and(|c| !c.is_ascii_alphanumeric())))
+    };
+    let firsts = |text: &str, seps: &[char]| text.split(seps).filter_map(|part| part.split_whitespace().next()).any(glued);
+    // Without `;` so `cd;\Windows` keeps its separator after `cd`; with `;` so a cd glued after
+    // a command (`dist;cd"Windows"`) is found.
+    firsts(command, &['&', '|', '(', ')', '\n']) || firsts(command, &['&', '|', ';', '(', ')', '\n'])
 }
 
 /// Whether a Windows path has a component with a trailing dot or space: Windows drops those when
@@ -1293,6 +1299,7 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
     let mut start = true;
     let mut argv_start = true;
     let mut segment_first: Option<&str> = None;
+    let mut segment_plain = true;
     let mut segment_delete = false;
     let mut saw_delete = false;
     let mut i = 0;
@@ -1310,6 +1317,8 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
         }
         if start && !operator {
             segment_first = Some(tok);
+            // A `..` is only resolved while every command before this segment was a plain cd.
+            segment_plain = only_cds;
         }
         let delete_word = names_a_delete(tok);
         if delete_word {
@@ -1473,6 +1482,7 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
             // command could make the path go anywhere; keep the old refusal for those too.
             if !chain
                 || !cwd_known
+                || !segment_plain
                 || !segment_first.is_some_and(names_a_delete)
                 || tok.contains(['$', '`', '%', '*', '?', '[', ']', '{', '}', '&', ';', '|', '(', ')'])
             {
@@ -1535,6 +1545,7 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
             // A delete glued after the separator (`dist;rm`) starts the next command too.
             segment_delete = hidden_delete;
             segment_first = None;
+            segment_plain = false;
         }
         i += 1;
     }
@@ -2541,7 +2552,7 @@ mod tests {
             "cd app && cd .. && rm -r reports/run",
             "cd app && rm -r ../reports/run && echo done",
             "cd app && rm -r ../reports/run 2>&1",
-            "cd app && echo \"&&\" && rm -r ../reports/run",
+            "cd app && rm -r ../reports/run && echo \"&&\"",
         ] {
             if cdpath {
                 assert!(rm(chained).is_some(), "{chained} (inherited CDPATH)");
@@ -2756,9 +2767,17 @@ mod tests {
             "rm -rf dist;cd,\\Windows;rm -rf Documents",
             "nice sh -c 'cd ~ && rm -rf Documents'",
             "exec sh -c 'cd ~ && rm -rf Documents'",
+            r#"cd"\Windows" && del ..\Users\Me\Documents\file.docx"#,
+            r#"cd"\Windows" && del Documents"#,
+            r#"cd"Windows" && del Documents"#,
+            r#"chdir"\Windows" && del Documents"#,
+            r#"rm -rf dist;cd"Windows";rm -rf Documents"#,
+            "cd ./a && mv x y && rm -rf ../Documents",
         ] {
             assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
         }
+        let moved = format!("cd ./a && mv {}/app/a link && rm -rf ../Documents", w.root.display());
+        assert!(command_deletes_outside(&moved, &w, &w.app_dir()), "{moved}");
         for cmd in [
             "rm -rf Documents",
             "echo hi && rm -rf Documents",
@@ -2784,6 +2803,7 @@ mod tests {
             "rm -rf dist ^",
             "rm -rf reports/old.tmp",
             "cd ./app && rm -rf \"../My Documents\"",
+            "cd ./a && rm -rf ../Documents",
             "rm -rf bash;",
         ] {
             assert!(!command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
@@ -2804,7 +2824,11 @@ mod tests {
         assert!(cmd_glued_cd(r"cd=\Windows"));
         assert!(cmd_glued_cd(r"cd;\Windows"));
         assert!(cmd_glued_cd(r"c^d,\Windows"));
+        assert!(cmd_glued_cd(r#"cd"\Windows""#));
+        assert!(cmd_glued_cd(r#"cd"Windows""#));
+        assert!(cmd_glued_cd(r#"chdir"\Windows""#));
         assert!(!cmd_glued_cd("cd app"));
+        assert!(unseen_directory_change(r#"cd"\Windows""#));
         assert!(windows_normalizes("..."));
         assert!(windows_normalizes(r"..\Users "));
         assert!(!windows_normalizes(".."));

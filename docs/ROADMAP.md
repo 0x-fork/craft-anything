@@ -228,12 +228,13 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       lead out. Only a `cd` the guard can follow is followed: the first command, or after other
       plain `cd`s, exactly the word `cd` with a separate target and no `,` `;` `=` after it.
       `\cd`, `builtin cd`, `command cd`, `eval`, `source`/`.`, `env`, `trap`, aliases, quoted and
-      assignment-prefixed forms, cmd's caret and glued `cd..`/`cd\`/`cd,\Windows`, a `cd` after
-      another command, `shopt`/`autocd`/`cdable_vars`, shell and PowerShell function/alias
-      definitions, `time`/`!` prefixes, and a cross-drive cmd `cd` leave the folder unknown, so
-      every relative delete is refused. Without a move, main's behaviour stays for a relative
-      delete without `..`, even with `;`, `|`, `(`, `^`, a lone `&` or no workspace. A `..` is
-      only resolved when a bare delete command starts its `&&` segment. `cd` targets, path
+      assignment-prefixed forms, cmd's caret and glued `cd..`/`cd\`/`cd,\Windows`/`cd"\Windows"`,
+      a `cd` after another command, `shopt`/`autocd`/`cdable_vars`, shell and PowerShell
+      function/alias definitions, `time`/`!` prefixes, and a cross-drive cmd `cd` leave the folder
+      unknown, so every relative delete is refused. Without a move, main's behaviour stays for a
+      relative delete without `..`, even with `;`, `|`, `(`, `^`, a lone `&` or no workspace. A
+      `..` is only resolved when a bare delete command starts its `&&` segment and every command
+      before it is a plain `cd`. `cd` targets, path
       operands and the project root (including `.` and `./`)
       are followed through links before comparison; a quoted or escaped delete name (`r\m`,
       `"rm"`) is still seen as a delete. A nested shell that also contains a delete (`sh -c`,
