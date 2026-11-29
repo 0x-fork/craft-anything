@@ -1712,6 +1712,20 @@ Owner: open · Status: in progress
       profile is not left behind. Verified with adapter, model-list and overlay tests and live turns
       on the desktop profile's own providers (DSH 0.2.2-rc.5).
       — claimed: Walker-HK, branch feature/r2.2-dsh-model-choice
+- [x] #1781: ZCode as a coding agent: its desktop app runs `resources/glm/zcode.cjs` headless with
+      `ELECTRON_RUN_AS_NODE=1` (`-p`, `--mode build|plan`), found under `%LOCALAPPDATA%\Programs\ZCode`
+      only with that script, its output read as text, an over-long message refused before it starts,
+      and "Select a model" turned into the fix. Clean room runs refused; only `ZCode.exe` with the
+      exact `resources\glm\zcode.cjs` beneath it is run as Node; stderr capped. Stand-in tests only
+      - claimed: ilijachrchev, branch `feature/1781-zcode-agent`
+- [ ] ZCode: every line of its stderr still reaches the feed as output, so a long stack fills it; cap
+      what a turn shows there (for every agent, in `run_cli`), not only what the run keeps
+- [ ] ZCode: support the macOS app bundle once its layout is seen on a real install (refused today)
+- [ ] ZCode: run the real app on Windows (detection, a chat, a build); read a sample of `--json`
+      events and parse them; take the message on stdin or from a file if ZCode adds a way (a build's
+      brief is usually longer than its command line holds); pass a model once it has a `--model`
+      flag or variable; hand it our tool server per run and resume with `--resume`, both once a run
+      shows how; find where the app lives on macOS and Linux
 - [x] Apply repeated client selections and aliases once, preserving their first selection order.
       — claimed: Plastic-time, branch rrfz/bugfix-r2.2-deduplicate-clients
 - [ ] `setup` writes the plain `mcp` command, so it drops an `--all-tools` an entry already has, and
