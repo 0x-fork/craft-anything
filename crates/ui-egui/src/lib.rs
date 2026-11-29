@@ -181,7 +181,8 @@ pub enum Done {
     },
     AgentModelChoices {
         request: u64,
-        context: craft_anything_ai::ModelContext,
+        // Boxed: a model context is far larger than the other variants (clippy::large_enum_variant on Windows).
+        context: Box<craft_anything_ai::ModelContext>,
         result: Result<Vec<craft_anything_ai::AgentModel>, ToolError>,
     },
     ModelTuning {
@@ -560,6 +561,8 @@ pub struct CraftApp {
     open_url: Option<String>,
     /// The open project's screenshot thumbnails (dropped when another project opens).
     pub thumbs: std::collections::HashMap<PathBuf, project::Thumb>,
+    /// How tall each item of the open conversation was last drawn.
+    feed_heights: project::FeedHeights,
     /// Pictures of the attachments in the prompt boxes (`CraftApp::previews`).
     pub previews: std::collections::HashMap<PathBuf, project::Thumb>,
     /// The kinds of thing this app can make; a fork registers its own here.
@@ -596,6 +599,9 @@ pub struct CraftApp {
     pub ghidra: engine_ui::GhidraFlow,
     /// When each toast appeared, in the same order (confirmations hide after a few seconds).
     toast_at: Vec<Instant>,
+    /// Whether a text field had keyboard focus as the last frame ended. egui lets go of focus on
+    /// Esc as a frame begins, before [`Self::shortcuts`] runs, so that frame can't ask (#2434).
+    text_was_focused: bool,
     /// Distinguish repeated error occurrences without changing the persisted toast representation.
     pub(crate) toast_error_revision: u64,
     settings_dirty: bool,
@@ -703,6 +709,7 @@ impl CraftApp {
             pins_read_at: None,
             open_url: None,
             thumbs: Default::default(),
+            feed_heights: Default::default(),
             previews: Default::default(),
             kinds: craft_anything_ai::rebuild::KindRegistry::built_in(),
             game_engines: None,
@@ -718,6 +725,7 @@ impl CraftApp {
             engine_flow: Default::default(),
             ghidra: Default::default(),
             toast_at: Vec::new(),
+            text_was_focused: false,
             toast_error_revision: 0,
             settings_dirty: false,
             save_due: None,
@@ -1140,6 +1148,7 @@ impl CraftApp {
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
             ("project_assets_budget" | "project_assets_allow", Ok(_)) => self.assets_changed(),
+            (craft_anything_engine::tools::project_tools::USAGE_RESET_TOOL, r) => self.usage_reset(r),
             ("rebuild_question_ask", r) => self.question_done(r),
             ("project_build_finish", Ok(v)) => {
                 if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
@@ -1350,7 +1359,9 @@ impl CraftApp {
     /// Load the current rail list if it hasn't been.
     pub fn ensure_rail_loaded(&mut self) {
         let kind = self.state.rail;
-        if kind == RailKind::Targets || self.view.active.is_none() {
+        // A stale snapshot (the session was busy) would pick the old target's tool; the
+        // workbench asks again each frame while the list is idle.
+        if kind == RailKind::Targets || self.view.active.is_none() || self.view_dirty {
             return;
         }
         if matches!(self.state.lists.get(&kind), None | Some(Fill::Idle)) {
@@ -1785,8 +1796,10 @@ impl CraftApp {
             Done::Acted { tool, params, result } => self.acted(job, tool, &params, result),
             Done::Opened { path, result } => match result {
                 Ok(v) => {
-                    // Another target: a new conversation, so answers about two things don't mix.
-                    if self.view.active_target().is_some_and(|t| t.path != path) {
+                    // Another target: a new conversation, so answers about two things don't mix. The
+                    // engine keeps one target per content, so compare with the path it kept.
+                    let kept = v.get("path").and_then(Value::as_str).map_or_else(|| path.clone(), PathBuf::from);
+                    if self.view.active_target().is_some_and(|t| t.path != kept) {
                         self.state.chat.clear();
                         if let Some(mut c) = self.conversation.take() {
                             c.stop();
@@ -1810,7 +1823,9 @@ impl CraftApp {
                     } else {
                         self.state.screen = Screen::Workbench;
                         self.state.rail = if self.state.rail == RailKind::Targets { RailKind::Functions } else { self.state.rail };
-                        self.load_rail(self.state.rail);
+                        // The list's tool depends on the new target's kind, not the one shown before.
+                        self.refresh_view();
+                        self.ensure_rail_loaded();
                     }
                 }
                 Err(e) if clean_room::is_refusal(&e) => self.state.modal = Some(state::Modal::DeepMode),
@@ -1868,7 +1883,7 @@ impl CraftApp {
             Done::AgentModelChoices { request, context, result } => {
                 // Keep a matching result even while the engine is busy. Settings invalidates
                 // changed contexts once it can read the session again; saving rechecks too.
-                if let Some(picker) = self.agent_model_picker.as_mut().filter(|p| p.request == request && p.context == context) {
+                if let Some(picker) = self.agent_model_picker.as_mut().filter(|p| p.request == request && p.context == *context) {
                     picker.result = Some(result.map_err(|e| e.for_people()));
                 }
             }
@@ -2109,9 +2124,10 @@ impl CraftApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }
         self.refresh_view();
+        // A busy session needs another snapshot attempt even when the workbench is empty.
         // A conversation and jobs are checked on a timer; runs repaint the window themselves
         // (`RunOptions::wake`), so only a slow check covers them.
-        if self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() {
+        if self.view_dirty || self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.runs.any_busy() {
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -2146,6 +2162,12 @@ impl CraftApp {
 
     /// Draw the whole interface.
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        self.draw(ui);
+        // Read after drawing, on every path out of it: the next frame's Esc needs it.
+        self.text_was_focused = ui.ctx().text_edit_focused();
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2166,6 +2188,7 @@ impl CraftApp {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(t.canvas)).show(ui, |ui| guard_ui(ui, "first run", |ui| first_run::show(self, ui)));
             // An AI added from the first run reports a failure here (a wrong address or key).
             self.toasts(&ctx);
+            widgets::text_box_menu(&ctx);
             titlebar::window_edge(&ctx);
             titlebar::resize_edges(&ctx);
             return;
@@ -2194,6 +2217,7 @@ impl CraftApp {
         activity_box::windows(self, &ctx);
         self.toasts(&ctx);
         widgets::text_focus_ring(&ctx);
+        widgets::text_box_menu(&ctx);
         self.drop_overlay(&ctx);
         titlebar::window_edge(&ctx);
         titlebar::resize_edges(&ctx);
@@ -2341,8 +2365,10 @@ impl CraftApp {
                 home::dismiss(self);
             } else if self.state.settings_open {
                 self.state.settings_open = false;
-            } else if !matches!(self.state.screen, Screen::Home | Screen::Workbench) && ctx.memory(|m| m.focused().is_none()) {
-                // Back to Home, unless Esc was meant for a text field.
+            } else if !matches!(self.state.screen, Screen::Home | Screen::Workbench) && !self.text_was_focused {
+                // Back to Home, unless Esc was meant for a text field. egui has already let go of
+                // the field's focus this frame, so ask the last one; the field keeps its text,
+                // and a second Esc, with nothing focused, goes home.
                 self.state.screen = Screen::Home;
             }
         }
@@ -2436,6 +2462,13 @@ impl eframe::App for CraftApp {
             }
         }
         self.show(ui);
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(target_os = "macos")]
+        menu::feed(self, ctx, raw_input);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (ctx, raw_input);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

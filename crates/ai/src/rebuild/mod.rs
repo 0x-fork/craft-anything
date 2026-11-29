@@ -45,10 +45,12 @@ pub mod feed;
 mod kept_check;
 pub mod kinds;
 mod locate;
+mod long_step;
 pub mod notes;
 mod output;
 pub mod project;
 pub mod question;
+mod queued_request;
 pub mod runs;
 pub mod self_check;
 pub mod stacks;
@@ -132,6 +134,9 @@ pub struct RunOptions {
     /// The pictures attached to `shown` (their copies in the project), so the feed keeps them
     /// with the message for Up to bring back.
     pub shown_pictures: Vec<PathBuf>,
+    /// Waiting notes already included in `message`, with their saved identities. Other waiting
+    /// notes must still be delivered, including after a queued request is restored.
+    pub carried_notes: Vec<notes::Carried>,
     /// Pick up a build whose last run stopped part-way (paused, the app closed, the computer
     /// stopped): Study isn't repeated when it was done, and an agent with a saved session is
     /// told to carry on rather than given the brief again. A run with no message on a project
@@ -164,6 +169,7 @@ impl Default for RunOptions {
             message: None,
             shown: None,
             shown_pictures: Vec::new(),
+            carried_notes: Vec::new(),
             continuing: false,
             max_rounds: 6,
             good_enough: 90.0,
@@ -290,11 +296,20 @@ pub struct RebuildRun {
 
 impl RebuildRun {
     /// Start a run on a worker thread. Fails fast (before any work) when no coding agent is set up.
-    pub fn start(hub: &AiHub, ws: Workspace, opts: RunOptions) -> Result<RebuildRun, ToolError> {
+    pub fn start(hub: &AiHub, ws: Workspace, mut opts: RunOptions) -> Result<RebuildRun, ToolError> {
         // The project as it is now. A run that waited in the queue, or one started as the project's
         // last run was ending, holds a copy from before that run's last saves (its session), and
         // everything below, the worker's saves included, works from this copy.
-        let mut ws = Workspace::open(&ws.root).unwrap_or(ws);
+        let ws = Workspace::open(&ws.root).unwrap_or(ws);
+        let queued = queued_request::restore(&ws, &mut opts)?;
+        let run = Self::start_prepared(hub, ws.clone(), opts)?;
+        queued_request::finished(&ws, queued.as_ref());
+        Ok(run)
+    }
+
+    /// Start the snapshot already prepared by `RunSet`, which owns its queued-request cleanup.
+    /// Reading the saved request again here could retire a newer request than the one starting.
+    fn start_prepared(hub: &AiHub, mut ws: Workspace, opts: RunOptions) -> Result<RebuildRun, ToolError> {
         let cfg = hub.config();
         let entry = builder_backend(&cfg, opts.backend.as_deref().or_else(|| project_builder(&cfg, &ws)))?;
         // The person's choice of mode is a session setting. A run that waited its turn uses the mode
@@ -351,7 +366,8 @@ impl RebuildRun {
         let inbox = Inbox::new(ws.inbox_dir());
         // Notes an earlier run never handed over (the app closed while they waited, #1620) wait for
         // this run's builder; their old files go before the app can add any to this one.
-        let left = notes::take_left(&notes::notes_dir(&ws.inbox_dir()), opts.message.is_none());
+        let carried = if opts.message.as_ref().is_some_and(|message| !message.trim().is_empty()) { opts.carried_notes.as_slice() } else { &[] };
+        let left = notes::take_uncarried(&notes::notes_dir(&ws.inbox_dir()), carried);
         craft_anything_engine::inbox::clear_activity(&ws.inbox_dir());
         if !left.is_empty() {
             left_notes_are_a_request(&mut ws);
@@ -380,6 +396,7 @@ impl RebuildRun {
             taken_in_turn: Vec::new(),
             keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
+            long_step: Default::default(),
         };
         let r2 = running.clone();
         let key_store = hub.keys.clone();
@@ -604,6 +621,8 @@ struct Worker {
     keys: crate::keys::KeyStore,
     /// The last check round in which everything worked, kept while nothing it looks at changes.
     kept_checks: Mutex<kept_check::KeptChecks>,
+    /// When a builder step that is still running is named in the feed (#2429).
+    long_step: long_step::LongStepLimits,
 }
 
 /// The project a run records its usage in, and when it last did.
@@ -617,6 +636,15 @@ const USAGE_FLUSH: Duration = Duration::from_secs(60);
 
 /// How long a turn that ends early waits for the session to show what its finished tools wrote.
 const LEAVING_REFRESH_WAIT: Duration = Duration::from_secs(2);
+
+/// How often one turn is tried again at a rate limit before the build stops (#2379). Each try of a
+/// coding agent can cost tokens, so it ends even when the service never says the limit can't lift.
+const RATE_LIMIT_TRIES: u64 = 15;
+/// Tries at a rate limit that wait only as long as the service asks; later ones wait at least as
+/// long as without its advice, so a service asking for a second doesn't use the tries up at once.
+const RATE_LIMIT_ADVISED: u64 = 3;
+/// The longest wait, in seconds, between tries at a rate limit unless the service asks for more.
+const RATE_LIMIT_WAIT: u64 = 5 * 60;
 
 /// Record `e` in the feed, send it and wake the window, under one lock.
 fn emit_event(feed: &Mutex<feed::FeedLog>, tx: &Sender<RunEvent>, wake: &Wake, e: RunEvent) {
@@ -1043,7 +1071,7 @@ impl Worker {
                 self.step(ws, Step::Build, Status::Building, doing)?;
                 ws.manifest.awaiting_check = false;
                 let language_files = stacks::language_files(&ws.app_dir());
-                let reply = self.turn(ws, agent.as_mut(), &prompt, deep, fresh.take());
+                let reply = self.builder_turn(ws, agent.as_mut(), &prompt, deep, fresh.take(), &mut fingerprints);
                 // Kept even when the turn failed: the conversation is still worth carrying.
                 if let Some(a) = &keeper {
                     self.keep_session(ws, a.as_ref());
@@ -1122,6 +1150,9 @@ impl Worker {
             let checking = if ws.manifest.target == TargetRef::None { "Checking the build…" } else { "Checking the build against the original…" };
             self.step(ws, Step::Check, Status::Checking, checking)?;
             let checks = self.checks_with_a_retry(ws, kind, round)?;
+            // A pause the last check didn't notice, or took for a failure: the round doesn't count,
+            // and the build still awaits its check (#2430).
+            self.stop.check()?;
             ws.manifest.checks.extend(checks.iter().cloned());
             ws.manifest.awaiting_check = false;
             // A round in which every check works (built and served) ends the streak; any other
@@ -1333,6 +1364,35 @@ impl Worker {
         })
     }
 
+    /// One builder turn, sent once more when it did nothing (#2431): the agent ended it cleanly
+    /// with its own count of zero tokens both ways, no text, no tool call, and app/ is as it was.
+    /// What it was sent never reached it, so the same message goes again, once; a second empty
+    /// turn ends the run with a problem that says so, rather than checking a build nobody touched
+    /// as if the request had been carried out. A turn that did anything, was stopped or failed is
+    /// left to [`Self::turn`]; when app/ can't be read, an empty turn isn't sent again.
+    fn builder_turn(
+        &mut self,
+        ws: &mut Workspace,
+        agent: &mut dyn Conversation,
+        prompt: &str,
+        deep: bool,
+        fresh: Option<String>,
+        fingerprints: &mut AppFingerprintCache,
+    ) -> Result<String, ToolError> {
+        for attempt in 0..EMPTY_TURN_TRIES {
+            let before = fingerprints.scan(ws, &self.stop).ok();
+            // The empty turn never reached the agent, so the retry carries the same fresh context.
+            let reply = self.turn(ws, agent, prompt, deep, fresh.clone())?;
+            if !agent.last_turn_empty() || before.is_none() || fingerprints.scan(ws, &self.stop).ok() != before {
+                return Ok(reply);
+            }
+            if attempt + 1 < EMPTY_TURN_TRIES {
+                self.emit(RunEvent::Agent(AgentEvent::Status { text: EMPTY_TURN_AGAIN.into() }));
+            }
+        }
+        Err(ToolError::new(ErrorCode::ProgramFailed, EMPTY_TURN).with_remediation(EMPTY_TURN_FIX))
+    }
+
     /// Keep the session the agent reported, with the mode it ran in; a lost one leaves neither.
     fn remember_session(ws: &mut Workspace, session: Option<String>, deep: bool) -> Result<(), ToolError> {
         ws.manifest.agent_session_deep = session.is_some().then_some(deep);
@@ -1352,7 +1412,7 @@ impl Worker {
         mut wait_for: impl FnMut(&CancelToken, u64) -> Result<(), ToolError>,
     ) -> Result<String, ToolError> {
         let mut prompt = prompt.to_string();
-        let mut tries = 0u64;
+        let (mut tries, mut limited) = (0u64, 0u64);
         let mut retry = false;
         // Kept across retries and the fresh start: whichever conversation is lost, every note
         // taken in this turn so far is one the feed already shows as delivered.
@@ -1383,21 +1443,48 @@ impl Worker {
                 // A missing session can only start fresh above, never resume. Only backend
                 // Error events become ProgramFailed here; a simultaneous backend failure must
                 // not make an inbox or workspace write failure retryable.
-                Err(e) if !lost && e.code == ErrorCode::ProgramFailed && tries < 3 && agent.last_failure().is_some_and(crate::TurnFailure::retryable) => {
-                    tries += 1;
+                // A rate limit usually lifts by itself, so it gets more tries than other retryable
+                // failures' three (#2379).
+                Err(e)
+                    if !lost
+                        && e.code == ErrorCode::ProgramFailed
+                        && let Some(failure) = agent.last_failure().filter(|f| f.retryable())
+                        && (tries < 3 || failure.kind == crate::FailureKind::RateLimited) =>
+                {
+                    let rate_limited = failure.kind == crate::FailureKind::RateLimited;
+                    if rate_limited && limited >= RATE_LIMIT_TRIES {
+                        let m = format!("The AI's rate limit hadn't lifted after {RATE_LIMIT_TRIES} more tries, so the build stopped. {}", e.message);
+                        return Err(ToolError::new(e.code, m)
+                            .with_remediation("Check the limits of this AI's account or plan, or choose another AI, then press Try again."));
+                    }
+                    let count = if rate_limited { &mut limited } else { &mut tries };
+                    *count += 1;
+                    let n = *count;
                     let why = e.message.chars().take(160).collect::<String>();
                     // Typed status decides whether to retry. A display-only wait remains a
                     // compatibility hint, and never overrides a structured provider delay.
-                    let delay = agent.last_failure().and_then(|f| f.retry_after_secs).or_else(|| crate::failure::retry_after(&e.message));
+                    let delay = failure.retry_after_secs.or_else(|| crate::failure::retry_after(&e.message));
                     let seconds = match delay {
+                        _ if rate_limited => {
+                            let own = (30 * n).min(RATE_LIMIT_WAIT);
+                            let secs = match delay.map(|secs| secs.saturating_add(1).min(crate::failure::MAX_RETRY_WAIT)) {
+                                Some(asked) if n <= RATE_LIMIT_ADVISED => asked,
+                                asked => asked.unwrap_or(0).max(own),
+                            };
+                            let note = format!(
+                                "The AI's rate limit was reached. Trying again in {secs} s (try {n} of {RATE_LIMIT_TRIES}; the build stops if the limit hasn't lifted by the last one). It said: {why}"
+                            );
+                            self.step(ws, Step::Build, Status::Building, &note)?;
+                            secs
+                        }
                         Some(secs) => {
-                            let note = format!("The AI service is busy or its rate limit was reached, and asked to wait {secs} s. Trying again then…");
+                            let note = format!("The AI service is busy, and asked to wait {secs} s. Trying again then…");
                             self.step(ws, Step::Build, Status::Building, &note)?;
                             secs.saturating_add(1).min(crate::failure::MAX_RETRY_WAIT)
                         }
                         None => {
                             self.step(ws, Step::Build, Status::Building, &format!("The builder stopped ({why}). Picking up where it left off…"))?;
-                            30 * tries
+                            30 * n
                         }
                     };
                     wait_for(&self.stop, seconds)?;
@@ -1428,11 +1515,16 @@ impl Worker {
         // session when its last one finishes: the refresh waits for a free moment, so the loop
         // keeps reading what that tool says meanwhile.
         let mut refresh = false;
+        // Steps that run unusually long are named in the feed (#2429), never stopped.
+        let mut long = long_step::LongSteps::new(self.long_step);
+        let roots = [ws.app_dir(), ws.root.clone()];
         loop {
             if self.stop.is_cancelled() {
                 agent.stop();
+                long.clear();
             }
             for e in agent.poll() {
+                long.observe(&e, Instant::now(), &roots);
                 refresh |= matches!(e, AgentEvent::ToolFinished { .. });
                 if matches!(e, AgentEvent::TurnDone { .. }) {
                     refresh_investigation(&mut self.shown().session(), ws);
@@ -1485,6 +1577,11 @@ impl Worker {
             if refresh && let Some(mut session) = self.shown().try_session() {
                 refresh_investigation(&mut session, ws);
                 refresh = false;
+            }
+            if !self.stop.is_cancelled() {
+                for text in long.due(Instant::now()) {
+                    self.emit(RunEvent::Agent(AgentEvent::Status { text }));
+                }
             }
             self.relay_inbox();
             self.relay_read_notes(ws);
@@ -1657,6 +1754,16 @@ For a plugin's tool, the plugin's `consent` setting in the person's config.toml 
 /// request. Each "Try again" used to start another `max_rounds` of checks, with nothing counting
 /// across runs, so a build that never came up was checked 40 and 49 times (#736).
 pub const NOT_WORKING_CHECK_LIMIT: u32 = 10;
+
+/// How many times a builder turn that did nothing is sent (see [`Worker::builder_turn`]).
+const EMPTY_TURN_TRIES: u32 = 2;
+/// Said when a builder turn did nothing and its message goes once more.
+const EMPTY_TURN_AGAIN: &str =
+    "The builder's turn ended at once without doing anything (no tokens, no reply, no tool calls, no file changes). Sending the same message again…";
+/// The run's error when the builder did nothing twice in a row.
+const EMPTY_TURN: &str =
+    "The builder's turn ended twice without doing anything (no tokens, no reply, no tool calls, no file changes), so what it was sent didn't reach it.";
+const EMPTY_TURN_FIX: &str = "Send your message again. If it keeps happening, check that the coding agent answers when run on its own.";
 
 /// Wrap a check error that prevented verifying the finished build, preserving tool-setup
 /// remediation alongside the "Try again" guidance (#2178).
