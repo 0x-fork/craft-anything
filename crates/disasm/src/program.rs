@@ -1694,6 +1694,27 @@ mod tests {
             let raw = Image::raw(Arc::from(tk::noise(seed, 4096)), craft_anything_formats::Arch::Aarch64, 0x1000);
             let _ = Program::analyze(&raw, &Limits::default(), &NoControl);
         }
+        // WebAssembly bodies: truncated, bit-flipped and resized modules, and noise after the
+        // header. No decoded operand or flow may keep the placeholder of an unresolved target.
+        let wasm = crate::wasm::tests::module(&[crate::wasm::tests::BRANCHES, crate::wasm::tests::TABLE]);
+        let mut wasm_samples = tk::mutations(&wasm);
+        wasm_samples.extend(tk::mutations(&tk::formats::wasm_module()));
+        for seed in 0..16 {
+            let mut m = b"\0asm\x01\0\0\0".to_vec();
+            m.extend(tk::noise(seed, 512));
+            wasm_samples.push(m);
+        }
+        let small = crate::wasm::WasmLimits { max_table_targets: 1, max_insns_per_function: 7, ..Default::default() };
+        for m in &wasm_samples {
+            for limits in [crate::wasm::WasmLimits::default(), small] {
+                let Ok(code) = crate::wasm::decode_module(m, &limits, &NoControl) else { continue };
+                for insn in code.functions.iter().flat_map(|f| &f.insns) {
+                    assert!(!insn.ops.contains(&Op::Addr(u64::MAX)), "{insn:?}");
+                    assert!(!matches!(insn.flow, Flow::Jump { target: u64::MAX } | Flow::Cond { target: u64::MAX }), "{insn:?}");
+                    let _ = insn.text();
+                }
+            }
+        }
     }
 
     /// Verify that capping per-function cross-references copies only the retained prefix into a
