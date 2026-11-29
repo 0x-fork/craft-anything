@@ -284,6 +284,20 @@ pub enum Done {
         pictures: Option<String>,
         /// The folder already held a project: the request is its follow-up, not a new project's.
         attached: bool,
+        /// Existing conversation and delivery receipts, read on the creation worker.
+        feed: Vec<state::FeedItem>,
+    },
+    /// A conversation's display copy was read or projected on a worker.
+    ProjectFeed {
+        root: PathBuf,
+        items: Vec<state::FeedItem>,
+    },
+    /// A question's answer was saved and published on a worker.
+    ProjectAnswer {
+        root: PathBuf,
+        id: String,
+        shown: String,
+        result: Result<String, ToolError>,
     },
     /// A message's pictures were copied into its project (see `CraftApp::deliver`).
     Attached {
@@ -545,6 +559,8 @@ pub struct CraftApp {
     last_run: std::collections::HashMap<PathBuf, usage::RunTally>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
+    /// Conversation reads and answer writes never wait for the filesystem while drawing.
+    conversation_jobs: project::ConversationJobs,
     /// Every project in the projects folder, newest first.
     pub projects: Vec<craft_anything_engine::workspace::Workspace>,
     /// A preview server for a project opened without a run.
@@ -700,6 +716,7 @@ impl CraftApp {
             session_usage: Default::default(),
             last_run: Default::default(),
             workspace: None,
+            conversation_jobs: Default::default(),
             projects: Vec::new(),
             preview: None,
             pins: Vec::new(),
@@ -1744,6 +1761,7 @@ impl CraftApp {
             Ok(d) => d,
             Err(e) => {
                 self.log(true, e.clone());
+                self.conversation_job_failed(job);
                 // A Game files job that failed in the worker settles only its own request; one a
                 // newer pick replaced is logged above and says nothing.
                 if let Some(pending) = self.state.game.finish(job) {
@@ -1789,7 +1807,9 @@ impl CraftApp {
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
-            Done::Created { ws, request, backend, pictures, attached } => self.created(*ws, request, backend, pictures, attached),
+            Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
+            Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
+            Done::ProjectAnswer { root, id, shown, result } => self.answer_written(job, root, id, shown, result),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
             Done::Preview { path, image } => self.preview_ready(path, image),
             Done::Tool { tool, params, route, result } => self.tool_done(tool, params, route, result),

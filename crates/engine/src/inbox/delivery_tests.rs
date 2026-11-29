@@ -1,0 +1,332 @@
+use super::*;
+use crate::feed::{self, FeedItem};
+use crate::workspace::{TargetRef, Workspace};
+use std::sync::{Arc, Barrier, mpsc};
+
+fn workspace() -> (tempfile::TempDir, Workspace, Inbox) {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "delivery", "Keep my replies", TargetRef::None).unwrap();
+    let inbox = Inbox::new(ws.inbox_dir());
+    (dir, ws, inbox)
+}
+
+fn question(inbox: &Inbox, title: &str) -> String {
+    inbox.post(RequestKind::Question, title, "", vec![], true, None).unwrap()
+}
+
+fn reply(text: &str) -> Answer {
+    Answer { text: Some(text.into()), ..Default::default() }
+}
+
+fn saved_answer(items: &[FeedItem], id: &str) -> Option<(String, Option<String>)> {
+    items.iter().find_map(|item| match item {
+        FeedItem::Ask { request, answer: Some(shown), submission } if request.id == id => Some((shown.clone(), submission.clone())),
+        _ => None,
+    })
+}
+
+#[test]
+fn persistence_failure_leaves_the_request_waiting_without_publishing() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which colour?");
+    std::fs::create_dir(ws.root.join(feed::FEED_FILE)).unwrap();
+    let error = inbox.answer_recorded(&ws, &id, &reply("Blue"), "Blue").unwrap_err();
+    assert_eq!(error.code, ErrorCode::BadInput);
+    assert!(!inbox.path(&id, "answer").unwrap().exists());
+    assert_eq!(inbox.pending()[0].id, id);
+    std::fs::remove_dir(ws.root.join(feed::FEED_FILE)).unwrap();
+    let submission = inbox.answer_recorded(&ws, &id, &reply("Blue"), "Blue").unwrap();
+    assert_eq!(saved_answer(&feed::load(&ws), &id), Some(("Blue".into(), Some(submission))));
+}
+
+#[test]
+fn failed_publication_keeps_words_pending_and_a_retry_delivers_them() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which colour?");
+    let answer_path = inbox.path(&id, "answer").unwrap();
+    std::fs::create_dir(&answer_path).unwrap();
+    assert!(inbox.answer_recorded(&ws, &id, &reply("Blue"), "Blue").is_err());
+    assert_eq!(saved_answer(&feed::load(&ws), &id).unwrap().0, "Blue");
+    let displayed = feed::for_display(&ws);
+    assert!(saved_answer(&displayed, &id).is_none(), "saved words are not a delivered card");
+    assert!(displayed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id)));
+    assert!(displayed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("Blue") && message.contains("isn't confirmed"))));
+    std::fs::remove_dir(&answer_path).unwrap();
+    let submission = inbox.answer_recorded(&ws, &id, &reply("Blue"), "Blue").unwrap();
+    assert!(inbox.submission_delivered(&id, &submission).unwrap());
+    assert_eq!(saved_answer(&feed::for_display(&ws), &id), Some(("Blue".into(), Some(submission.clone()))));
+    assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| true).unwrap(), Some(reply("Blue")), "the published reply wins cancellation");
+    assert!(!answer_path.exists());
+    assert!(inbox.submission_delivered(&id, &submission).unwrap(), "the confirmed receipt survives consumption");
+}
+
+#[test]
+fn withdrawal_keeps_undelivered_words_without_an_answerable_old_card() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which colour?");
+    std::fs::create_dir(inbox.path(&id, "answer").unwrap()).unwrap();
+    assert!(inbox.answer_recorded(&ws, &id, &reply("Blue"), "Blue").is_err());
+    assert!(inbox.try_wait(&id, Duration::ZERO, &|| true).unwrap().is_none());
+    let displayed = feed::for_display(&ws);
+    assert!(!displayed.iter().any(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == id)));
+    assert!(displayed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("Blue"))));
+    assert_eq!(saved_answer(&feed::load(&ws), &id).unwrap().0, "Blue", "display projection does not discard the saved words");
+}
+
+#[test]
+fn a_busy_feed_reports_failure_before_answer_publication() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which colour?");
+    let held = craft_anything_platform::fs::open_lock_file(&ws.root.join("feed.lock"), true).unwrap();
+    held.try_lock().unwrap();
+    assert_eq!(inbox.answer_recorded(&ws, &id, &reply("Blue"), "Blue").unwrap_err().code, ErrorCode::TimedOut);
+    assert!(!inbox.path(&id, "answer").unwrap().exists());
+    assert!(!ws.root.join(feed::FEED_FILE).exists());
+    assert_eq!(inbox.pending()[0].id, id);
+    drop(held);
+    inbox.answer_recorded(&ws, &id, &reply("Blue"), "Blue").unwrap();
+    assert_eq!(saved_answer(&feed::for_display(&ws), &id).unwrap().0, "Blue");
+}
+
+#[test]
+fn identical_retries_after_publication_and_consumption_do_not_persist_twice() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Continue?");
+    let answer = Answer { allow: Some(true), always: true, ..Default::default() };
+    let submission = inbox.answer_recorded(&ws, &id, &answer, "Allowed").unwrap();
+    for consumed in [false, true] {
+        if consumed {
+            assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(answer.clone()));
+        }
+        assert_eq!(inbox.answer_with(&id, &answer, "Allowed", |_, _| panic!("identical retry persisted again")).unwrap(), submission);
+        assert_eq!(inbox.answer_with(&id, &answer, "Different shown text", |_, _| panic!("different reply persisted")).unwrap_err().code, ErrorCode::NotFound);
+        let other = Answer { always: false, ..answer.clone() };
+        assert_eq!(inbox.answer_with(&id, &other, "Allowed", |_, _| panic!("different payload persisted")).unwrap_err().code, ErrorCode::NotFound);
+    }
+}
+
+#[test]
+fn an_accepted_save_finishes_before_cancellation_or_allows_withdrawal_on_failure() {
+    for succeeds in [true, false] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Keep this reply?");
+        let (entered, saving) = mpsc::channel();
+        let (release, ready) = mpsc::channel();
+        let (finished, waited) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let writing_inbox = inbox.clone();
+            let writing_ws = ws.clone();
+            let writing_id = id.clone();
+            let writing = scope.spawn(move || {
+                writing_inbox.answer_with(&writing_id, &reply("Keep these words"), "Keep these words", |request, submission| {
+                    entered.send(()).unwrap();
+                    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+                    if !succeeds {
+                        return Err(ToolError::new(ErrorCode::FileError, "The save failed."));
+                    }
+                    feed::record_submission(&writing_ws, request, "Keep these words", submission)
+                })
+            });
+            saving.recv_timeout(Duration::from_secs(3)).unwrap();
+            let other_handle = craft_anything_platform::fs::open_lock_file(&inbox.path(&id, "request").unwrap(), false).unwrap();
+            let locked = matches!(other_handle.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+            drop(other_handle);
+            scope.spawn(|| finished.send(inbox.try_wait(&id, Duration::ZERO, &|| true)).unwrap());
+            let early = waited.recv_timeout(Duration::from_millis(50));
+            release.send(()).unwrap();
+            let written = writing.join().unwrap();
+            assert!(locked, "the actual request file is locked during persistence");
+            assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)), "cancellation must wait for the accepted save");
+            assert_eq!(written.is_ok(), succeeds);
+            assert_eq!(waited.recv_timeout(Duration::from_secs(3)).unwrap().unwrap(), succeeds.then(|| reply("Keep these words")));
+        });
+        assert!(!inbox.path(&id, "request").unwrap().exists());
+        assert!(!inbox.path(&id, "answer").unwrap().exists());
+        assert_eq!(saved_answer(&feed::for_display(&ws), &id).is_some(), succeeds);
+    }
+}
+
+#[test]
+fn competing_submitters_cannot_overwrite_an_accepted_answer() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which reply?");
+    let (entered, saving) = mpsc::channel();
+    let (release, ready) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let writing_inbox = inbox.clone();
+        let writing_ws = ws.clone();
+        let writing_id = id.clone();
+        let first = scope.spawn(move || {
+            writing_inbox.answer_with(&writing_id, &reply("First"), "First", |request, submission| {
+                entered.send(()).unwrap();
+                ready.recv_timeout(Duration::from_secs(10)).unwrap();
+                feed::record_submission(&writing_ws, request, "First", submission)
+            })
+        });
+        saving.recv_timeout(Duration::from_secs(3)).unwrap();
+        let second = scope.spawn(|| inbox.answer_with(&id, &reply("Second"), "Second", |_, _| panic!("a competing reply was persisted")));
+        release.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        assert_eq!(second.join().unwrap().unwrap_err().code, ErrorCode::NotFound);
+    });
+    assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(reply("First")));
+    assert_eq!(saved_answer(&feed::for_display(&ws), &id).unwrap().0, "First");
+}
+
+#[test]
+fn separate_requests_keep_both_replies_when_their_writers_loaded_the_same_feed() {
+    let (_dir, ws, inbox) = workspace();
+    let first = question(&inbox, "Colour?");
+    let second = question(&inbox, "Shape?");
+    let mut first_feed = feed::load_for_write(&ws);
+    let mut second_feed = first_feed.clone();
+    let staged = Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| {
+            inbox.answer_with(&first, &reply("Blue"), "Blue", |_, submission| {
+                feed::submitted(&mut first_feed, &first, "Blue", submission);
+                staged.wait();
+                feed::save(&ws.root, &mut first_feed)
+            })
+        });
+        let two = scope.spawn(|| {
+            inbox.answer_with(&second, &reply("Circle"), "Circle", |_, submission| {
+                feed::submitted(&mut second_feed, &second, "Circle", submission);
+                staged.wait();
+                feed::save(&ws.root, &mut second_feed)
+            })
+        });
+        one.join().unwrap().unwrap();
+        two.join().unwrap().unwrap();
+    });
+    let displayed = feed::for_display(&ws);
+    assert_eq!(saved_answer(&displayed, &first).unwrap().0, "Blue");
+    assert_eq!(saved_answer(&displayed, &second).unwrap().0, "Circle");
+    assert_eq!(inbox.try_wait(&first, Duration::ZERO, &|| false).unwrap(), Some(reply("Blue")));
+    assert_eq!(inbox.try_wait(&second, Duration::ZERO, &|| false).unwrap(), Some(reply("Circle")));
+    assert!(std::fs::metadata(ws.root.join("feed.lock")).unwrap().is_file(), "saving keeps the lock identity in place");
+}
+
+#[test]
+fn a_new_receipt_does_not_confirm_an_older_reply_with_the_same_shown_text() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "May I continue?");
+    let answer_path = inbox.path(&id, "answer").unwrap();
+    std::fs::create_dir(&answer_path).unwrap();
+    let first = Answer { allow: Some(true), always: false, ..Default::default() };
+    let second = Answer { always: true, ..first.clone() };
+    assert!(inbox.answer_recorded(&ws, &id, &first, "Allowed").is_err());
+    let mut stale = feed::load_for_write(&ws);
+    let old_id = saved_answer(&stale, &id).unwrap().1.unwrap();
+    std::fs::remove_dir(&answer_path).unwrap();
+    let new_id = inbox.answer_recorded(&ws, &id, &second, "Allowed").unwrap();
+    assert_ne!(old_id, new_id, "the full Answer participates in the submission identity");
+    let mut displayed = stale.to_vec();
+    feed::project_deliveries(&ws.root, &mut displayed);
+    assert!(saved_answer(&displayed, &id).is_none(), "a later receipt cannot validate stale words");
+    stale.push(FeedItem::Paused);
+    feed::save(&ws.root, &mut stale).unwrap();
+    assert_eq!(saved_answer(&feed::load(&ws), &id), Some(("Allowed".into(), Some(new_id))));
+}
+
+#[test]
+fn a_failed_confirmation_sync_keeps_publication_evidence_for_retry() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Keep it?");
+    let submission = inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+    let answer = inbox.try_wait_using(&id, Duration::ZERO, &|| false, |_| Err(ToolError::new(ErrorCode::FileError, "Directory sync failed."))).unwrap();
+    assert_eq!(answer, Some(reply("Yes")));
+    assert!(inbox.path(&id, "request").unwrap().is_file());
+    assert!(inbox.path(&id, "answer").unwrap().is_file());
+    assert!(inbox.submission_delivered(&id, &submission).unwrap());
+    inbox.answer_with(&id, &reply("Yes"), "Yes", |_, _| panic!("ambiguous publication repeated persistence")).unwrap();
+    assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(reply("Yes")));
+    assert!(!inbox.path(&id, "answer").unwrap().exists());
+}
+
+#[test]
+fn unreadable_malformed_and_newer_receipts_are_left_unchanged() {
+    for content in
+        [None, Some(b"not json".to_vec()), Some(br#"{"format":"craft-anything-inbox-delivery","version":2,"new_payload":{"state":"future"}}"#.to_vec())]
+    {
+        let (_dir, _ws, inbox) = workspace();
+        let id = question(&inbox, "Keep it?");
+        let path = inbox.path(&id, "delivery").unwrap();
+        match &content {
+            Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+            None => std::fs::create_dir(&path).unwrap(),
+        }
+        let error = inbox.answer_with(&id, &reply("Yes"), "Yes", |_, _| panic!("an unreadable receipt permitted persistence")).unwrap_err();
+        assert!(error.remediation.is_some());
+        if content.as_deref().is_some_and(|bytes| bytes.starts_with(br#"{"format"#)) {
+            assert_eq!(error.code, ErrorCode::NotSupported, "inspect future versions before decoding their changed shape");
+        }
+        match content {
+            Some(bytes) => assert_eq!(std::fs::read(&path).unwrap(), bytes),
+            None => assert!(path.is_dir()),
+        }
+        assert!(!inbox.path(&id, "answer").unwrap().exists());
+    }
+}
+
+#[test]
+fn a_replaced_answer_cannot_borrow_a_different_submissions_receipt() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which reply?");
+    inbox.answer_recorded(&ws, &id, &reply("Original"), "Original").unwrap();
+    let path = inbox.path(&id, "answer").unwrap();
+    let replacement = serde_json::to_vec(&reply("Changed externally")).unwrap();
+    std::fs::write(&path, &replacement).unwrap();
+    assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap_err().code, ErrorCode::GarbledOutput);
+    assert_eq!(std::fs::read(&path).unwrap(), replacement);
+    assert!(saved_answer(&feed::for_display(&ws), &id).is_none());
+}
+
+#[test]
+fn v5_answers_remain_legacy_and_v6_preserves_submission_identity() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Legacy question");
+    let request = inbox.pending().pop().unwrap();
+    let old = serde_json::json!({"version":5,"items":[{"Ask":{"request":request,"answer":"Old answer"}}]});
+    std::fs::write(ws.root.join(feed::FEED_FILE), serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(saved_answer(&feed::for_display(&ws), &id), Some(("Old answer".into(), None)));
+    let submission = inbox.answer_recorded(&ws, &id, &reply("New answer"), "New answer").unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(ws.root.join(feed::FEED_FILE)).unwrap()).unwrap();
+    assert_eq!(raw["version"], 6);
+    assert_eq!(saved_answer(&feed::load(&ws), &id), Some(("New answer".into(), Some(submission))));
+}
+
+#[test]
+fn oversized_requests_are_refused_before_persistence_or_publication() {
+    let (_dir, _ws, inbox) = workspace();
+    let id = question(&inbox, "Small request");
+    let path = inbox.path(&id, "request").unwrap();
+    let oversized = vec![b' '; MAX_REQUEST_BYTES as usize + 1];
+    std::fs::write(&path, &oversized).unwrap();
+    let error = inbox.answer_with(&id, &reply("Yes"), "Yes", |_, _| panic!("oversized request was persisted")).unwrap_err();
+    assert_eq!(error.code, ErrorCode::OverLimit);
+    assert_eq!(std::fs::read(&path).unwrap(), oversized);
+    assert!(!inbox.path(&id, "answer").unwrap().exists());
+    assert!(!inbox.path(&id, "delivery").unwrap().exists());
+    assert_eq!(inbox.post(RequestKind::Question, &"x".repeat(MAX_REQUEST_BYTES as usize), "", vec![], true, None).unwrap_err().code, ErrorCode::OverLimit);
+}
+
+#[test]
+fn oversized_answers_are_bounded_on_read_and_rejected_before_staging_on_write() {
+    let (_dir, _ws, inbox) = workspace();
+    let id = question(&inbox, "Which reply?");
+    let path = inbox.path(&id, "answer").unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(MAX_ANSWER_BYTES + 1).unwrap();
+    drop(file);
+    assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap_err().code, ErrorCode::OverLimit);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_ANSWER_BYTES + 1, "the unreadable original stays unchanged");
+    assert!(inbox.path(&id, "request").unwrap().is_file());
+    let next = question(&inbox, "A new reply?");
+    let large = Answer { text: Some("x".repeat(MAX_ANSWER_BYTES as usize + 1)), ..Default::default() };
+    let error = inbox.answer_with(&next, &large, "Keep my short shown words", |_, _| panic!("oversized answer reached persistence")).unwrap_err();
+    assert_eq!(error.code, ErrorCode::OverLimit);
+    assert!(!inbox.path(&next, "answer").unwrap().exists());
+    assert!(!inbox.path(&next, "delivery").unwrap().exists(), "the submission was not staged");
+    assert!(inbox.path(&next, "request").unwrap().is_file());
+}

@@ -71,6 +71,11 @@ fn wait(h: &mut Harness<'static, CraftApp>, done: impl Fn(&CraftApp) -> bool) ->
     false
 }
 
+/// Wait for the conversation read that opening or starting a project dispatches.
+fn wait_for_user(h: &mut Harness<'static, CraftApp>, text: &str) -> bool {
+    wait(h, |app| app.state.feed.iter().any(|item| matches!(item, craft_anything_ui_egui::state::FeedItem::User(user) if user.text() == text)))
+}
+
 /// First run goes from the welcome to the AI step, with the window controls there throughout.
 #[test]
 fn first_run_walks_through_four_screens() {
@@ -445,25 +450,34 @@ fn a_projects_conversation_and_place_come_back_after_a_restart() {
     let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
 
     // One session: a conversation on the project, then the app closes.
-    let mut first = demo::app(demo::engine(Mode::Beginner, true));
-    first.open_workspace(ws.clone());
-    first.state.feed.push(FeedItem::User(UserItem::Text("Make it faster".into())));
-    first.state.feed.push(FeedItem::Agent { text: "Done: the snake moves faster now.".into(), streaming: true });
+    let opening = ws.clone();
+    let mut first = harness(move || {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.open_workspace(opening);
+        app
+    });
+    assert!(wait_for_user(&mut first, "A snake game"), "the original conversation is loaded before editing it");
+    first.state_mut().state.feed.push(FeedItem::User(UserItem::Text("Make it faster".into())));
+    first.state_mut().state.feed.push(FeedItem::Agent { text: "Done: the snake moves faster now.".into(), streaming: true });
     // A run keeps the feed in the project folder (here, as one would have).
-    let root = first.workspace.as_ref().unwrap().root.clone();
+    let root = first.state().workspace.as_ref().unwrap().root.clone();
     let mut saved = craft_anything_ai::rebuild::feed::load_for_write(&ws);
     saved.clear();
-    saved.extend(first.state.feed.clone());
+    saved.extend(first.state().state.feed.clone());
     craft_anything_ai::rebuild::feed::save(&root, &mut saved).unwrap();
     let mut storage = Mem(Default::default());
-    eframe::App::save(&mut first, &mut storage);
+    eframe::App::save(first.state_mut(), &mut storage);
 
     // The next start reopens that project with everything in it.
-    let mut next = demo::app(demo::engine(Mode::Beginner, true));
-    next.load_prefs(Some(&storage));
-    assert_eq!(next.state.screen, Screen::Project);
-    assert_eq!(next.workspace.as_ref().map(|w| w.manifest.name.as_str()), Some("Snake"));
-    let feed = &next.state.feed;
+    let mut next = harness(move || {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.load_prefs(Some(&storage));
+        app
+    });
+    assert!(wait_for_user(&mut next, "Make it faster"), "the reopened conversation is loaded");
+    assert_eq!(next.state().state.screen, Screen::Project);
+    assert_eq!(next.state().workspace.as_ref().map(|w| w.manifest.name.as_str()), Some("Snake"));
+    let feed = &next.state().state.feed;
     assert!(feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text() == "Make it faster")), "{feed:?}");
     assert!(
         feed.iter().any(|f| matches!(f, FeedItem::Agent { text, streaming: false } if text.starts_with("Done:"))),
@@ -2690,6 +2704,7 @@ fn a_note_waiting_for_the_builder_can_be_taken_back_into_the_prompt_box() {
     h.run_steps(2);
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
+    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
     h.run_steps(2);
     // Waiting notes only join the saved conversation once the builder reads them.
     for note in ["Make them blue", "And sortable"] {
@@ -2732,6 +2747,7 @@ fn a_failed_run_shows_what_it_used_beside_try_again() {
     h.run_steps(2);
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
+    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
     h.run_steps(2);
     let turn = |cost_usd| {
         RunEvent::Agent(AgentEvent::TurnDone {
@@ -2789,6 +2805,7 @@ fn up_in_the_prompt_box_takes_back_the_last_waiting_note() {
     h.run_steps(2);
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
+    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
     h.run_steps(2);
     for note in ["Make them blue", "And sortable"] {
         h.state_mut().state.project_input = note.into();
@@ -2827,6 +2844,7 @@ fn up_and_down_in_the_prompt_box_go_through_earlier_prompts() {
     let mut h = harness(move || stand_in_app(dir, &runs));
     h.run_steps(2);
     h.state_mut().open_workspace(a);
+    assert!(wait_for_user(&mut h, "A notes app"), "the conversation is loaded before editing its presentation");
     h.run_steps(2);
     let user = |t: &str| FeedItem::User(UserItem::Text(t.into()));
     h.state_mut().state.feed = vec![user("A notes app"), user("Make it blue\n(1 picture attached)"), user("Make it blue"), user("First line\nSecond line")];
@@ -2916,6 +2934,7 @@ fn the_prompt_box_is_laid_out_with_its_new_height_in_the_frame_it_grows() {
     let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
     h.run_steps(2);
     h.state_mut().open_workspace(a);
+    assert!(wait_for_user(&mut h, "A notes app"), "the conversation is loaded before editing its presentation");
     h.run_steps(3);
     let field = |h: &Harness<'static, CraftApp>| h.get_by_label("Ask for a change").rect();
     let bottom = |h: &Harness<'static, CraftApp>| field(h).bottom();
@@ -3007,6 +3026,7 @@ fn nothing_blinks_over_the_text_while_typing() {
     let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
     h.run_steps(2);
     h.state_mut().open_workspace(a);
+    assert!(wait_for_user(&mut h, "A notes app"), "the conversation is loaded before editing its presentation");
     h.run_steps(3);
     h.get_by_label("Ask for a change").focus();
     h.run_steps(2);
@@ -3061,7 +3081,7 @@ fn builds_past_the_limit_wait_their_turn_on_screen() {
     let shows = |app: &CraftApp, text: &str| app.state.feed.iter().any(|f| matches!(f, FeedItem::Step { text: t, .. } if t == text));
     assert!(!shows(h.state(), "Writing the tag list"));
     h.state_mut().open_workspace(a.clone());
-    assert!(shows(h.state(), "Writing the tag list"), "opening a building project shows its own feed");
+    assert!(wait(&mut h, |app| shows(app, "Writing the tag list")), "opening a building project shows its own feed");
 
     // Alpha finishes: Beta starts in its place.
     assert!(runs.finish(&a.root));
@@ -3268,6 +3288,7 @@ fn a_running_build_says_what_it_is_on_and_opens_up_into_its_activity() {
     h.run_steps(2);
     h.state_mut().open_workspace(ws.clone());
     h.state_mut().continue_build();
+    assert!(wait_for_user(&mut h, "A notes app"), "the running conversation is loaded");
     h.run_steps(2);
     let tool = |id: &str, name: &str, input: serde_json::Value| RunEvent::Agent(AgentEvent::ToolStarted { call_id: id.into(), tool: name.into(), input });
     assert!(runs.send(&ws.root, RunEvent::Step { step: Step::Build, text: "Building the first version…".into() }));
@@ -3330,6 +3351,7 @@ fn the_build_details_box_keeps_its_height_wraps_and_opens_in_its_own_window() {
     h.run_steps(2);
     h.state_mut().open_workspace(ws.clone());
     h.state_mut().continue_build();
+    assert!(wait_for_user(&mut h, "A notes app"), "the running conversation is loaded");
     h.run_steps(2);
     // A feed taller than the window, and more lines than the box shows.
     let said: String = (0..60).map(|i| format!("Paragraph {i} of what the builder said.\n\n")).collect();
@@ -3408,6 +3430,7 @@ fn a_long_waiting_note_leaves_the_live_activity_and_prompt_visible() {
     let mut h = harness_sized(size, move || stand_in_app(dir, &r));
     h.state_mut().open_workspace(ws.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
+    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
     assert!(runs.send(&ws.root, RunEvent::Step { step: Step::Build, text: "Building the first version…".into() }));
     assert!(runs.send(
         &ws.root,
@@ -3465,6 +3488,7 @@ fn a_build_that_stopped_part_way_offers_to_continue() {
     h.state_mut().refresh_projects();
     assert!(wait(&mut h, |app| app.projects.len() == 2), "both projects listed");
     h.state_mut().open_workspace(paused.clone());
+    assert!(wait_for_user(&mut h, "A notes app"), "the paused conversation is loaded");
     h.run_steps(3);
     // In the feed, and on the project's status pill.
     assert!(h.query_all_by_label("Paused").count() >= 1);
@@ -3476,6 +3500,7 @@ fn a_build_that_stopped_part_way_offers_to_continue() {
     assert!(h.query_by_label("Continue").is_none(), "nothing left to carry on");
     h.get_by_label(craft_anything_engine::tools::project_tools::CALLED_DONE);
     h.state_mut().open_workspace(cut.clone());
+    assert!(wait_for_user(&mut h, "A timer app"), "the interrupted conversation is loaded");
     h.run_steps(3);
     h.get_by_label("Beta, Interrupted");
     h.get_by_label("This build stopped part-way");

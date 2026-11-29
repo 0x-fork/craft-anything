@@ -53,6 +53,8 @@ pub mod question;
 mod queued_request;
 pub mod runs;
 pub mod self_check;
+#[cfg(test)]
+mod snapshot_tests;
 pub mod stacks;
 pub mod stand_in;
 mod study;
@@ -294,6 +296,31 @@ pub struct RebuildRun {
     activity: Arc<activity::Activity>,
 }
 
+/// The worker-capable part of a run used for saving and publishing replies. Cloning it does
+/// not move the run's event receiver or perform filesystem I/O.
+#[derive(Clone)]
+pub struct AnswerSender {
+    inbox: Inbox,
+    feed: Arc<Mutex<feed::FeedLog>>,
+    root: PathBuf,
+}
+
+impl AnswerSender {
+    /// Save the shown words before publishing the complete answer, returning its identity.
+    pub fn answer_as(&self, id: &str, answer: &Answer, shown: &str) -> Result<String, ToolError> {
+        self.inbox.answer_with(id, answer, shown, |request, submission| {
+            self.feed.lock().unwrap_or_else(PoisonError::into_inner).persist_submission(request, shown, submission)
+        })
+    }
+
+    /// Project a clone on a worker. Release the in-memory mutex before reading receipt files.
+    pub fn display_feed(&self) -> Vec<feed::FeedItem> {
+        let mut items = self.feed.lock().unwrap_or_else(PoisonError::into_inner).items().to_vec();
+        feed::project_deliveries(&self.root, &mut items);
+        items
+    }
+}
+
 impl RebuildRun {
     /// Start a run on a worker thread. Fails fast (before any work) when no coding agent is set up.
     pub fn start(hub: &AiHub, ws: Workspace, mut opts: RunOptions) -> Result<RebuildRun, ToolError> {
@@ -516,16 +543,33 @@ impl RebuildRun {
         feed.items().to_vec()
     }
 
+    /// A UI snapshot that never waits for a writer holding the in-memory feed during a save.
+    /// Retry on a later frame when busy; no events are drained until the snapshot is obtained.
+    /// The returned events already appear in the items: apply their nonvisual bookkeeping
+    /// exactly once, without replaying them into the displayed conversation.
+    pub fn try_snapshot(&mut self) -> Option<(Vec<feed::FeedItem>, Vec<RunEvent>)> {
+        let feed = match self.feed.try_lock() {
+            Ok(feed) => feed,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let items = feed.items().to_vec();
+        let events = self.rx.try_iter().collect();
+        Some((items, events))
+    }
+
     /// Answer a question or approval card.
     pub fn answer(&self, id: &str, answer: &Answer) -> Result<(), ToolError> {
-        self.answer_as(id, answer, &answer.as_text())
+        self.answer_as(id, answer, &answer.as_text()).map(|_| ())
     }
 
     /// Answer a card; `shown` is how the answer appears in the project's feed.
-    pub fn answer_as(&self, id: &str, answer: &Answer, shown: &str) -> Result<(), ToolError> {
-        self.inbox.answer(id, answer)?;
-        self.feed.lock().unwrap_or_else(PoisonError::into_inner).answered(id, shown);
-        Ok(())
+    pub fn answer_as(&self, id: &str, answer: &Answer, shown: &str) -> Result<String, ToolError> {
+        self.answer_sender().answer_as(id, answer, shown)
+    }
+
+    pub fn answer_sender(&self) -> AnswerSender {
+        AnswerSender { inbox: self.inbox.clone(), feed: self.feed.clone(), root: self.root.clone() }
     }
 
     pub fn stop(&self) {
