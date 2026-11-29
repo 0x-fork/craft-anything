@@ -1192,15 +1192,31 @@ impl Workspace {
         write_atomic(&self.root.join(ASSETS), &json)
     }
 
-    /// Pictures attached to messages (what the person wants changed), kept apart from the
-    /// pictures of the original.
+    /// Pictures and videos attached to messages (what the person wants changed), kept apart
+    /// from the pictures of the original.
     pub fn attachments_dir(&self) -> PathBuf {
         self.root.join("attachments")
     }
 
-    /// Copy a message's pictures into attachments/. Returns where each one went.
+    /// Copy a message's pictures and videos into attachments/ (picture-N.ext, video-N.ext).
+    /// Returns where each one went. Other files are skipped, and a file over its kind's limit
+    /// refuses the whole call before anything is copied.
     pub fn add_attachments(&self, files: &[PathBuf]) -> Result<Vec<PathBuf>, ToolError> {
-        copy_pictures(&self.attachments_dir(), files)
+        let dir = self.attachments_dir();
+        if let Some(f) = files.iter().find(|f| attachment_too_large(f)) {
+            return Err(attachment_refusal(f));
+        }
+        // One at a time, in the order they were attached, as the message lists them.
+        let mut added = Vec::new();
+        for f in files {
+            let one = std::slice::from_ref(f);
+            match attachment_kind(f) {
+                Some(AttachmentKind::Picture) => added.extend(copy_pictures(&dir, one)?),
+                Some(AttachmentKind::Video) => added.extend(copy_videos(&dir, one)?),
+                None => {}
+            }
+        }
+        Ok(added)
     }
     pub fn checks_dir(&self) -> PathBuf {
         self.root.join("checks")
@@ -1536,12 +1552,8 @@ fn pictures_in(dir: &Path) -> Vec<PathBuf> {
 fn copy_pictures(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>, ToolError> {
     // Check the whole list first: a mixed add must not leave the valid pictures half-copied when
     // one is too large.
-    for f in files {
-        if picture_too_large(f) {
-            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
-            return Err(ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes pictures up to 20 MB."))
-                .with_remediation("Attach a smaller picture, or save it as a JPEG."));
-        }
+    if let Some(f) = files.iter().find(|f| picture_too_large(f)) {
+        return Err(attachment_refusal(f));
     }
     std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
     let mut next = pictures_in(dir).iter().map(|p| picture_number(p)).max().unwrap_or(0);
@@ -1594,6 +1606,126 @@ pub fn picture_too_large(p: &Path) -> bool {
 /// size, so not while drawing.
 pub fn attachable_picture(p: &Path) -> bool {
     is_picture(p) && p.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_PICTURE_BYTES)
+}
+
+/// Video types a message can carry. The builder gets the file itself, not pictures of its frames
+/// (nothing here decodes video).
+pub fn is_video(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp4", "webm", "mov"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The largest video a message sends ([`Workspace::add_attachments`] refuses bigger files).
+pub const MAX_VIDEO_BYTES: u64 = 100 * 1024 * 1024;
+
+/// What a message's attachment is, by its name: a picture the builder can look at, or a video it
+/// gets as a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Picture,
+    Video,
+}
+
+impl AttachmentKind {
+    /// The largest file of this kind a message takes.
+    pub fn max_bytes(self) -> u64 {
+        match self {
+            AttachmentKind::Picture => MAX_PICTURE_BYTES,
+            AttachmentKind::Video => MAX_VIDEO_BYTES,
+        }
+    }
+}
+
+/// A picture or a video, by its name; `None` for anything a message can't carry.
+pub fn attachment_kind(p: &Path) -> Option<AttachmentKind> {
+    if is_picture(p) {
+        Some(AttachmentKind::Picture)
+    } else if is_video(p) {
+        Some(AttachmentKind::Video)
+    } else {
+        None
+    }
+}
+
+/// Whether a message can carry this kind of file (a picture or a video), by its name.
+pub fn is_attachment(p: &Path) -> bool {
+    attachment_kind(p).is_some()
+}
+
+/// Whether `p` is a video larger than a message can take. Reads its size, so not while drawing.
+pub fn video_too_large(p: &Path) -> bool {
+    is_video(p) && p.metadata().is_ok_and(|m| m.is_file() && m.len() > MAX_VIDEO_BYTES)
+}
+
+/// A video file a message can take: a video ([`is_video`]) of at most 100 MB. Reads its size, so
+/// not while drawing.
+pub fn attachable_video(p: &Path) -> bool {
+    is_video(p) && p.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_VIDEO_BYTES)
+}
+
+/// Whether `p` is a picture or video larger than a message takes. Reads its size, so not while
+/// drawing.
+pub fn attachment_too_large(p: &Path) -> bool {
+    picture_too_large(p) || video_too_large(p)
+}
+
+/// The refusal for an attachment over its kind's limit, naming the file and the limit.
+fn attachment_refusal(p: &Path) -> ToolError {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+    if is_video(p) {
+        ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes videos up to 100 MB."))
+            .with_remediation("Attach a shorter clip, or save it at a lower resolution.")
+    } else {
+        ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes pictures up to 20 MB."))
+            .with_remediation("Attach a smaller picture, or save it as a JPEG.")
+    }
+}
+
+/// Copy videos into `dir` as video-N.ext, numbering on from what's there. Files that aren't
+/// MP4, WebM or MOV, or are over 100 MB, are skipped (the caller refuses large ones first).
+fn copy_videos(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>, ToolError> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+    let number = |p: &Path| p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("video-")).and_then(|n| n.parse::<u32>().ok());
+    let mut next = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| number(&e.path())).max().unwrap_or(0);
+    let mut added = Vec::new();
+    for f in files {
+        if !attachable_video(f) {
+            continue;
+        }
+        next = next.saturating_add(1);
+        let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
+        let to = dir.join(format!("video-{next}.{ext}"));
+        std::fs::copy(f, &to).map_err(|e| ToolError::io(to.display(), e))?;
+        added.push(to);
+    }
+    Ok(added)
+}
+
+/// What the builder is told after a message's text: where its pictures are, so it opens them,
+/// and where its videos are, said plainly to be files and not frames.
+pub fn with_attachments(text: &str, files: &[PathBuf], root: &Path) -> String {
+    let list = |kind: AttachmentKind| {
+        files
+            .iter()
+            .filter(|p| attachment_kind(p) == Some(kind))
+            .map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string().replace('\\', "/"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (pictures, videos) = (list(AttachmentKind::Picture), list(AttachmentKind::Video));
+    let mut out = text.to_string();
+    if !pictures.is_empty() {
+        out.push_str(&format!("\n\nAttached pictures: {pictures}. Open each one with the Read tool; they show what the person means."));
+    }
+    if !videos.is_empty() {
+        out.push_str(&format!(
+            "\n\nAttached videos: {videos}. These are video files: you get the file, not pictures of its frames. \
+             Watch one only if your tools can play video; otherwise work from the message, and say that you couldn't watch it."
+        ));
+    }
+    out
 }
 
 /// Where pictures pasted from the clipboard wait until their message is sent: this person's own
@@ -1710,6 +1842,79 @@ mod tests {
         let err = ws.add_attachments(&[big]).unwrap_err();
         assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
         assert!(!ws.attachments_dir().join("picture-1.png").exists());
+    }
+
+    #[test]
+    fn a_message_takes_mp4_webm_and_mov_videos_up_to_100_mb() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, len: u64| {
+            let p = dir.path().join(name);
+            std::fs::File::create(&p).unwrap().set_len(len).unwrap();
+            p
+        };
+        let (mp4, webm, mov) = (file("a.mp4", 10), file("b.WEBM", 10), file("c.Mov", 10));
+        let exact = file("exact.mp4", MAX_VIDEO_BYTES);
+        let big = file("big.mp4", MAX_VIDEO_BYTES + 1);
+        for yes in [&mp4, &webm, &mov, &exact] {
+            assert!(attachable_video(yes), "{}", yes.display());
+            assert_eq!(attachment_kind(yes), Some(AttachmentKind::Video));
+        }
+        for other in [file("d.mkv", 10), file("e.avi", 10), file("f.txt", 10)] {
+            assert_eq!(attachment_kind(&other), None, "{}", other.display());
+            assert!(!attachable_video(&other));
+        }
+        assert_eq!(attachment_kind(&file("g.png", 10)), Some(AttachmentKind::Picture));
+        assert!(video_too_large(&big) && attachment_too_large(&big));
+        assert!(!attachable_video(&big));
+        assert!(!video_too_large(&exact), "exactly 100 MB is allowed");
+        // A video's limit isn't a picture's: 30 MB is fine for a video.
+        let mid = file("mid.mov", 30 * 1024 * 1024);
+        assert!(!attachment_too_large(&mid));
+        assert!(attachment_too_large(&file("mid.png", 30 * 1024 * 1024)));
+    }
+
+    #[test]
+    fn a_messages_videos_are_kept_in_attachments_beside_its_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "App", "Make it", TargetRef::None).unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for f in ["bug.MP4", "look.png", "again.webm", "notes.txt"] {
+            std::fs::write(src.join(f), "x").unwrap();
+        }
+        let files: Vec<PathBuf> = ["bug.MP4", "look.png", "notes.txt", "again.webm"].iter().map(|f| src.join(f)).collect();
+        let got = ws.add_attachments(&files).unwrap();
+        let a = ws.attachments_dir();
+        assert_eq!(got, vec![a.join("video-1.mp4"), a.join("picture-1.png"), a.join("video-2.webm")], "in the order attached");
+        assert!(got.iter().all(|p| p.is_file()));
+        // A second message numbers on.
+        assert_eq!(ws.add_attachments(&[src.join("again.webm")]).unwrap(), vec![a.join("video-3.webm")]);
+
+        // A video over 100 MB refuses the whole message before its picture is copied.
+        let big = src.join("long.mov");
+        std::fs::File::create(&big).unwrap().set_len(MAX_VIDEO_BYTES + 1).unwrap();
+        let err = ws.add_attachments(&[src.join("look.png"), big]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
+        assert!(err.message.contains("long.mov") && err.message.contains("videos up to 100 MB"), "{}", err.message);
+        assert!(!a.join("picture-2.png").exists(), "nothing is copied before the refusal");
+    }
+
+    #[test]
+    fn the_builder_is_told_an_attached_video_is_a_file_not_frames() {
+        let root = Path::new("/p");
+        let pic = root.join("attachments/picture-1.png");
+        let vid = root.join("attachments/video-1.mp4");
+        assert_eq!(with_attachments("Fix it", &[], root), "Fix it");
+        let only_pictures = with_attachments("Fix it", std::slice::from_ref(&pic), root);
+        assert_eq!(
+            only_pictures,
+            "Fix it\n\nAttached pictures: attachments/picture-1.png. Open each one with the Read tool; they show what the person means."
+        );
+        let both = with_attachments("Fix it", &[vid.clone(), pic], root);
+        assert!(both.contains("Attached pictures: attachments/picture-1.png."), "{both}");
+        assert!(both.contains("Attached videos: attachments/video-1.mp4."), "{both}");
+        assert!(both.contains("you get the file, not pictures of its frames"), "{both}");
+        assert!(!both.contains("Attached pictures: attachments/video-1.mp4"), "a video isn't listed as a picture: {both}");
     }
 
     #[test]

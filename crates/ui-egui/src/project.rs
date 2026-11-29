@@ -672,17 +672,19 @@ impl CraftApp {
             PictureTarget::Make => self.pending_make_checks += 1,
             PictureTarget::Project(_) => {}
         }
+        // Only a message takes videos; pictures of the original are pictures only.
+        let videos = matches!(target, PictureTarget::Attach(_));
         self.jobs.spawn(tr("Add pictures"), false, move |_| {
-            let refused = oversized_picture_name(&files);
+            let refused = oversized_name(&files, videos);
             Ok(Done::PicturesChecked { files, refused, target })
         });
     }
 
-    /// Add pictures that already passed the worker check to the project prompt box.
+    /// Add pictures and videos that already passed the worker check to the project prompt box.
     fn attach_checked(&mut self, files: Vec<PathBuf>) {
         let list = &mut self.state.project_attachments;
         for f in files {
-            if craft_anything_engine::workspace::is_picture(&f) && !list.contains(&f) {
+            if craft_anything_engine::workspace::is_attachment(&f) && !list.contains(&f) {
                 list.push(f);
             }
         }
@@ -709,9 +711,13 @@ impl CraftApp {
         }
     }
 
-    /// Show the same refusal paste uses.
+    /// Show the same refusal paste uses, or a video's own limit.
     fn show_picture_refused(&mut self, name: &str) {
-        self.toast(trf("{name} can't be attached: a message takes pictures up to 20 MB.", &[("name", name)]), true);
+        if craft_anything_engine::workspace::is_video(Path::new(name)) {
+            self.toast(trf("{name} can't be attached: a message takes videos up to 100 MB.", &[("name", name)]), true);
+        } else {
+            self.toast(trf("{name} can't be attached: a message takes pictures up to 20 MB.", &[("name", name)]), true);
+        }
     }
 
     /// The worker checked the pictures: refuse them, attach them, keep them for Make, or copy
@@ -853,6 +859,11 @@ impl CraftApp {
     fn preview(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
         if let Some(t) = self.previews.get(path) {
             return if let Thumb::Ready(t) = t { Some(t.clone()) } else { None };
+        }
+        // A video has no picture to show (nothing here decodes video): its chip shows its name.
+        if !craft_anything_engine::workspace::is_picture(path) {
+            self.previews.insert(path.to_path_buf(), Thumb::Missing);
+            return None;
         }
         self.previews.insert(path.to_path_buf(), Thumb::Loading);
         let (p, ctx) = (path.to_path_buf(), ctx.clone());
@@ -2274,7 +2285,7 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
                 min_rows: 2,
                 viewport_height: prompt_box::ViewportHeight::Pane(pane_height),
                 text_height_limit: Some(text_limit),
-                attach: Some("Attach pictures (or drop or paste them here)"),
+                attach: Some("Attach pictures or videos (or drop them here; paste pictures)"),
                 previews: &previews,
                 // The one way to pause (Continue picks up where it stopped).
                 stop_button: running.then_some("Pause"),
@@ -2450,11 +2461,13 @@ pub enum PictureTarget {
     Project(PathBuf),
 }
 
-/// The first picture over 20 MB, by display name. Reads file sizes, so run it on a worker.
-fn oversized_picture_name(files: &[PathBuf]) -> Option<String> {
+/// The first picture over 20 MB (or, with `videos`, video over 100 MB), by display name. Reads
+/// file sizes, so run it on a worker.
+fn oversized_name(files: &[PathBuf], videos: bool) -> Option<String> {
+    use craft_anything_engine::workspace::{attachment_too_large, picture_too_large};
     files
         .iter()
-        .find(|f| craft_anything_engine::workspace::picture_too_large(f))
+        .find(|f| if videos { attachment_too_large(f) } else { picture_too_large(f) })
         .map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string()))
 }
 
@@ -2466,8 +2479,8 @@ pub struct Draft {
 }
 
 impl CraftApp {
-    /// Pictures for the next message on the open project (pictures only, once each). The size
-    /// check runs on a worker.
+    /// Pictures and videos for the next message on the open project (once each). The size check
+    /// runs on a worker.
     pub fn attach(&mut self, files: Vec<PathBuf>) {
         if !files.is_empty() {
             let root = self.workspace.as_ref().map(|w| w.root.clone());
@@ -2518,7 +2531,7 @@ impl CraftApp {
                 if files.is_empty() {
                     return Err(tr("There's no picture on the clipboard to paste."));
                 }
-                let refused = oversized_picture_name(&files);
+                let refused = oversized_name(&files, false);
                 Ok(Done::Pasted { project, files, refused })
             });
             // A message sent before the picture is in waits for it (`send_message`).
@@ -2621,7 +2634,7 @@ impl CraftApp {
             }
         };
         let message = prompt_box::with_attachments(&text, &files, &ws.root);
-        let shown = [text.clone(), prompt_box::attached_line(files.len())].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        let shown = [text.clone(), prompt_box::attached_line(&files)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         match self.open_run() {
             Some(run) if run.is_running() => {
                 // It joins the feed when the builder reads it; until then it can be taken back.
@@ -2778,7 +2791,7 @@ mod tests {
         for fail_start in [false, true] {
             for pictures in [false, true] {
                 let d = tempfile::tempdir().unwrap();
-                let shown = ["Repeat these words".to_string(), prompt_box::attached_line(if pictures { 1 } else { 0 })]
+                let shown = ["Repeat these words".to_string(), prompt_box::attached_line(if pictures { &[PathBuf::from("reference.png")][..] } else { &[] })]
                     .into_iter()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
@@ -3263,6 +3276,46 @@ mod tests {
         assert!(app.state.project_input.is_empty() && app.state.project_attachments.is_empty(), "the message went");
         assert!(app.jobs.running().any(|j| j.title == "Attach pictures"), "with its picture");
         assert!(app.pasting().is_none(), "a next paste can start");
+    }
+
+    /// A video goes in the project's prompt box under its own limit: one over 100 MB is refused
+    /// by name, one over a picture's 20 MB is attached, and the message goes with it.
+    #[test]
+    fn a_video_is_attached_up_to_100_mb_and_sent_with_the_message() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.open_workspace(ws);
+        app.state.screen = Screen::Project;
+        let wait = |app: &mut CraftApp, done: &dyn Fn(&CraftApp) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done(app) && std::time::Instant::now() < deadline {
+                app.take_finished_jobs();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let long = d.path().join("long.mov");
+        std::fs::File::create(&long).unwrap().set_len(100 * 1024 * 1024 + 1).unwrap();
+        app.attach(vec![long]);
+        wait(&mut app, &|a| !a.state.toasts.is_empty());
+        assert!(app.state.toasts.iter().any(|(t, error)| *error && t.contains("long.mov") && t.contains("videos up to 100 MB")), "{:?}", app.state.toasts);
+        assert!(app.state.project_attachments.is_empty(), "a refused video isn't attached");
+
+        let clip = d.path().join("bug.mp4");
+        std::fs::File::create(&clip).unwrap().set_len(30 * 1024 * 1024).unwrap();
+        let shot = d.path().join("shot.png");
+        std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+        app.attach(vec![clip.clone(), shot.clone()]);
+        wait(&mut app, &|a| a.state.project_attachments.len() == 2);
+        assert_eq!(app.state.project_attachments, vec![clip, shot], "a 30 MB video is within its limit");
+        app.state.project_input = "It crashes here".into();
+        app.send_message();
+        let sent = |a: &CraftApp| a.state.feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text() == "It crashes here\n(1 picture and 1 video attached)"));
+        wait(&mut app, &sent);
+        assert!(sent(&app), "{:?}", app.state.feed);
+        assert!(root.join("attachments/video-1.mp4").is_file(), "the video is kept in the project like a picture");
+        assert!(root.join("attachments/picture-1.png").is_file());
     }
 
     /// Checking a Make picture finishes after the person opened a project: it still belongs to the
