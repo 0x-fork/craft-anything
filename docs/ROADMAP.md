@@ -234,15 +234,14 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       run it elsewhere. `cd` targets, path operands and the project root (including `.` and `./`)
       are followed through links before comparison; a quoted or escaped delete name (`r\m`,
       `"rm"`) is still seen as a delete. A nested shell that also contains a delete (`sh -c`,
-      `cmd /c`, `powershell -Command`) is refused rather than parsed. Engine regressions cover those cases; the `../reports`
-      regression fails on the old check
+      `cmd /c`, `powershell -Command`) is refused rather than parsed. `build_command_run` asks
+      under the shell that runs it (`CommandShell`) and still resolves from app/. Engine regressions
+      cover those cases; the `../reports` regression fails on the old check
       — claimed: AlexJoaquimPereira, branch bugfix/2485-relative-delete-after-cd
 - [ ] Auto mode's delete check has not been run on Windows. A Windows UNC path was reported as
       read as relative; drive-relative `D:foo` and root-relative `\foo` paths, and junctions, are
       also uncovered by the Linux tests. Treat them as outside and test them with a live `cmd /C`
       and PowerShell
-- [ ] When #2535 lands, pass its `CommandShell` approval name to `approve_in` in
-      `build_command_run` instead of `"Bash"`, so a Windows `cmd /C` command is approved as Cmd
 - [ ] **decision** First-time contributors' CI: GitHub holds their runs for approval, so their PRs
       show no `gate` run (#490 and #413 were among them). Approve each push, or
       change the repository's approval setting
@@ -866,6 +865,16 @@ Owner: open · Status: todo
 - [x] A key from the model's maker pasted for OpenRouter (Kimi's own, for Kimi K3.1 Pro) got only
       "OpenRouter answered 401: Missing Authentication header" (#1506): OpenRouter's 401 now says
       it takes its own key (`sk-or-…`), and Detect's hint says so before it's pasted
+- [x] OpenRouter's free models were in the list a key brings, but nothing said which were free or
+      which couldn't call tools (#2504). The list now reads each entry's `pricing`,
+      `supported_parameters` and `context_length`: its rows say "free" and "no tools", the status
+      line counts the free ones, and a picked model that is free, can't call tools or has a window
+      under 32k tokens says so before it's added. `ai models` returns the same as `details`
+      - claimed: ilijachrchev, branch feature/2504-openrouter-models
+- [ ] Check #2504 live with a real OpenRouter key: the free models are marked, and a build on one
+      runs (or stops at its daily limit with a plain message)
+- [ ] An OpenRouter AI has no headless way to list its models from MCP (`ai_models_list` covers
+      catalogue-capable coding agents only); the CLI's `ai models` does
 - [x] A saved fal.ai key reaches an API-key build's asset tools; every call said "No fal.ai key"
       (#923). Outside a project the tools now say that instead. Not checked with a real fal.ai key
       or API build
@@ -2093,6 +2102,15 @@ Gaps found while using the app for real projects.
       picture on hover, decoded on a worker
 - [x] A picture over 20 MB dropped on a prompt box or picked in its dialog is refused when it's
       added, as a paste does (`workspace::attachable_picture`), before anything is copied
+- [x] A project's prompt box takes videos (MP4, WebM, MOV) up to 100 MB beside pictures (#1788):
+      picked or dropped, refused by name when too large, kept in `attachments/` as `video-N.ext`,
+      listed to the builder as files it gets without frames (`workspace::with_attachments`), and
+      counted in the feed ("1 picture and 1 video attached"); the box says the builder gets the
+      file, not frames (claimed: ilijachrchev, branch feature/1788-attach-videos)
+- [ ] Give builders that can't watch video a few frames of an attached video as pictures (#1788).
+      Needs a pure-Rust decoder for the codecs these files carry (H.264, HEVC, VP8/VP9, AV1)
+      under an allowed licence (craft-contrib `standards/licences.md`) and no new external
+      program; none was found, so the builder gets only the file and its path today
 - [ ] When the builder decides a question, show the question and its choice as an answered card
       in the feed (the run sees only the tool call today; the builder's words say what it chose)
 - [x] A question's own cost: a forked Claude Code session reports the whole session's running
@@ -2647,6 +2665,21 @@ Gaps found while using the app for real projects.
       loads the workbench list in Deep mode; it used to only switch screens, so the workbench showed nothing (#1107)
       A busy session retries its snapshot on a timer, including when no previous target was open.
       — claimed: Agapenordev, branch bugfix/r2.9-workbench-opens-project-target
+- [x] A raw stream per agent (#547): what each AI is sent and sends back (messages, tool calls with
+      their JSON, tool results, summaries), capped and redacted as the journal redacts, in a Raw tab
+      of the Advanced console (one tab per agent, filters) that is off by default, and from the CLI
+      (`chat --raw`)
+      - claimed: ilijachrchev, branch feature/547-raw-agent-stream
+- [ ] Coding agents in the raw stream: their tool results in full and their own compactions. Today
+      it gets what their events carry (text, tool calls with input, a result's one-line summary);
+      only the built-in API loop sends full results and summaries. Part of #547.
+- [ ] The raw stream also keeps each turn's request as sent (system prompt, tool list, the
+      history), behind its own filter, so a turn's input tokens can be read. Part of #547.
+- [ ] A build's other agents (checker, extractor, questions about the build) and compare mode's two
+      AIs get raw streams under their own names; today a build's agent events go to one
+      "Build: <project>" stream. Part of #547.
+- [ ] Read an agent's raw stream over MCP. The record lives in `crates/ai` (L5), so it needs a way
+      for that layer to register tools (R1.7) or a home in the engine. Part of #547.
 - [x] The workbench's Saved findings list shows what studies already saved, by kind (functions,
       strings, imports, call graph, decompiled, other; `core_evidence_groups_list`), without running
       anything again, and "Ask about this" on a record attaches it to the next chat message, so the
@@ -3043,6 +3076,18 @@ Owner: open · Status: in progress
       skipped names count against the walk's entry and consecutive-failure limits. Inventories
       retain readable siblings and disclose partial coverage (CodeRabbit on #2101).
       — claimed: Afloat16, branch bugfix/r3.11-unreadable-entry-names-20261119
+- [x] Decode every WebAssembly function body in `crates/disasm` into the same `Insn` shape the
+      x86 and ARM decoders produce, with structured branch targets resolved to file offsets,
+      bounded and never panicking on hostile input (#175, first of three PRs)
+      - claimed: ilijachrchev, branch feature/175-wasm-decode
+      `disasm::wasm::decode_module`; not reachable from a tool yet (the third PR below).
+- [ ] Build WebAssembly basic blocks and a control-flow graph from the decoded bodies (block,
+      loop, if/else, br, br_if, br_table, the br_on family, try_table and legacy try/catch), and
+      a call graph from direct calls, with calls to imports kept as edges to the import (#175,
+      second PR). Exception edges from `try_table` catches are not decoded as branches yet.
+- [ ] List and show WebAssembly functions through the existing native function tools in Clean
+      room, with honest coverage and no pseudo-C at first (#175, third PR); until then
+      `image::mode_for` still maps WebAssembly to no mode.
 
 ### R3.12 Format parser correctness
 

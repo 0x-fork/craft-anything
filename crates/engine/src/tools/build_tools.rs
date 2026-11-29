@@ -6,7 +6,7 @@
 //! dev servers are refused, anything else asks the person (or goes ahead in Auto mode, except
 //! what's never done unasked). Ids follow docs/tool-ids.md.
 
-use super::interaction_tools::{approve, approve_in, command_deletes_outside, inbox, inside, really_inside, resolve, workspace_of};
+use super::interaction_tools::{CommandShell, approve, approve_in, command_deletes_outside, inbox, inside, really_inside, resolve, workspace_of};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::workspace::Workspace;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -520,18 +520,22 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let ws = workspace(ctx)?;
     let app = ws.app_dir();
     std::fs::create_dir_all(&app).map_err(|e| ToolError::io(app.display(), e))?;
-    // Commands here run in app/, so approval and the recheck must resolve paths from there.
+    // Asked under the name of the shell that runs it, so a command cmd reads differently isn't
+    // judged as Bash would read it. Commands run in app/, so the approval and recheck resolve
+    // paths from there too.
+    let shell = CommandShell::for_build_commands();
     let deletes_before = command_deletes_outside(&p.command, &ws, &app);
-    approve_in(ctx, "Bash", &json!({"command": p.command}), &app)?.map_err(refused)?;
+    approve_in(ctx, shell.approval_name(), &json!({"command": p.command}), &app)?.map_err(refused)?;
     if !deletes_before && command_deletes_outside(&p.command, &ws, &app) {
         return Err(ToolError::invalid("This command's delete now reaches outside the project; check the path and run it again."));
     }
     let inner = app.join("app");
     let had_inner = inner.is_dir();
-    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+    // The same value the approval was asked under: Unknown never comes from here.
+    let (program, flag) = if shell == CommandShell::Cmd { ("cmd", "/C") } else { ("sh", "-c") };
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
-    let out = Process::new(shell)
+    let out = Process::new(program)
         .args([flag, p.command.as_str()])
         .cwd(&app)
         .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200)))

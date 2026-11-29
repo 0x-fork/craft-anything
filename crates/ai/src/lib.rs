@@ -26,6 +26,7 @@ mod pace;
 pub mod price;
 pub mod prompt;
 pub mod providers;
+pub mod raw;
 pub mod rebuild;
 pub mod ssh;
 pub mod window;
@@ -273,6 +274,19 @@ fn kind_env_key_with(kind: BackendKind, base: Option<&str>, get: impl Fn(&str) -
     keys::env_var(kind).and_then(get).filter(|k| !k.trim().is_empty())
 }
 
+/// The key a model listing uses: the one given (trimmed), else the kind's or the address's own
+/// environment key; none is an error that says where a key goes.
+fn listing_key(kind: BackendKind, base: Option<&str>, key: Option<String>) -> Result<String, ToolError> {
+    key.map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .or_else(|| kind_env_key(kind, base))
+        .or_else(|| base.and_then(|b| go_env_key(b).or_else(|| providers::env_key(b))))
+        .ok_or_else(|| {
+            ToolError::new(ErrorCode::BadSettings, "No API key was given.")
+                .with_remediation(format!("Paste the key, or set {}.", keys::env_var(kind).unwrap_or("an API key")))
+        })
+}
+
 /// The OpenCode Go key from the environment, when the base URL is its own. A blank value counts as
 /// unset, so the other name is still tried.
 fn go_env_key(base: &str) -> Option<String> {
@@ -490,6 +504,14 @@ pub enum AgentEvent {
         remediation: Option<String>,
         /// A log with everything known about the failure, to open and inspect.
         log: Option<std::path::PathBuf>,
+    },
+    /// Text for the raw stream only ([`raw`]), already redacted: what a tool gave the agent in
+    /// full, or the summary that replaced older context. Nothing else shows it.
+    Raw {
+        kind: raw::RawKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        text: String,
     },
 }
 
@@ -1528,17 +1550,23 @@ impl AiHub {
         Self::list_models_within(kind, base_url, key, SERVER_ANSWER_WAIT)
     }
 
+    /// [`AiHub::list_models_at`] with what each entry says: OpenRouter's list marks free models,
+    /// ones without tool calls and context windows (#2504); other services' entries are plain ids.
+    /// Blocking (bounded); run it off the UI thread.
+    pub fn list_model_details_at(&self, kind: BackendKind, base_url: Option<&str>, key: Option<String>) -> Result<Vec<openai::ListedModel>, ToolError> {
+        if kind != BackendKind::Openrouter {
+            return self.list_models_at(kind, base_url, key).map(|ids| ids.into_iter().map(openai::ListedModel::plain).collect());
+        }
+        let base = base_url.map(|b| b.trim().trim_end_matches('/')).filter(|b| !b.is_empty());
+        openai::OpenAi::openrouter(base, listing_key(kind, base, key)?, "").list_model_details(Duration::from_secs(10))
+    }
+
     /// [`AiHub::list_models_at`], giving a server `wait` to list its models once reached.
     fn list_models_within(kind: BackendKind, base_url: Option<&str>, key: Option<String>, wait: Duration) -> Result<Vec<String>, ToolError> {
         let base = base_url.map(|b| b.trim().trim_end_matches('/')).filter(|b| !b.is_empty());
         let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
         let t = Duration::from_secs(10);
-        let need = |key: Option<String>| {
-            key.or_else(|| kind_env_key(kind, base)).or_else(|| base.and_then(|b| go_env_key(b).or_else(|| providers::env_key(b)))).ok_or_else(|| {
-                ToolError::new(ErrorCode::BadSettings, "No API key was given.")
-                    .with_remediation(format!("Paste the key, or set {}.", keys::env_var(kind).unwrap_or("an API key")))
-            })
-        };
+        let need = |key: Option<String>| listing_key(kind, base, key);
         match kind {
             BackendKind::Anthropic => anthropic::Anthropic::new(base, need(key)?, "").list_models(t),
             BackendKind::Openai => openai::OpenAi::official(base, need(key)?, "").list_models(t),

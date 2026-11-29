@@ -383,6 +383,14 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
             }
         });
     });
+    row(
+        ui,
+        "Raw agent stream",
+        "Adds a Raw tab to the Advanced console: everything each AI is sent and sends back, as it happens, with secrets hidden. It's kept in memory on this computer and never sent anywhere.",
+        |ui| {
+            widgets::toggle(ui, &mut app.state.show_raw, "Show the Raw tab");
+        },
+    );
     one_control(ui, "Show the welcome again", "Runs the first-run steps next time.", |ui| {
         if widgets::secondary(ui, Some("refresh-cw"), "Reset").clicked() {
             app.settings.first_run_done = false;

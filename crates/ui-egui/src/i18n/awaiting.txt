@@ -84,6 +84,37 @@ Sending your answer…
 UI scale
 UI scale percentage
 Reset UI scale
+{name} can't be attached: a message takes videos up to 100 MB.
+Attach pictures or videos
+Pictures and videos
+Videos
+Attach pictures or videos (or drop them here; paste pictures)
+The builder gets videos as files, not as pictures of their frames.
+(1 video attached)
+({n} videos attached)
+(1 picture and 1 video attached)
+({n} pictures and 1 video attached)
+(1 picture and {n} videos attached)
+({p} pictures and {v} videos attached)
+Copy this entry
+Longer than shown here: Copy takes all of it.
+Nothing here with these filters.
+Nothing recorded yet
+Show the Raw tab
+What an AI is sent and sends back shows here as it happens: messages, tool calls with their JSON, tool results and summaries. Secrets are hidden. It stays on this computer.
+cut to fit
+failed
+showing the newest {n}
+streaming
+succeeded
+{n} entries, {kb} KB kept
+{n} older ones let go
+Free models have their own daily request limits and can be busy.
+This model can't call tools, so builds ask it in plain text, which works less well.
+Its context window is only {tokens} tokens, so long builds may not fit.
+{n} models found, {free} free
+free
+no tools
 Coding agents
 Many sign in with your own subscription, so no key is needed.
 An API key, billed per use, or a model server such as llama.cpp.

@@ -2298,6 +2298,36 @@ fn a_model_list_handles_missing_api_and_padded_ids() {
     assert_eq!(list, vec!["openai/gpt-4o-mini", "anthropic/claude-sonnet-4-5"]);
 }
 
+/// #2504: OpenRouter's list says which models are free (both prices zero, written as decimal text),
+/// which can't call tools and how long their context is. A `:free` id with no prices is free; a
+/// price that is missing or unreadable, or only one of two zero, is not; an entry that lists no
+/// parameters says nothing about tools. Plain `models` ids are unchanged.
+#[test]
+fn openrouter_lists_which_models_are_free_and_which_take_tools() {
+    let models = json!({"data":[
+        {"id":"vendor/paid","pricing":{"prompt":"0.000003","completion":"0.000015"},"supported_parameters":["tools","temperature"],"context_length":200000},
+        {"id":"vendor/small:free","pricing":{"prompt":"0","completion":"0"},"supported_parameters":["temperature"],"context_length":8192},
+        {"id":"vendor/zero","pricing":{"prompt":"0.0","completion":0}},
+        {"id":"vendor/bare:free"},
+        {"id":"vendor/half:free","pricing":{"prompt":"0"}},
+        {"id":"vendor/odd","pricing":{"prompt":"free","completion":"0"}},
+        {"id":"openrouter/auto","pricing":{"prompt":"-1","completion":"-1"}},
+    ]})
+    .to_string();
+    let (url, seen) = mock(vec![(200, "application/json", models)]);
+    let (h, _dir) = hub();
+    let list = h.list_model_details_at(BackendKind::Openrouter, Some(&url), Some(" sk-or-test ".into())).unwrap();
+    let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["vendor/paid", "vendor/small:free", "vendor/zero", "vendor/bare:free", "vendor/half:free", "vendor/odd", "openrouter/auto"]);
+    let free: Vec<&str> = list.iter().filter(|m| m.free).map(|m| m.id.as_str()).collect();
+    assert_eq!(free, ["vendor/small:free", "vendor/zero", "vendor/bare:free"]);
+    assert_eq!(list[0].tools, Some(true));
+    assert_eq!(list[1].tools, Some(false));
+    assert_eq!(list[2].tools, None, "no parameters listed says nothing");
+    assert_eq!((list[0].context_length, list[1].context_length, list[2].context_length), (Some(200000), Some(8192), None));
+    assert_eq!(seen.lock().unwrap()[0].header("authorization"), Some("Bearer sk-or-test"), "the typed key, trimmed");
+}
+
 /// #369: when OpenRouter has no provider that supports tools for a model (404 once only those are
 /// asked for), the turn goes on with the text protocol instead of failing; the first request
 /// required parameters, the second sends no tools.

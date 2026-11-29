@@ -1192,15 +1192,18 @@ impl Workspace {
         write_atomic(&self.root.join(ASSETS), &json)
     }
 
-    /// Pictures attached to messages (what the person wants changed), kept apart from the
-    /// pictures of the original.
+    /// Pictures and videos attached to messages (what the person wants changed), kept apart
+    /// from the pictures of the original.
     pub fn attachments_dir(&self) -> PathBuf {
         self.root.join("attachments")
     }
 
-    /// Copy a message's pictures into attachments/. Returns where each one went.
+    /// Copy a message's pictures and videos into attachments/ (picture-N.ext, video-N.ext).
+    /// Returns where each one went. Other files are skipped. All or nothing: a file over its
+    /// kind's limit (by its size, or by what is read from it) or a failed copy leaves
+    /// attachments/ as it was.
     pub fn add_attachments(&self, files: &[PathBuf]) -> Result<Vec<PathBuf>, ToolError> {
-        copy_pictures(&self.attachments_dir(), files)
+        copy_attachments(&self.attachments_dir(), files, &mut |p| open_regular_file(p).map(|(f, _)| Box::new(f) as Box<dyn std::io::Read>))
     }
     pub fn checks_dir(&self) -> PathBuf {
         self.root.join("checks")
@@ -1536,12 +1539,8 @@ fn pictures_in(dir: &Path) -> Vec<PathBuf> {
 fn copy_pictures(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>, ToolError> {
     // Check the whole list first: a mixed add must not leave the valid pictures half-copied when
     // one is too large.
-    for f in files {
-        if picture_too_large(f) {
-            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
-            return Err(ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes pictures up to 20 MB."))
-                .with_remediation("Attach a smaller picture, or save it as a JPEG."));
-        }
+    if let Some(f) = files.iter().find(|f| picture_too_large(f)) {
+        return Err(attachment_refusal(f));
     }
     std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
     let mut next = pictures_in(dir).iter().map(|p| picture_number(p)).max().unwrap_or(0);
@@ -1594,6 +1593,224 @@ pub fn picture_too_large(p: &Path) -> bool {
 /// size, so not while drawing.
 pub fn attachable_picture(p: &Path) -> bool {
     is_picture(p) && p.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_PICTURE_BYTES)
+}
+
+/// Video types a message can carry. The builder gets the file itself, not pictures of its frames
+/// (nothing here decodes video).
+pub fn is_video(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp4", "webm", "mov"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The largest video a message sends ([`Workspace::add_attachments`] refuses bigger files).
+pub const MAX_VIDEO_BYTES: u64 = 100 * 1024 * 1024;
+
+/// What a message's attachment is, by its name: a picture the builder can look at, or a video it
+/// gets as a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Picture,
+    Video,
+}
+
+impl AttachmentKind {
+    /// The largest file of this kind a message takes.
+    pub fn max_bytes(self) -> u64 {
+        match self {
+            AttachmentKind::Picture => MAX_PICTURE_BYTES,
+            AttachmentKind::Video => MAX_VIDEO_BYTES,
+        }
+    }
+}
+
+/// A picture or a video, by its name; `None` for anything a message can't carry.
+pub fn attachment_kind(p: &Path) -> Option<AttachmentKind> {
+    if is_picture(p) {
+        Some(AttachmentKind::Picture)
+    } else if is_video(p) {
+        Some(AttachmentKind::Video)
+    } else {
+        None
+    }
+}
+
+/// Whether a message can carry this kind of file (a picture or a video), by its name.
+pub fn is_attachment(p: &Path) -> bool {
+    attachment_kind(p).is_some()
+}
+
+/// Whether `p` is a video larger than a message can take. Reads its size, so not while drawing.
+pub fn video_too_large(p: &Path) -> bool {
+    is_video(p) && p.metadata().is_ok_and(|m| m.is_file() && m.len() > MAX_VIDEO_BYTES)
+}
+
+/// A video file a message can take: a video ([`is_video`]) of at most 100 MB. Reads its size, so
+/// not while drawing.
+pub fn attachable_video(p: &Path) -> bool {
+    is_video(p) && p.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_VIDEO_BYTES)
+}
+
+/// Whether `p` is a picture or video larger than a message takes. Reads its size, so not while
+/// drawing.
+pub fn attachment_too_large(p: &Path) -> bool {
+    picture_too_large(p) || video_too_large(p)
+}
+
+/// The refusal for an attachment over its kind's limit, naming the file and the limit.
+fn attachment_refusal(p: &Path) -> ToolError {
+    attachment_refusal_as(p, if is_video(p) { AttachmentKind::Video } else { AttachmentKind::Picture })
+}
+
+/// [`attachment_refusal`] for a file whose kind is already known.
+fn attachment_refusal_as(p: &Path, kind: AttachmentKind) -> ToolError {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+    if kind == AttachmentKind::Video {
+        ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes videos up to 100 MB."))
+            .with_remediation("Attach a shorter clip, or save it at a lower resolution.")
+    } else {
+        ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes pictures up to 20 MB."))
+            .with_remediation("Attach a smaller picture, or save it as a JPEG.")
+    }
+}
+
+/// Opens an attachment for reading ([`Workspace::add_attachments`] opens the file itself; tests
+/// put a stand-in reader there).
+type OpenAttachment<'a> = dyn FnMut(&Path) -> Result<Box<dyn std::io::Read>, ToolError> + 'a;
+
+/// Copy a message's pictures and videos into `dir` as picture-N.ext and video-N.ext, numbering on
+/// from what's there, in the order given; other files are skipped. All or nothing: each file is
+/// first copied to a temporary name in `dir`, read no further than its kind's limit (the file can
+/// grow after its size was checked), and only once every copy has worked are they renamed.
+/// On any failure what this call wrote is removed.
+fn copy_attachments(dir: &Path, files: &[PathBuf], open: &mut OpenAttachment) -> Result<Vec<PathBuf>, ToolError> {
+    // Refuse a file that is already too large before anything is written, by name.
+    if let Some(f) = files.iter().find(|f| attachment_too_large(f)) {
+        return Err(attachment_refusal(f));
+    }
+    let wanted: Vec<(&PathBuf, AttachmentKind)> =
+        files.iter().filter_map(|f| attachment_kind(f).map(|k| (f, k))).filter(|(f, _)| f.metadata().is_ok_and(|m| m.is_file())).collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+    let mut next_picture = pictures_in(dir).iter().map(|p| picture_number(p)).max().unwrap_or(0);
+    let mut next_video = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| video_number(&e.path())).max().unwrap_or(0);
+    let mut staged = Staged::default();
+    for (f, kind) in wanted {
+        let (prefix, next, fallback) = match kind {
+            AttachmentKind::Picture => ("picture", &mut next_picture, "png"),
+            AttachmentKind::Video => ("video", &mut next_video, "mp4"),
+        };
+        *next = next.saturating_add(1);
+        let ext = f.extension().and_then(|e| e.to_str()).unwrap_or(fallback).to_ascii_lowercase();
+        let to = dir.join(format!("{prefix}-{next}.{ext}"));
+        let tmp = staged.reserve(dir)?;
+        copy_capped(open(f)?, &tmp.1, f, kind)?;
+        staged.files.push((tmp.0, to));
+        staged.pending = None;
+    }
+    staged.commit()
+}
+
+/// N in `video-N.ext`, for numbering.
+fn video_number(p: &Path) -> Option<u32> {
+    p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("video-")).and_then(|n| n.parse().ok())
+}
+
+/// Copy `from` into the temporary file `to`, reading at most one byte past `kind`'s limit: a file
+/// that turns out larger than its size said is refused like one that was too large to begin with.
+fn copy_capped(from: Box<dyn std::io::Read>, mut to: &std::fs::File, source: &Path, kind: AttachmentKind) -> Result<(), ToolError> {
+    use std::io::Read as _;
+    let max = kind.max_bytes();
+    let copied = std::io::copy(&mut from.take(max.saturating_add(1)), &mut to).map_err(|e| ToolError::io(source.display(), e))?;
+    if copied > max {
+        return Err(attachment_refusal_as(source, kind));
+    }
+    to.sync_all().map_err(|e| ToolError::io(source.display(), e))
+}
+
+/// The copies a call has written so far: temporary files and the names they get once every copy
+/// has worked. Dropping it before [`Staged::commit`] removes them, so a failure leaves nothing.
+#[derive(Default)]
+struct Staged {
+    /// (temporary file, final name), in the order attached.
+    files: Vec<(PathBuf, PathBuf)>,
+    /// Renamed already, removed again if a later rename fails.
+    done: Vec<PathBuf>,
+    /// The temporary file being written, not yet in `files`.
+    pending: Option<PathBuf>,
+}
+
+impl Staged {
+    /// A new, empty temporary file in `dir`, under a name no attachment has (starts with a dot).
+    fn reserve(&mut self, dir: &Path) -> Result<(PathBuf, std::fs::File), ToolError> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for _ in 0..64 {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = dir.join(format!(".attaching-{}-{n}", std::process::id()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => {
+                    self.pending = Some(tmp.clone());
+                    return Ok((tmp, file));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(ToolError::io(tmp.display(), e)),
+            }
+        }
+        Err(ToolError::io(dir.display(), std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not reserve an unused temporary file")))
+    }
+
+    /// Give every copy its name. If one rename fails, the ones already renamed are removed too.
+    fn commit(mut self) -> Result<Vec<PathBuf>, ToolError> {
+        while !self.files.is_empty() {
+            let (tmp, to) = self.files.remove(0);
+            self.pending = Some(tmp.clone());
+            if to.exists() {
+                return Err(ToolError::io(to.display(), std::io::Error::new(std::io::ErrorKind::AlreadyExists, "another attachment took this name")));
+            }
+            std::fs::rename(&tmp, &to).map_err(|e| ToolError::io(to.display(), e))?;
+            self.pending = None;
+            self.done.push(to);
+        }
+        Ok(std::mem::take(&mut self.done))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let left = self.files.iter().map(|(tmp, _)| tmp).chain(&self.done).chain(&self.pending);
+        for p in left {
+            if let Err(e) = std::fs::remove_file(p)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("couldn't remove {} after a failed attach: {e}", p.display());
+            }
+        }
+    }
+}
+
+/// What the builder is told after a message's text: where its pictures are, so it opens them,
+/// and where its videos are, said plainly to be files and not frames.
+pub fn with_attachments(text: &str, files: &[PathBuf], root: &Path) -> String {
+    let list = |kind: AttachmentKind| {
+        files
+            .iter()
+            .filter(|p| attachment_kind(p) == Some(kind))
+            .map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string().replace('\\', "/"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (pictures, videos) = (list(AttachmentKind::Picture), list(AttachmentKind::Video));
+    let mut out = text.to_string();
+    if !pictures.is_empty() {
+        out.push_str(&format!("\n\nAttached pictures: {pictures}. Open each one with the Read tool; they show what the person means."));
+    }
+    if !videos.is_empty() {
+        out.push_str(&format!(
+            "\n\nAttached videos: {videos}. These are video files: you get the file, not pictures of its frames. \
+             Watch one only if your tools can play video; otherwise work from the message, and say that you couldn't watch it."
+        ));
+    }
+    out
 }
 
 /// Where pictures pasted from the clipboard wait until their message is sent: this person's own
@@ -1710,6 +1927,159 @@ mod tests {
         let err = ws.add_attachments(&[big]).unwrap_err();
         assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
         assert!(!ws.attachments_dir().join("picture-1.png").exists());
+    }
+
+    #[test]
+    fn a_message_takes_mp4_webm_and_mov_videos_up_to_100_mb() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, len: u64| {
+            let p = dir.path().join(name);
+            std::fs::File::create(&p).unwrap().set_len(len).unwrap();
+            p
+        };
+        let (mp4, webm, mov) = (file("a.mp4", 10), file("b.WEBM", 10), file("c.Mov", 10));
+        let exact = file("exact.mp4", MAX_VIDEO_BYTES);
+        let big = file("big.mp4", MAX_VIDEO_BYTES + 1);
+        for yes in [&mp4, &webm, &mov, &exact] {
+            assert!(attachable_video(yes), "{}", yes.display());
+            assert_eq!(attachment_kind(yes), Some(AttachmentKind::Video));
+        }
+        for other in [file("d.mkv", 10), file("e.avi", 10), file("f.txt", 10)] {
+            assert_eq!(attachment_kind(&other), None, "{}", other.display());
+            assert!(!attachable_video(&other));
+        }
+        assert_eq!(attachment_kind(&file("g.png", 10)), Some(AttachmentKind::Picture));
+        assert!(video_too_large(&big) && attachment_too_large(&big));
+        assert!(!attachable_video(&big));
+        assert!(!video_too_large(&exact), "exactly 100 MB is allowed");
+        // A video's limit isn't a picture's: 30 MB is fine for a video.
+        let mid = file("mid.mov", 30 * 1024 * 1024);
+        assert!(!attachment_too_large(&mid));
+        assert!(attachment_too_large(&file("mid.png", 30 * 1024 * 1024)));
+    }
+
+    #[test]
+    fn a_messages_videos_are_kept_in_attachments_beside_its_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "App", "Make it", TargetRef::None).unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for f in ["bug.MP4", "look.png", "again.webm", "notes.txt"] {
+            std::fs::write(src.join(f), "x").unwrap();
+        }
+        let files: Vec<PathBuf> = ["bug.MP4", "look.png", "notes.txt", "again.webm"].iter().map(|f| src.join(f)).collect();
+        let got = ws.add_attachments(&files).unwrap();
+        let a = ws.attachments_dir();
+        assert_eq!(got, vec![a.join("video-1.mp4"), a.join("picture-1.png"), a.join("video-2.webm")], "in the order attached");
+        assert!(got.iter().all(|p| p.is_file()));
+        // A second message numbers on.
+        assert_eq!(ws.add_attachments(&[src.join("again.webm")]).unwrap(), vec![a.join("video-3.webm")]);
+
+        // A video over 100 MB refuses the whole message before its picture is copied.
+        let big = src.join("long.mov");
+        std::fs::File::create(&big).unwrap().set_len(MAX_VIDEO_BYTES + 1).unwrap();
+        let err = ws.add_attachments(&[src.join("look.png"), big]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
+        assert!(err.message.contains("long.mov") && err.message.contains("videos up to 100 MB"), "{}", err.message);
+        assert!(!a.join("picture-2.png").exists(), "nothing is copied before the refusal");
+    }
+
+    /// Every name in `dir`, temporary copies included.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_video_that_grows_past_100_mb_after_its_size_check_is_refused_while_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let attachments = dir.path().join("attachments");
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let (pic, vid) = (src.join("look.png"), src.join("clip.mp4"));
+        std::fs::write(&pic, "x").unwrap();
+        std::fs::write(&vid, "small").unwrap();
+        assert!(!attachment_too_large(&vid), "it passes the size check");
+        // Between the check and the copy, the video grows to one byte over the limit.
+        let mut open = |p: &Path| {
+            if p == vid {
+                std::fs::OpenOptions::new().write(true).open(p).unwrap().set_len(MAX_VIDEO_BYTES + 1).unwrap();
+            }
+            open_regular_file(p).map(|(f, _)| Box::new(f) as Box<dyn std::io::Read>)
+        };
+        let err = copy_attachments(&attachments, &[pic.clone(), vid.clone()], &mut open).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
+        assert!(err.message.contains("clip.mp4") && err.message.contains("videos up to 100 MB"), "{}", err.message);
+        assert_eq!(names_in(&attachments), Vec::<String>::new(), "neither the picture nor a part of the video is kept");
+
+        // Exactly the limit is still copied whole.
+        std::fs::OpenOptions::new().write(true).open(&vid).unwrap().set_len(MAX_VIDEO_BYTES).unwrap();
+        let mut open = |p: &Path| open_regular_file(p).map(|(f, _)| Box::new(f) as Box<dyn std::io::Read>);
+        let got = copy_attachments(&attachments, &[vid], &mut open).unwrap();
+        assert_eq!(got, vec![attachments.join("video-1.mp4")]);
+        assert_eq!(std::fs::metadata(&got[0]).unwrap().len(), MAX_VIDEO_BYTES);
+        assert_eq!(names_in(&attachments), ["video-1.mp4"]);
+    }
+
+    /// Gives a few bytes, then fails, as a disk or a network share can partway through a read.
+    struct FailsPartway(bool);
+
+    impl std::io::Read for FailsPartway {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(std::io::Error::other("the drive went away"));
+            }
+            let n = buf.len().min(3);
+            buf[..n].fill(b'x');
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_failure_on_the_second_file_leaves_attachments_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "App", "Make it", TargetRef::None).unwrap();
+        let a = ws.attachments_dir();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for f in ["one.png", "two.mp4", "three.png"] {
+            std::fs::write(src.join(f), "x").unwrap();
+        }
+        // An earlier message's picture stays.
+        assert_eq!(ws.add_attachments(&[src.join("one.png")]).unwrap(), vec![a.join("picture-1.png")]);
+
+        let files: Vec<PathBuf> = ["one.png", "two.mp4", "three.png"].iter().map(|f| src.join(f)).collect();
+        let mut opened = 0;
+        let mut open = |p: &Path| -> Result<Box<dyn std::io::Read>, ToolError> {
+            opened += 1;
+            if opened == 2 { Ok(Box::new(FailsPartway(false))) } else { open_regular_file(p).map(|(f, _)| Box::new(f) as Box<dyn std::io::Read>) }
+        };
+        let err = copy_attachments(&a, &files, &mut open).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FileError, "{err:?}");
+        assert!(err.message.contains("two.mp4"), "the error names the file: {}", err.message);
+        assert_eq!(opened, 2, "the third file isn't read after the second failed");
+        assert_eq!(names_in(&a), ["picture-1.png"], "the first file's copy and the second's partial copy are gone");
+
+        // Sent again once it can be read, it numbers on from what's kept.
+        let got = ws.add_attachments(&files).unwrap();
+        assert_eq!(got, vec![a.join("picture-2.png"), a.join("video-1.mp4"), a.join("picture-3.png")]);
+        assert_eq!(names_in(&a), ["picture-1.png", "picture-2.png", "picture-3.png", "video-1.mp4"]);
+    }
+
+    #[test]
+    fn the_builder_is_told_an_attached_video_is_a_file_not_frames() {
+        let root = Path::new("/p");
+        let pic = root.join("attachments/picture-1.png");
+        let vid = root.join("attachments/video-1.mp4");
+        assert_eq!(with_attachments("Fix it", &[], root), "Fix it");
+        let only_pictures = with_attachments("Fix it", std::slice::from_ref(&pic), root);
+        assert_eq!(only_pictures, "Fix it\n\nAttached pictures: attachments/picture-1.png. Open each one with the Read tool; they show what the person means.");
+        let both = with_attachments("Fix it", &[vid.clone(), pic], root);
+        assert!(both.contains("Attached pictures: attachments/picture-1.png."), "{both}");
+        assert!(both.contains("Attached videos: attachments/video-1.mp4."), "{both}");
+        assert!(both.contains("you get the file, not pictures of its frames"), "{both}");
+        assert!(!both.contains("Attached pictures: attachments/video-1.mp4"), "a video isn't listed as a picture: {both}");
     }
 
     #[test]

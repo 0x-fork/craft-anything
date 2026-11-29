@@ -3,6 +3,7 @@
 use crate::output::Format;
 use crate::{Cli, INTERRUPTED, emit, fail, make_engine, out};
 use clap::{Args, Subcommand};
+use craft_anything_ai::raw::RawLog;
 use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, Effort};
 use craft_anything_evidence::ToolError;
 use serde_json::{Value, json};
@@ -23,6 +24,10 @@ pub struct ChatArgs {
     /// Plain-words answers.
     #[arg(long)]
     pub beginner: bool,
+    /// Print the raw stream instead of the answer: one JSON line per message, tool call, tool
+    /// result, summary or note, in order, with secrets hidden and long texts cut.
+    #[arg(long)]
+    pub raw: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -180,7 +185,10 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
         Err(e) => return fail(&e, cli.format()),
     };
     conv.send(&a.question);
-    let jsonl = cli.format() == Format::Jsonl;
+    let mut raw = a.raw.then(|| RawOut::new(a.backend.as_deref().unwrap_or("agent"), &a.question));
+    // The raw stream is the output: nothing else goes to stdout.
+    let jsonl = cli.format() == Format::Jsonl && raw.is_none();
+    let quiet = raw.is_some();
     let mut code = 0u8;
     let mut stopped = false;
     loop {
@@ -196,8 +204,20 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
             std::thread::sleep(Duration::from_millis(15));
             continue;
         }
+        if let Some(r) = raw.as_mut() {
+            r.record(&events);
+        }
         let mut done = false;
         for ev in events {
+            if quiet {
+                match &ev {
+                    AgentEvent::ConsentNeeded { call_id, .. } => conv.answer_consent(call_id, cli.allow_run),
+                    AgentEvent::Error { .. } => code = 1,
+                    AgentEvent::TurnDone { .. } => done = true,
+                    _ => {}
+                }
+                continue;
+            }
             if jsonl {
                 out(&serde_json::to_string(&ev).unwrap_or_default());
             }
@@ -248,7 +268,51 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
             break;
         }
     }
+    if let Some(r) = raw.as_mut() {
+        r.finish();
+    }
     if stopped { 130 } else { code }
+}
+
+/// `chat --raw`: the agent's raw record, printed one settled entry at a time.
+struct RawOut {
+    log: RawLog,
+    /// The first entry not printed yet.
+    next: u64,
+}
+
+impl RawOut {
+    fn new(agent: &str, question: &str) -> Self {
+        let mut log = RawLog::new(agent);
+        log.record_sent(question);
+        let mut r = Self { log, next: 0 };
+        r.print(false);
+        r
+    }
+
+    fn record(&mut self, events: &[AgentEvent]) {
+        self.log.record(events);
+        self.print(false);
+    }
+
+    /// Print what's left, the reply still open included.
+    fn finish(&mut self) {
+        self.print(true);
+    }
+
+    fn print(&mut self, all: bool) {
+        let open = if all { None } else { self.log.open() };
+        // Entries let go to stay within the caps before they were printed are skipped.
+        let mut next = self.next;
+        for e in self.log.entries().filter(|e| e.seq >= self.next) {
+            if Some(e.seq) == open {
+                break;
+            }
+            out(&serde_json::to_string(e).unwrap_or_default());
+            next = e.seq.saturating_add(1);
+        }
+        self.next = next;
+    }
 }
 
 fn read_key(key_env: &Option<String>, key_stdin: bool) -> Result<Option<String>, String> {
@@ -539,9 +603,12 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
                 Ok(k) => k,
                 Err(m) => return crate::usage_error(&m),
             };
-            match hub.list_models_at(kind, base_url.as_deref(), key) {
-                Ok(models) => {
-                    emit(&json!({"kind": kind, "models": models}), f);
+            match hub.list_model_details_at(kind, base_url.as_deref(), key) {
+                Ok(details) => {
+                    // `models` stays the plain ids; `details` adds what the service said about
+                    // each (OpenRouter: free, tool calls, context window).
+                    let models: Vec<&str> = details.iter().map(|m| m.id.as_str()).collect();
+                    emit(&json!({"kind": kind, "models": models, "details": details}), f);
                     0
                 }
                 Err(e) => fail(&e, f),

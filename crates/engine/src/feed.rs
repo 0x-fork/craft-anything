@@ -48,7 +48,8 @@ impl UserItem {
         }
     }
 
-    /// The copies in the project's `attachments/`, in the order they were attached.
+    /// The copies in the project's `attachments/`, in the order they were attached (pictures and,
+    /// under the same saved name, videos).
     pub fn pictures(&self) -> &[PathBuf] {
         match self {
             UserItem::Text(_) => &[],

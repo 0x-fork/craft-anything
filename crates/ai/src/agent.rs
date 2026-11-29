@@ -780,6 +780,7 @@ impl AgentLoop {
         } else {
             text
         };
+        self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::Summary, call_id: None, text: crate::raw::scrub(&text) });
         let before = self.history.len();
         self.history = context::summarised(&self.history, cut, &text);
         self.host.journal("context", json!({"action": "summary", "messages_before": before, "messages_after": self.history.len()}));
@@ -905,6 +906,7 @@ impl AgentLoop {
             }
             self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
             let (content, ok, summary, evidence_id) = self.run_one(id, name, input.clone());
+            self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id.clone()), text: crate::raw::scrub(&content) });
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });
         }
@@ -1338,6 +1340,9 @@ pub(crate) mod tests {
             if id == "look" && input.get("large").and_then(Value::as_bool) == Some(true) {
                 return Ok(ToolOutput::Value(json!({"content": "n".repeat(8000)})));
             }
+            if id == "look" && input.get("leak").and_then(Value::as_bool) == Some(true) {
+                return Ok(ToolOutput::Value(json!({"a": "y".repeat(300), "note": "password: hunter2"})));
+            }
             Ok(ToolOutput::Value(json!({"ran": id})))
         }
         fn journal(&self, kind: &str, entry: Value) {
@@ -1436,6 +1441,39 @@ pub(crate) mod tests {
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { input_tokens: 60, .. })));
         // cost known for the priced model id
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { cost_usd: Some(_), .. })));
+    }
+
+    /// #547: the raw stream gets each tool's result as the model was given it, in full (not the
+    /// one-line summary the chat shows) and with secrets hidden, before the tool is marked done.
+    #[test]
+    fn a_tool_result_reaches_the_raw_stream_in_full_and_redacted() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let turns = VecDeque::from([
+            turn(vec![Block::ToolUse { id: "t1".into(), name: "look".into(), input: json!({"leak": true}) }], StopReason::ToolUse),
+            turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn),
+        ]);
+        let slot = ModelSlot {
+            name: "Fake".into(),
+            model: Box::new(Scripted { turns, seen: Arc::default() }),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let mut c = ApiConversation::start(host, vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
+        c.send("look");
+        let events = drain_until_done(&mut c, |_, _| {});
+        let raw = events.iter().position(|e| matches!(e, AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id), .. } if id == "t1"));
+        let finished = events.iter().position(|e| matches!(e, AgentEvent::ToolFinished { call_id, .. } if call_id == "t1"));
+        assert!(raw.is_some() && raw < finished, "{events:?}");
+        let text = raw.and_then(|i| events.get(i)).map(|e| match e {
+            AgentEvent::Raw { text, .. } => text.clone(),
+            _ => String::new(),
+        });
+        let text = text.unwrap_or_default();
+        assert!(text.contains(&"y".repeat(300)), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
     }
 
     /// #2251: a builder that uses all its steps ends its turn, so the build goes on to its checks;

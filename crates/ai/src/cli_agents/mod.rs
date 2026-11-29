@@ -3052,7 +3052,7 @@ mod tests {
     #[test]
     fn a_clean_room_acp_chat_refuses_the_agents_own_actions() {
         let approve = acp::clean_room_chat_approver();
-        for tool in ["Read", "Write", "Bash", "WebFetch"] {
+        for tool in ["Read", "Write", "Bash", "Cmd", "Shell", "WebFetch"] {
             assert!(!approve(tool, &serde_json::json!({"file_path": "/original/secret.txt"})), "{tool}");
         }
         assert!(approve("TodoWrite", &serde_json::Value::Null));
