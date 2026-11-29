@@ -507,7 +507,11 @@ fn billing_line(ui: &mut Ui, t: &Tokens, b: &BackendConfig, checked: Option<&(Bi
     let (label, explanation) = billing_words(billing, tr);
     let account = checked.and_then(|(_, account)| account.as_deref());
     let text = match account {
-        Some(account) => format!("{label} · {}", trf("Account: {account}", &[("account", account)])),
+        Some(account) => {
+            // Outside `format!`, so `cargo xtask i18n-coverage` sees the lookup.
+            let account = trf("Account: {account}", &[("account", account)]);
+            format!("{label} · {account}")
+        }
         None => label,
     };
     ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(theme::CAPTION)).truncate()).on_hover_text(explanation);
