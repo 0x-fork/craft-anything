@@ -42,22 +42,26 @@ pub fn min_current() -> Version {
 }
 
 /// Whether a version hint names a Ghidra older than [`VERSION`]. A name without a readable
-/// version is never assumed old: it gets the current Java floor and the current verdict.
+/// version is never assumed old, so an unsupported-release refusal can't hit it.
 fn is_below_current(hint: Option<&Version>) -> bool {
     hint.is_some_and(|v| *v < min_current())
 }
 
 /// Whether a folder name says a release this new or newer. A name without a readable version
-/// can't be told from an older one, so it never counts as this one — only for deciding whether
-/// the guided setup may keep what it finds, never for refusing to start Ghidra.
+/// can't be told from an older one, so it never counts as this one: the guided setup only
+/// keeps what it can tell is current, and only what it can tell is current is held to this
+/// release's Java.
 fn is_at_least_current(hint: Option<&Version>) -> bool {
     hint.is_some_and(|v| *v >= min_current())
 }
 
-/// The Java floor a Ghidra of this version needs: 25 for this release and anything of unknown
-/// version, 21 for a kept legacy install.
+/// The Java floor a Ghidra of this version needs: 25 for one whose folder names this release or
+/// newer, 21 for a kept legacy install and for one of unknown version. A distro package
+/// (`/usr/share/ghidra`) or a renamed copy can't be told from an older release, and holding it
+/// to this release's Java refuses setups that run; if the Java really won't do, Ghidra says so
+/// itself at launch.
 fn java_floor(hint: Option<&Version>) -> u32 {
-    if is_below_current(hint) { LEGACY_JAVA_MAJOR } else { JAVA_MAJOR }
+    if is_at_least_current(hint) { JAVA_MAJOR } else { LEGACY_JAVA_MAJOR }
 }
 
 /// The host's pin for a guided engine (`ghidra`, `java`) from the engine table.
@@ -1065,7 +1069,7 @@ mod tests {
     fn the_java_floor_follows_the_ghidra_version() {
         assert_eq!(java_floor(Some(&Version(vec![12, 2]))), JAVA_MAJOR);
         assert_eq!(java_floor(Some(&Version(vec![12, 10, 0]))), JAVA_MAJOR);
-        assert_eq!(java_floor(None), JAVA_MAJOR);
+        assert_eq!(java_floor(None), LEGACY_JAVA_MAJOR);
         assert_eq!(java_floor(Some(&Version(vec![12, 1, 4]))), LEGACY_JAVA_MAJOR);
     }
 
@@ -1212,6 +1216,31 @@ mod tests {
         assert!(check_java(&cfg(Some(&old))).is_err(), "the launcher above is still 12.2");
         let legacy_cfg = Config { analyze_headless: legacy, ..cfg(Some(&old)) };
         assert!(check_java(&legacy_cfg).is_ok(), "12.1.4 kept under the soft policy runs on Java 21");
+    }
+
+    /// A Ghidra whose folders name no version (a distro package, a renamed copy) is held to the
+    /// legacy floor, not this release's: Java 21 keeps running what it ran before the
+    /// per-release floors, while a Java older than that still stops before Ghidra starts.
+    #[test]
+    fn an_unknown_version_holds_the_legacy_floor() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" };
+        let launcher = d.path().join("ghidra/support").join(exe);
+        touch(&launcher);
+        let java21 = jdk(&d.path().join("jdk-21"), "21.0.5");
+        let java17 = jdk(&d.path().join("jdk-17"), "17.0.9");
+        let cfg = |java: Option<&Path>| Config {
+            analyze_headless: launcher.clone(),
+            java_home: java.map(Path::to_path_buf),
+            startup_timeout: std::time::Duration::from_secs(60),
+            store_dir: d.path().join("store"),
+            language_id: None,
+            compiler_spec: None,
+            memory_gb: Some(8),
+        };
+        assert!(check_java(&cfg(Some(&java21))).is_ok(), "the folder may be a kept 12.1.x, and Java 21 is what that needs");
+        let err = check_java(&cfg(Some(&java17))).unwrap_err().to_string();
+        assert!(err.contains("21") && err.contains("17"), "{err}");
     }
 
     /// A store install's `JAVA_HOME_OVERRIDE` is what Ghidra really runs on: it wins over a Java
