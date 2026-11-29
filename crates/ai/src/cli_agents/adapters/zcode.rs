@@ -538,6 +538,7 @@ mod tests {
         all
     }
 
+    #[cfg(unix)]
     fn errors(all: &[AgentEvent]) -> Vec<(&str, Option<&str>)> {
         all.iter()
             .filter_map(|e| match e {
