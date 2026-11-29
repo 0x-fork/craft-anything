@@ -92,6 +92,12 @@ Each request is billed to the key's account.
 Runs on a server you control; no account is billed.
 Uses whatever the app is signed in with: a plan or a key. Check it to find out which.
 Account: {account}
+Saved findings by kind
+No saved findings yet
+What tools find is saved here; nothing runs again to show it.
+Ask about this
+Attached: {what}
+Remove the attachment
 Extracted by
 No separate AI
 The builder takes what it needs itself.

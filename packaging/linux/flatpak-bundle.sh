@@ -89,7 +89,9 @@ WRAPPER
       "$WORK/stage/share/metainfo/$APP_ID.metainfo.xml" >"$WORK/stage/share/metainfo/$FLATPAK_ID.metainfo.xml"
   rm -f "$WORK/stage/share/metainfo/$APP_ID.metainfo.xml"
   rm -rf "$WORK/stage/share/icons/hicolor"
-  install -Dm644 "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" \
+  NIGHTLY_ICON="$ROOT/assets/app-icon/craft-anything-nightly.png"
+  [[ -f "$NIGHTLY_ICON" ]] || NIGHTLY_ICON="$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png"
+  install -Dm644 "$NIGHTLY_ICON" \
     "$WORK/stage/share/icons/hicolor/256x256/apps/$FLATPAK_ID.png"
   sed -e "s|ai\.storyteller\.craft-anything|$FLATPAK_ID|g" \
       -e 's|- install -Dm755 bin/craft-anything /app/bin/craft-anything|- install -Dm755 bin/craft-anything-bin /app/libexec/craft-anything\n      - install -Dm755 bin/craft-anything /app/bin/craft-anything|' \
