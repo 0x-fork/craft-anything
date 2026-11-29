@@ -877,6 +877,27 @@ fn has_background(command: &str) -> bool {
     false
 }
 
+/// Whether a word can change the shell's folder in a way the `cd` tracking below doesn't follow:
+/// `cd` written with a backslash escape (`\cd`), or behind `builtin`, `command` or `eval`. A
+/// quoted `cd` keeps its text and an assignment prefix leaves `cd` as its own word, so both are
+/// seen too. `chdir` is checked with the other location commands already; it is here as well.
+fn unseen_directory_change(word: &str) -> bool {
+    let plain: String = word.chars().filter(|ch| *ch != '\\').collect();
+    matches!(plain.to_ascii_lowercase().as_str(), "cd" | "builtin" | "command" | "eval" | "chdir")
+}
+
+/// cmd.exe takes the path glued to `cd` (`cd..`, `cd\`, `cd/Windows`), even before `&&`, and its
+/// backslash isn't an escape, so the word scan can miss `cd\ && …`. A glued `cd` at the start of a
+/// cmd command is a directory change the tracker didn't follow; Bash doesn't run those forms, so
+/// keeping the stricter reading there is only safer.
+fn cmd_glued_cd(command: &str) -> bool {
+    command
+        .split(['&', '|', '(', ')', '\n'])
+        .filter_map(|part| part.split_whitespace().next())
+        .map(|word| word.trim_matches(['"', '\'']).to_ascii_lowercase())
+        .any(|word| ["cd", "chdir"].iter().any(|name| word.strip_prefix(name).is_some_and(|rest| rest.starts_with(['.', '/', '\\']))))
+}
+
 /// Whether a deleting command reaches outside the project folder (and the temp folder): any
 /// absolute, home-relative or climbing path that isn't inside them. A leading `cd` joined by `&&`
 /// moves where the paths after it land, so `cd app && rm -r ../reports/run` stays inside; other
@@ -910,7 +931,7 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
     let location = words
         .iter()
         .any(|word| matches!(word.text.to_ascii_lowercase().as_str(), "pushd" | "popd" | "push-location" | "pop-location" | "set-location" | "sl" | "chdir"));
-    let chain = root.is_some() && !command.contains([';', '|', '\n', '(', ')']) && !has_background(command) && !location;
+    let mut chain = root.is_some() && !command.contains([';', '|', '\n', '(', ')']) && !has_background(command) && !location && !cmd_glued_cd(command);
     let search_path = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()) || command.to_ascii_uppercase().contains("CDPATH");
     let mut cwd = from.or_else(|| root.clone());
     let mut start = true;
@@ -963,6 +984,11 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
             i += 2;
             start = false;
             continue;
+        }
+        if chain && unseen_directory_change(tok) {
+            // A move the loop can't follow: keep the old, stricter reading for the rest, so a
+            // later `..` is never resolved from the folder it thought the shell was in.
+            chain = false;
         }
         let lower = tok.to_ascii_lowercase();
         let home = tok.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:");
@@ -1916,9 +1942,42 @@ mod tests {
             "cd app && Set-Location /tmp && rm -r ../reports/run",
             "cd app && sl /tmp && rm -r ../reports/run",
             "cd app && chdir /tmp && rm -r ../reports/run",
+            "cd app && builtin cd && rm -r ../victim",
+            "cd app && command cd && rm -r ../victim",
+            "cd app && \\cd && rm -r ../victim",
+            "cd app && \"cd\" && rm -r ../victim",
+            "cd app && 'cd' && rm -r ../victim",
+            "cd app && eval cd .. && rm -r ../victim",
+            "cd app && FOO=1 cd .. && rm -r ../victim",
+            "builtin cd && rm -r ../victim",
+            "command cd && rm -r ../victim",
+            "\\cd && rm -r ../victim",
         ] {
             assert!(rm(outside).is_some(), "{outside}");
         }
+    }
+
+    /// Build commands start in `app/`, so a bare `builtin cd` (or `command cd`, `eval cd`, an
+    /// escaped or assignment-prefixed `cd`) moves the shell before the delete without any leading
+    /// `cd` the guard can follow. It must not keep resolving from the folder it thought the shell
+    /// was in (#2485).
+    #[test]
+    fn auto_mode_refuses_a_cd_it_did_not_follow() {
+        let (_d, w) = ws();
+        for cmd in [
+            "builtin cd && rm -r ../victim",
+            "command cd && rm -r ../victim",
+            "\\cd && rm -r ../victim",
+            "eval cd .. && rm -r ../victim",
+            "FOO=1 cd .. && rm -r ../victim",
+            "cd.. && rmdir /s /q ..\\victim",
+            "cd\\ && rmdir /s /q ..\\victim",
+            "cd\\Windows && rmdir /s /q ..\\victim",
+            "chdir.. && rmdir /s /q ..\\victim",
+        ] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+        }
+        assert!(!command_deletes_outside("cd . && rm -r ../reports/run", &w, &w.app_dir()), "a leading cd is still followed");
     }
 
     #[test]
@@ -1985,6 +2044,8 @@ mod tests {
 
     /// A link inside the project doesn't make a climbing path safe: the shell follows it before
     /// applying `..`, so `app/link/../victim` is beside the link's target, not inside app/.
+    /// A link inside the project that points outside isn't a folder of the project: a delete
+    /// through it, including one resolved after a leading `cd`, is refused (#2485).
     #[cfg(unix)]
     #[test]
     fn auto_mode_does_not_take_a_link_for_a_folder_inside_the_project() {
@@ -1992,7 +2053,14 @@ mod tests {
         std::fs::create_dir_all(w.app_dir().join("sub/deeper")).unwrap();
         std::os::unix::fs::symlink("/", w.app_dir().join("link")).unwrap();
         std::os::unix::fs::symlink(w.app_dir().join("sub/deeper"), w.app_dir().join("inside")).unwrap();
-        for cmd in ["rm -r app/link/../victim", "rm -r app/../app/link", "cd app && rm -r */../victim", "cd app/inside/.. && rm -r reports/run"] {
+        for cmd in [
+            "rm -r app/link/../victim",
+            "rm -r app/../app/link",
+            "cd app && rm -r */../victim",
+            "cd app/inside/.. && rm -r reports/run",
+            "cd app && rm -r link/../victim",
+            "cd app/link && rm -r ../victim",
+        ] {
             assert!(never_unasked(Some(&w), "Bash", &json!({"command": cmd})).is_some(), "{cmd}");
         }
     }

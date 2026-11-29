@@ -895,6 +895,19 @@ mod tests {
         assert!(!ws.root.join("reports/run").exists());
     }
 
+    /// A build command runs in `app/`, so a bare `builtin cd` (or `command cd`, `eval cd` or an
+    /// escaped `cd`) moves the shell before the delete without a leading `cd` to follow. It must
+    /// be refused, not resolved from app/ (#2485).
+    #[cfg(unix)]
+    #[test]
+    fn a_build_command_cannot_hide_a_cd_from_the_delete_check() {
+        let (_d, _ws, e) = building();
+        for command in ["builtin cd && rm -r ../victim", "command cd && rm -r ../victim", "eval cd && rm -r ../victim", "\\cd && rm -r ../victim"] {
+            let err = call(&e, "build_command_run", json!({"command": command})).unwrap_err();
+            assert!(err.message.contains("never allows deleting anything outside the project"), "{command}: {}", err.message);
+        }
+    }
+
     #[test]
     fn the_checklist_is_checked() {
         let (_d, _ws, e) = building();

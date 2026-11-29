@@ -225,12 +225,15 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       (inside the project) was refused as deleting outside (#2485). A `&&`-joined `cd` now moves
       where relative deletes are resolved, still refusing paths outside the project and its temp
       folder, the project folder itself when a full or climbing path reaches it, and links that
-      lead out. Engine regressions cover those cases; the `../reports` regression fails on the old
-      check
+      lead out. Only a plain leading `cd` is followed: `\cd`, `builtin cd`, `command cd`, `eval`,
+      quoted and assignment-prefixed forms, and cmd's glued `cd..`/`cd\`, move the shell too, so a
+      command with one of them keeps the old, stricter reading and refuses every `..` outside.
+      Engine regressions cover those
+      cases; the `../reports` regression fails on the old check
       — claimed: AlexJoaquimPereira, branch bugfix/2485-relative-delete-after-cd
-- [ ] Auto mode's delete check still allows `rm -rf .` from the project root and reads a Windows
-      UNC path as relative. Refuse a delete of the folder the shell is in when it is the project
-      root, and treat UNC paths as outside
+- [ ] Auto mode's delete check still allows `rm -rf .` from the project root and reads Windows UNC
+      and drive-root paths (`cd \Windows`) as relative. Refuse a delete of the folder the shell is
+      in when it is the project root, and treat UNC and drive-root paths as outside
 - [ ] **decision** First-time contributors' CI: GitHub holds their runs for approval, so their PRs
       show no `gate` run (#490 and #413 were among them). Approve each push, or
       change the repository's approval setting
