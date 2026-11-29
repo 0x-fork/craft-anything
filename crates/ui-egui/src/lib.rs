@@ -1476,8 +1476,18 @@ impl CraftApp {
         self.jobs.spawn("Choose a file", false, move |_| {
             let d = rfd::AsyncFileDialog::new();
             if matches!(pick, Pick::Pictures | Pick::Attach) {
-                let title = if pick == Pick::Pictures { tr("Pictures of the original") } else { tr("Attach pictures") };
-                let files = pollster::block_on(d.set_title(title).add_filter(tr("Pictures"), &["png", "jpg", "jpeg", "webp", "gif"]).pick_files());
+                const PICTURES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+                let d = if pick == Pick::Pictures {
+                    d.set_title(tr("Pictures of the original")).add_filter(tr("Pictures"), PICTURES)
+                } else {
+                    // A message also takes videos (`workspace::is_video`); either kind can be picked.
+                    let both: Vec<&str> = PICTURES.iter().chain(&["mp4", "webm", "mov"]).copied().collect();
+                    d.set_title(tr("Attach pictures or videos"))
+                        .add_filter(tr("Pictures and videos"), &both)
+                        .add_filter(tr("Pictures"), PICTURES)
+                        .add_filter(tr("Videos"), &["mp4", "webm", "mov"])
+                };
+                let files = pollster::block_on(d.pick_files());
                 let files: Vec<PathBuf> = files.unwrap_or_default().iter().map(|h| h.path().to_path_buf()).collect();
                 return Ok(if pick == Pick::Pictures { Done::Pictures(files) } else { Done::ToAttach(files) });
             }
@@ -2450,11 +2460,13 @@ impl CraftApp {
         } else if self.runs.any_busy() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        // Dropped pictures go to the prompt box on Make or a project; anything else opens.
+        // Dropped pictures go to the prompt box on Make or a project (videos too, on a project);
+        // anything else opens.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         let pictures = !dropped.is_empty() && dropped.iter().all(|p| craft_anything_engine::workspace::is_picture(p));
+        let attachments = !dropped.is_empty() && dropped.iter().all(|p| craft_anything_engine::workspace::is_attachment(p));
         match self.state.screen {
-            Screen::Project if pictures => self.attach(dropped),
+            Screen::Project if attachments => self.attach(dropped),
             Screen::Home if pictures => self.add_pictures(dropped),
             _ => {
                 if let Some(p) = dropped.into_iter().next() {

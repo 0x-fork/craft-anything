@@ -84,6 +84,18 @@ Sending your answer…
 UI scale
 UI scale percentage
 Reset UI scale
+{name} can't be attached: a message takes videos up to 100 MB.
+Attach pictures or videos
+Pictures and videos
+Videos
+Attach pictures or videos (or drop them here; paste pictures)
+The builder gets videos as files, not as pictures of their frames.
+(1 video attached)
+({n} videos attached)
+(1 picture and 1 video attached)
+({n} pictures and 1 video attached)
+(1 picture and {n} videos attached)
+({p} pictures and {v} videos attached)
 Copy this entry
 Longer than shown here: Copy takes all of it.
 Nothing here with these filters.

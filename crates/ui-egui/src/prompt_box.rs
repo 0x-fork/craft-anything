@@ -189,8 +189,9 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                                     out.remove = Some(i);
                                 }
                             }
-                            // Not decoded yet, or not readable: its name.
+                            // Not decoded yet, not readable, or a video: its name.
                             None => {
+                                let icon = if craft_anything_engine::workspace::is_video(p) { "play" } else { "paperclip" };
                                 egui::Frame::new()
                                     .fill(t.raised)
                                     .stroke(egui::Stroke::new(1.0, t.card_border))
@@ -198,7 +199,7 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                                     .inner_margin(Margin { left: 8, right: 2, top: 2, bottom: 2 })
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            icons::show(ui, "paperclip", theme::icon::SM, t.icon);
+                                            icons::show(ui, icon, theme::icon::SM, t.icon);
                                             ui.add(egui::Label::new(RichText::new(&name).size(theme::SMALL)).truncate()).on_hover_text(p.display().to_string());
                                             if icons::button(ui, "x", theme::ControlSize::Small, false, &remove).clicked() {
                                                 out.remove = Some(i);
@@ -209,6 +210,10 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                         }
                     }
                 });
+                // Nothing here turns a video into pictures: say so where it's attached.
+                if attachments.iter().any(|p| craft_anything_engine::workspace::is_video(p)) {
+                    ui.label(RichText::new(tr("The builder gets videos as files, not as pictures of their frames.")).size(theme::CAPTION).color(t.text_dim));
+                }
                 ui.add_space(theme::space::SM);
             }
             let font = egui::FontId::proportional(b.font_size);
@@ -400,29 +405,38 @@ fn send_button(ui: &mut Ui, ready: bool) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Send (Enter)"))
 }
 
-/// "2 pictures attached" for the feed, or nothing.
-pub fn attached_line(n: usize) -> String {
-    match n {
-        0 => String::new(),
-        1 => tr("(1 picture attached)"),
-        n => trf("({n} pictures attached)", &[("n", &n.to_string())]),
+/// "(2 pictures attached)", "(1 video attached)" or "(1 picture and 1 video attached)" for the
+/// feed, or nothing.
+pub fn attached_line(files: &[PathBuf]) -> String {
+    let videos = files.iter().filter(|f| craft_anything_engine::workspace::is_video(f)).count();
+    counted_line(files.len().saturating_sub(videos), videos)
+}
+
+fn counted_line(pictures: usize, videos: usize) -> String {
+    let n = |n: usize| n.to_string();
+    match (pictures, videos) {
+        (0, 0) => String::new(),
+        (1, 0) => tr("(1 picture attached)"),
+        (p, 0) => trf("({n} pictures attached)", &[("n", &n(p))]),
+        (0, 1) => tr("(1 video attached)"),
+        (0, v) => trf("({n} videos attached)", &[("n", &n(v))]),
+        (1, 1) => tr("(1 picture and 1 video attached)"),
+        (p, 1) => trf("({n} pictures and 1 video attached)", &[("n", &n(p))]),
+        (1, v) => trf("(1 picture and {n} videos attached)", &[("n", &n(v))]),
+        (p, v) => trf("({p} pictures and {v} videos attached)", &[("p", &n(p)), ("v", &n(v))]),
     }
 }
 
 /// A sent message as it was typed: what the feed shows, without its [`attached_line`].
 pub fn as_typed(shown: &str) -> &str {
     let Some((text, last)) = shown.rsplit_once('\n') else { return shown };
-    let n: Option<usize> = last.chars().filter(char::is_ascii_digit).collect::<String>().parse().ok();
-    if n.is_some_and(|n| attached_line(n) == last) { text } else { shown }
-}
-
-/// The text the agent gets: the message, then where its pictures are so it opens them.
-pub fn with_attachments(text: &str, files: &[PathBuf], root: &std::path::Path) -> String {
-    if files.is_empty() {
-        return text.to_string();
-    }
-    let list = files.iter().map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string().replace('\\', "/")).collect::<Vec<_>>().join(", ");
-    format!("{text}\n\nAttached pictures: {list}. Open each one with the Read tool; they show what the person means.")
+    let numbers: Vec<usize> = last.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+    let attached = match numbers[..] {
+        [n] => counted_line(n, 0) == last || counted_line(0, n) == last,
+        [p, v] => counted_line(p, v) == last,
+        _ => false,
+    };
+    if attached { text } else { shown }
 }
 
 #[cfg(test)]
@@ -553,6 +567,61 @@ mod tests {
     }
 
     #[test]
+    fn an_attached_video_shows_by_name_and_says_the_builder_gets_the_file() {
+        use egui_kittest::kittest::Queryable as _;
+        for (files, video) in [(vec![PathBuf::from("bug.mp4"), PathBuf::from("a.png")], true), (vec![PathBuf::from("a.png")], false)] {
+            let mut h = egui_kittest::Harness::new_ui_state(
+                move |ui, text: &mut String| {
+                    // No previews: a video never has one, and a picture shows by name until decoded.
+                    let b = PromptBox {
+                        name: "Box",
+                        hint: String::new(),
+                        min_rows: 1,
+                        viewport_height: ViewportHeight::PaneWithRowFloor(4),
+                        text_height_limit: None,
+                        attach: Some("Attach"),
+                        previews: &[],
+                        stop_button: None,
+                        stopping: false,
+                        send: true,
+                        recall: false,
+                        history: None,
+                        font_size: 14.0,
+                    };
+                    show(ui, text, &files, b);
+                },
+                String::new(),
+            );
+            h.run();
+            assert_eq!(
+                h.query_by_label("The builder gets videos as files, not as pictures of their frames.").is_some(),
+                video,
+                "the note shows only while a video is attached"
+            );
+            if video {
+                h.get_by_label("bug.mp4");
+                h.get_by_label("Remove bug.mp4");
+            }
+        }
+    }
+
+    #[test]
+    fn the_feed_counts_attached_pictures_and_videos_apart() {
+        let f = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(attached_line(&[]), "");
+        assert_eq!(attached_line(&f(&["a.png", "b.jpg"])), "(2 pictures attached)");
+        assert_eq!(attached_line(&f(&["a.MP4"])), "(1 video attached)");
+        assert_eq!(attached_line(&f(&["a.webm", "b.mov"])), "(2 videos attached)");
+        assert_eq!(attached_line(&f(&["a.png", "b.mov"])), "(1 picture and 1 video attached)");
+        assert_eq!(attached_line(&f(&["a.png", "c.gif", "b.mov"])), "(2 pictures and 1 video attached)");
+        assert_eq!(attached_line(&f(&["a.png", "b.mov", "c.mp4"])), "(1 picture and 2 videos attached)");
+        assert_eq!(attached_line(&f(&["a.png", "x.webp", "b.mov", "c.mp4"])), "(2 pictures and 2 videos attached)");
+        for files in [f(&["a.png", "b.mov", "c.mp4"]), f(&["a.mp4"]), f(&["a.png", "x.webp", "b.mov", "c.mp4"])] {
+            assert_eq!(as_typed(&format!("Fix it\n{}", attached_line(&files))), "Fix it", "{files:?}");
+        }
+    }
+
+    #[test]
     fn a_tile_shows_the_middle_square_of_its_picture() {
         let r = middle(egui::vec2(400.0, 200.0));
         assert_eq!((r.min.x, r.max.x, r.min.y, r.max.y), (0.25, 0.75, 0.0, 1.0));
@@ -568,6 +637,10 @@ mod tests {
         assert_eq!(as_typed("Add tags\n(1 picture attached)"), "Add tags");
         assert_eq!(as_typed("First\nsecond line"), "First\nsecond line");
         assert_eq!(as_typed("Use 3\ncolours"), "Use 3\ncolours");
+        assert_eq!(as_typed("Add tags\n(1 video attached)"), "Add tags");
+        assert_eq!(as_typed("Add tags\n(2 pictures and 3 videos attached)"), "Add tags");
+        assert_eq!(as_typed("Add tags\n(1 picture and 2 videos attached)"), "Add tags");
+        assert_eq!(as_typed("Use 2\nand 3 colours"), "Use 2\nand 3 colours");
     }
 
     /// #551: the hint says "press Pause", so a labelled Pause button is there; after it's pressed
