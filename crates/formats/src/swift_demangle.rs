@@ -2485,7 +2485,7 @@ impl<'a> D<'a> {
                 };
                 match kind {
                     EKind::AllocInit | EKind::Init => {
-                        let ty = self.pop_entity_type(false)?;
+                        let ty = self.pop_type()?;
                         let labels = self.pop_labels(Self::param_count(&ty))?;
                         let ctx = self.pop_context()?;
                         self.push(N::Entity { kind, ctx: Box::new(ctx), name: None, labels, ty: Some(Box::new(ty)), accessor: None, is_static: false })
@@ -2598,8 +2598,8 @@ impl<'a> D<'a> {
                 self.push(N::Tuple(elems))
             }
             b'u' => {
-                let ty = self.pop_type()?;
                 let sig = self.pop_if(|n| matches!(n, N::Sig { .. })).ok_or("generic type without signature")?;
+                let ty = self.pop_type()?;
                 self.push(N::Generic { sig: Box::new(sig), ty: Box::new(ty) })
             }
             b'v' => {
@@ -3222,6 +3222,7 @@ mod tests {
         assert_eq!(dm("$s4main3mapSDySSSiGvp"), "main.map : [Swift.String : Swift.Int]");
         assert_eq!(dm("$s4main4nameSSSgvp"), "main.name : Swift.String?");
         assert_eq!(dm("$s4main3fooyyxlF"), "main.foo<A>(A) -> ()");
+        assert_eq!(dm("$sSBsEyxqd__cSBRd__lufC"), "(extension in Swift):Swift.BinaryFloatingPoint.init<A where A1: Swift.BinaryFloatingPoint>(A1) -> A");
         assert_eq!(dm("$s4main3fooyyxSHRzlF"), "main.foo<A where A: Swift.Hashable>(A) -> ()");
         assert_eq!(dm("$s4main4loadSSyKF"), "main.load() throws -> Swift.String");
         assert_eq!(dm("$s4main4loadSSyYaKF"), "main.load() async throws -> Swift.String");
