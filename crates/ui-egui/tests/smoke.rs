@@ -118,11 +118,15 @@ fn first_run_ai_step_can_add_a_server_by_its_address() {
     h.get_by_label("I'm new to this").click();
     h.run_steps(3);
     assert_eq!(h.state().state.first_run, FirstRunStep::Brain);
-    assert!(h.query_by_label("Server address").is_none(), "the form waits on its own tab");
+    // The shared form is inline, with all of its former controls still available.
+    for label in ["Look again", "Service", "Server address", "AI name", "Model", "Test"] {
+        h.get_by_label(label);
+    }
     h.get_by_label("Custom endpoint").click();
     h.run_steps(3);
-    let _ = h.get_by_label("Server address");
-    let _ = h.get_by_label("AI name");
+    for label in ["Service", "Server address", "Model", "Test"] {
+        h.get_by_label(label);
+    }
     // The demo already has an AI, so "we didn't find one" isn't said.
     assert!(h.query_by_label("We didn't find an AI on this computer yet").is_none());
 }
