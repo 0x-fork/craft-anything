@@ -77,3 +77,7 @@ Sending your answer…
 UI scale
 UI scale percentage
 Reset UI scale
+Extracted by
+No separate AI
+The builder takes what it needs itself.
+After the study, this AI takes the game's own files out for the builder. For everything you make, like Extracts in Settings → AI.

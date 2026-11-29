@@ -314,12 +314,21 @@ fn extracted_by(app: &mut CraftApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(tr("Extracted by")).size(theme::BODY).color(t.text_dim));
         let shown = app.extractor.clone().unwrap_or_else(|| none.clone());
-        let r = egui::ComboBox::from_id_salt("extracted-by").icon(widgets::combo_icon).selected_text(shown).width(220.0).show_ui(ui, |ui| {
-            if ui.selectable_label(app.extractor.is_none(), &none).on_hover_text(tr("The builder takes what it needs itself.")).clicked() {
+        // As wide as its longest choice, and never past the row (`widgets::combo` bounds it).
+        let spacing = ui.spacing();
+        let chrome = 2.0 * spacing.button_padding.x + spacing.icon_width + spacing.icon_spacing;
+        let widest = std::iter::once(&none)
+            .chain(&choices)
+            .chain(app.extractor.as_ref())
+            .map(|s| widgets::label_galley(ui, s, widgets::CONTROL_TEXT, t.text).size().x)
+            .fold(0.0_f32, f32::max);
+        let width = (widest + chrome).ceil();
+        let r = widgets::combo(ui, widgets::dropdown("extracted-by"), width, shown, |ui| {
+            if widgets::menu_item(ui, app.extractor.is_none(), none.clone()).on_hover_text(tr("The builder takes what it needs itself.")).clicked() {
                 pick = Some(None);
             }
             for name in &choices {
-                if ui.selectable_label(app.extractor.as_ref() == Some(name), name).clicked() {
+                if widgets::menu_item(ui, app.extractor.as_ref() == Some(name), name).clicked() {
                     pick = Some(Some(name.clone()));
                 }
             }
