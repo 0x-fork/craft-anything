@@ -21,7 +21,7 @@ use crate::inbox::{next_counter, now_ms};
 use crate::project::write_atomic;
 use crate::versioned::{self, upgrade};
 use craft_anything_evidence::{ErrorCode, ToolError};
-use craft_anything_platform::fs::read_file_capped;
+use craft_anything_platform::fs::{open_regular_file, read_file_capped};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -85,11 +85,11 @@ pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
 pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 6;
+pub const MANIFEST_VERSION: u32 = 7;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
 const MANIFEST_STEPS: &[versioned::Step<Value>] =
-    &[manifest_v0_to_v1, manifest_v1_to_v2, manifest_v2_to_v3, manifest_v3_to_v4, manifest_v4_to_v5, manifest_v5_to_v6];
+    &[manifest_v0_to_v1, manifest_v1_to_v2, manifest_v2_to_v3, manifest_v3_to_v4, manifest_v4_to_v5, manifest_v5_to_v6, manifest_v6_to_v7];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
 /// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
@@ -138,6 +138,12 @@ fn manifest_v4_to_v5(doc: &mut Value) -> Result<(), String> {
 /// by default. The number is new so an older build, which would drop it when it saves (and a
 /// Java port's checks could go back to Maven), opens such a project read-only instead.
 fn manifest_v5_to_v6(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 7 keeps the person's latest website-language choice. Earlier preview builds also
+/// wrote the optional field at version 6; migration keeps those values unchanged.
+fn manifest_v6_to_v7(doc: &mut Value) -> Result<(), String> {
     if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
 }
 
@@ -267,6 +273,9 @@ pub struct CheckResult {
     pub check: String,
     /// The build works: it built, or it was served and compared.
     pub passed: bool,
+    /// An optional check did not run. Readiness is still determined by `good`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
     /// 0..=100, higher is closer. `None` when the build wasn't compared.
     pub similarity: Option<f64>,
     pub note: String,
@@ -330,6 +339,7 @@ impl CheckResult {
             round,
             check: check.into(),
             passed,
+            skipped: false,
             similarity: None,
             note: note.into(),
             artifacts: Vec::new(),
@@ -365,6 +375,8 @@ struct CheckRecord {
     check: Option<String>,
     #[serde(default)]
     passed: Option<bool>,
+    #[serde(default)]
+    skipped: bool,
     similarity: Option<f64>,
     note: String,
     #[serde(default)]
@@ -388,6 +400,7 @@ impl From<CheckRecord> for CheckResult {
             round: r.round,
             check: r.check.unwrap_or_else(|| (if compared { CheckResult::WEB_VISUAL } else { CheckResult::BUILD }).into()),
             passed: r.passed.unwrap_or(compared || r.note.starts_with("Build succeeded")),
+            skipped: r.skipped,
             similarity: r.similarity,
             note: r.note,
             artifacts: r.artifacts,
@@ -400,6 +413,15 @@ impl From<CheckRecord> for CheckResult {
     }
 }
 
+/// The latest explicit language instruction handed to a website's builder. `Original` is kept
+/// explicitly: clearing the field would revive a language named in the initial request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WebsiteLanguage {
+    Original,
+    Requested { tag: String },
+}
+
 /// A workspace's manifest (`craft.json`): what the person asked for, the target, status and history.
 /// Its schema is published in `docs/schemas/craft.schema.json` (`cargo xtask schemas`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -410,6 +432,10 @@ pub struct Manifest {
     pub name: String,
     /// What the person asked for, in their words.
     pub request: String,
+    /// The person's most recent explicit website-language request, after it reached the builder.
+    /// None predates this record or means no language was explicitly requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website_language: Option<WebsiteLanguage>,
     pub target: TargetRef,
     /// The stack chosen for the build ("React + TypeScript (Vite)", "Rust + Bevy"…).
     #[serde(default)]
@@ -510,6 +536,7 @@ impl Manifest {
             version: MANIFEST_VERSION,
             name: name.trim().to_string(),
             request: request.trim().to_string(),
+            website_language: None,
             target,
             stack: String::new(),
             status: Status::New,
@@ -558,6 +585,7 @@ impl Manifest {
         self.questions = other.questions;
         self.approvals.clone_from(&other.approvals);
         self.name.clone_from(&other.name);
+        self.website_language.clone_from(&other.website_language);
     }
 }
 
@@ -605,6 +633,9 @@ pub struct ProjectUsage {
     pub api_billed_usd: f64,
     /// Some of it came with a price; agents that report none leave tokens only.
     pub priced: bool,
+    /// Counting started again after an unreadable record was set aside ([`ProjectUsage::reset`]),
+    /// so the builds before then aren't in these figures.
+    pub restarted: bool,
 }
 
 /// What a project's runs did, line by line; the run is its only writer.
@@ -614,7 +645,74 @@ pub const ACTIVITY_LOG_OLD: &str = "build-activity.old.log";
 
 /// Where [`ProjectUsage`] is kept in the project folder.
 pub const USAGE_FILE: &str = "usage.json";
-pub const USAGE_VERSION: u32 = 1;
+/// Where [`ProjectUsage::reset`] moves an unreadable [`USAGE_FILE`], kept for the person to look at.
+pub const USAGE_SET_ASIDE: &str = "usage.unreadable.json";
+/// The current `usage.json` format version. Bumping it means appending a step to [`USAGE_STEPS`].
+pub const USAGE_VERSION: u32 = 2;
+/// The steps that bring an older `usage.json` forward; step `i` goes from version `i` to `i + 1`.
+const USAGE_STEPS: &[versioned::Step<Value>] = &[usage_v0_to_v1, usage_v1_to_v2];
+const _: () = assert!(USAGE_STEPS.len() == USAGE_VERSION as usize, "one step per usage.json version");
+
+/// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
+fn usage_v0_to_v1(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("usage.json isn't a JSON object".into()) }
+}
+
+/// Version 2 adds `restarted`. The number is new so an older build, which would drop it when it
+/// saves (the figures would then show as the whole), refuses the record as newer instead. A
+/// `restarted` an early build of this change already wrote at version 1 is kept.
+fn usage_v1_to_v2(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
+    obj.entry("restarted").or_insert(Value::Bool(false));
+    Ok(())
+}
+
+/// Both are regular files with the same bytes. They are compared a piece at a time, since a record
+/// too big to read as usage is unreadable too and may be set aside.
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok((mut a, about_a)), Ok((mut b, about_b))) = (open_regular_file(a), open_regular_file(b)) else { return false };
+    if about_a.len() != about_b.len() {
+        return false;
+    }
+    let (mut piece_a, mut piece_b) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+    let mut left = about_a.len();
+    while left > 0 {
+        let n = usize::try_from(left).map_or(piece_a.len(), |left| left.min(piece_a.len()));
+        if a.read_exact(&mut piece_a[..n]).is_err() || b.read_exact(&mut piece_b[..n]).is_err() || piece_a[..n] != piece_b[..n] {
+            return false;
+        }
+        left -= n as u64;
+    }
+    true
+}
+
+/// Copy `from` into a new file `to`, created only where nothing is, so a file already there is
+/// never replaced. A copy that fails part-way is removed.
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    let copied = std::fs::File::open(from).and_then(|mut source| std::io::copy(&mut source, &mut file)).and_then(|_| file.sync_all());
+    if copied.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(to);
+    }
+    copied
+}
+
+/// Read a `usage.json` document of any version this build understands. A newer one is read as far
+/// as its fields are known and keeps its version, so [`ProjectUsage::update`] refuses to write it.
+fn read_usage(bytes: &[u8]) -> Option<ProjectUsage> {
+    let mut doc: Value = serde_json::from_slice(bytes).ok()?;
+    let found = match doc.get("version") {
+        None => 0,
+        Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok())?,
+    };
+    if found <= USAGE_VERSION {
+        let reached = upgrade(&mut doc, found, 0, USAGE_STEPS).ok()?;
+        doc.as_object_mut()?.insert("version".into(), Value::from(reached));
+    }
+    serde_json::from_value(doc).ok()
+}
 /// A build's turn and a question can record their cost at the same time. The save is
 /// read-modify-write, so both go through one lock or one would overwrite the other.
 static USAGE_UPDATE: Mutex<()> = Mutex::new(());
@@ -652,9 +750,14 @@ impl ProjectUsage {
     /// any other failure, or a file that doesn't parse, is [`UsageRead::Unreadable`].
     pub fn read(root: &Path) -> UsageRead {
         match read_file_capped(&root.join(USAGE_FILE), MAX_USAGE_BYTES) {
+            // A reset stopped between setting the record aside and starting the new one: counting
+            // has started again all the same, so it isn't a record of everything.
+            Err(e) if e.code == ErrorCode::NotFound && std::fs::symlink_metadata(root.join(USAGE_SET_ASIDE)).is_ok() => {
+                UsageRead::Known(ProjectUsage::restarted())
+            }
             Err(e) if e.code == ErrorCode::NotFound => UsageRead::None,
             Err(_) => UsageRead::Unreadable,
-            Ok(bytes) => serde_json::from_slice(&bytes).map_or(UsageRead::Unreadable, UsageRead::Known),
+            Ok(bytes) => read_usage(&bytes).map_or(UsageRead::Unreadable, UsageRead::Known),
         }
     }
 
@@ -663,7 +766,8 @@ impl ProjectUsage {
     pub fn update(root: &Path, f: impl FnOnce(&mut ProjectUsage)) -> Result<(), ToolError> {
         let _updating = USAGE_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(mut u) = ProjectUsage::read(root).known() else {
-            return Err(ToolError::invalid(format!("{USAGE_FILE} couldn't be read, so it isn't changed.")));
+            return Err(ToolError::invalid(format!("{USAGE_FILE} couldn't be read, so it isn't changed."))
+                .with_remediation(format!("Set it aside and start counting again with {}.", crate::tools::project_tools::USAGE_RESET_TOOL)));
         };
         if u.version > USAGE_VERSION {
             return Err(ToolError::unsupported(format!("{USAGE_FILE} was written by a newer Craft Anything, so it isn't changed.")));
@@ -672,6 +776,55 @@ impl ProjectUsage {
         u.version = USAGE_VERSION;
         let json = serde_json::to_vec_pretty(&u).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&root.join(USAGE_FILE), &json)
+    }
+
+    /// Set an unreadable usage.json aside as [`USAGE_SET_ASIDE`] and start counting again, so the
+    /// project's runs are counted once more. A readable file is never replaced. The new record is
+    /// `restarted`, and its token counts are lower bounds, since what the old one held isn't known.
+    pub fn reset(root: &Path) -> Result<PathBuf, ToolError> {
+        ProjectUsage::reset_linking(root, &|from, to| std::fs::hard_link(from, to))
+    }
+
+    /// `reset`, with the way the record is linked given as a parameter, so a test can make linking
+    /// fail without needing a drive that can't link.
+    fn reset_linking(root: &Path, link: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<PathBuf, ToolError> {
+        let _updating = USAGE_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if !ProjectUsage::read(root).is_unreadable() {
+            return Err(ToolError::invalid(format!("{USAGE_FILE} can be read, so it isn't set aside.")));
+        }
+        let (usage, aside) = (root.join(USAGE_FILE), root.join(USAGE_SET_ASIDE));
+        let already = || {
+            ToolError::invalid(format!("{USAGE_SET_ASIDE} is already there from an earlier record, so this one isn't set aside over it."))
+                .with_remediation(format!("Move {USAGE_SET_ASIDE} out of the project folder, then try again."))
+        };
+        // An earlier set-aside record is the only copy of what it held, and another Craft Anything
+        // may be setting this one aside too: a hard link is made only where nothing is, so neither
+        // ever replaces it (a rename would, on Unix). On a drive without hard links a copy is made
+        // the same way. The new record then replaces usage.json.
+        let set_aside = match link(&usage, &aside) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+            Err(_) if std::fs::symlink_metadata(&usage).is_ok_and(|m| m.is_file()) => copy_new(&usage, &aside),
+            // Anything else in its place (a folder) can't be copied: checked, then moved. It holds
+            // no record, and on Unix a folder isn't renamed over a file.
+            Err(_) if std::fs::symlink_metadata(&aside).is_ok() => Err(std::io::ErrorKind::AlreadyExists.into()),
+            Err(_) => std::fs::rename(&usage, &aside),
+            Ok(()) => Ok(()),
+        };
+        match set_aside {
+            Ok(()) => {}
+            // An earlier reset stopped after setting this same record aside: it carries on.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && same_bytes(&usage, &aside) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(already()),
+            Err(e) => return Err(ToolError::io(usage.display(), e)),
+        }
+        let json = serde_json::to_vec_pretty(&ProjectUsage::restarted()).map_err(|e| ToolError::internal(e.to_string()))?;
+        write_atomic(&usage, &json)?;
+        Ok(aside)
+    }
+
+    /// A record counted again from now: earlier use isn't in it, so its tokens are a lower bound.
+    fn restarted() -> ProjectUsage {
+        ProjectUsage { version: USAGE_VERSION, tokens_incomplete: true, restarted: true, ..ProjectUsage::default() }
     }
 
     /// One agent turn's tokens and reported cost (a price that isn't a sensible number is skipped).
@@ -728,6 +881,13 @@ pub fn normalized(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Whether `path` is the `investigation.cany` store inside a build project workspace
+/// (a folder named `investigation.cany` whose parent contains `craft.json`).
+pub fn is_workspace_investigation(path: &Path) -> bool {
+    let norm = normalized(path);
+    norm.file_name().is_some_and(|n| n == "investigation.cany") && norm.parent().is_some_and(|p| p.join(MANIFEST).is_file())
 }
 
 /// A folder-name slug: lower-case words joined by dashes, at most 40 characters.
@@ -816,6 +976,7 @@ impl Workspace {
         copy.save()?;
         let (budget, generate, builder, allowed, questions, approvals) =
             (m.asset_budget_usd, m.generate_assets, m.builder.clone(), m.allowed_actions.clone(), m.questions, m.approvals.clone());
+        let language = Workspace::open(&self.root)?.manifest.website_language;
         copy.set_person(|c| {
             c.asset_budget_usd = budget;
             c.generate_assets = generate;
@@ -823,6 +984,7 @@ impl Workspace {
             c.allowed_actions = allowed;
             c.questions = questions;
             c.approvals = approvals;
+            c.website_language = language;
         })?;
         Ok(copy)
     }
@@ -1105,6 +1267,7 @@ pub const OWN_NAMES: &[&str] = &[
     crate::feed::FEED_FILE,
     crate::questions::QUESTIONS_FILE,
     USAGE_FILE,
+    USAGE_SET_ASIDE,
     ACTIVITY_LOG,
     ACTIVITY_LOG_OLD,
     ASSETS,
@@ -1665,6 +1828,136 @@ mod tests {
         assert_eq!((u.cost_usd, u.priced), (2.0, true));
     }
 
+    /// R5.3: an unreadable usage.json stopped every count. Setting it aside keeps it and starts a
+    /// record that counts again, marked as leaving out what came before; a readable one is kept.
+    #[test]
+    fn an_unreadable_usage_file_is_set_aside_and_counting_starts_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(ProjectUsage::reset(root).is_err(), "no file: nothing to set aside");
+        assert!(!root.join(USAGE_SET_ASIDE).exists());
+
+        std::fs::write(root.join(USAGE_FILE), b"{ not json").unwrap();
+        let refused = ProjectUsage::update(root, |u| u.work_ms = 1).unwrap_err();
+        assert!(refused.remediation.as_deref().is_some_and(|r| r.contains(crate::tools::project_tools::USAGE_RESET_TOOL)), "{refused:?}");
+
+        assert_eq!(ProjectUsage::reset(root).unwrap(), root.join(USAGE_SET_ASIDE));
+        assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json", "kept as it was");
+        let fresh = ProjectUsage::read(root).known().unwrap();
+        assert!(fresh.restarted && fresh.tokens_incomplete && !fresh.priced && fresh.work_ms == 0, "{fresh:?}");
+        ProjectUsage::update(root, |u| {
+            u.work_ms += 1_000;
+            u.add_turn(100, 10, Some(0.4), false);
+        })
+        .unwrap();
+        let u = ProjectUsage::read(root).known().unwrap();
+        assert_eq!((u.work_ms, u.tokens(), u.cost_usd, u.restarted), (1_000, 110, 0.4, true), "counted again, still marked");
+
+        // A readable record is never set aside, and an earlier set-aside one is never replaced.
+        let before = std::fs::read(root.join(USAGE_FILE)).unwrap();
+        assert!(ProjectUsage::reset(root).is_err());
+        assert_eq!(std::fs::read(root.join(USAGE_FILE)).unwrap(), before);
+        std::fs::write(root.join(USAGE_FILE), b"").unwrap();
+        let again = ProjectUsage::reset(root).unwrap_err();
+        assert!(again.message.contains(USAGE_SET_ASIDE), "{again:?}");
+        assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json");
+        assert_eq!(std::fs::read(root.join(USAGE_FILE)).unwrap(), b"", "left as it was");
+
+        // A folder where the file should be is moved aside too.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(USAGE_FILE)).unwrap();
+        ProjectUsage::reset(dir.path()).unwrap();
+        assert!(dir.path().join(USAGE_SET_ASIDE).is_dir() && dir.path().join(USAGE_FILE).is_file());
+
+        // Stopped between setting the record aside and writing the new one: what's counted next
+        // is still marked as leaving out what came before.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(USAGE_SET_ASIDE), b"{ not json").unwrap();
+        let u = ProjectUsage::read(dir.path()).known().unwrap();
+        assert!(u.restarted && u.tokens_incomplete, "{u:?}");
+        ProjectUsage::update(dir.path(), |u| u.work_ms = 5).unwrap();
+        let u = ProjectUsage::read(dir.path()).known().unwrap();
+        assert!(u.restarted && u.tokens_incomplete && u.work_ms == 5, "{u:?}");
+    }
+
+    /// #2212 review: a reset that stopped after the hard link (a failed write, or the process
+    /// ending) left the same record in both files, and trying again refused for good.
+    #[test]
+    fn a_reset_stopped_after_setting_the_record_aside_finishes_when_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(USAGE_FILE), b"{ not json").unwrap();
+        // A copy, not a link, so the test runs on a drive without hard links too.
+        std::fs::write(root.join(USAGE_SET_ASIDE), b"{ not json").unwrap();
+        assert_eq!(ProjectUsage::reset(root).unwrap(), root.join(USAGE_SET_ASIDE));
+        let fresh = ProjectUsage::read(root).known().unwrap();
+        assert!(fresh.restarted && fresh.tokens_incomplete, "{fresh:?}");
+        assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json", "the set-aside record is kept as it was");
+    }
+
+    /// #2494 review: a record too big to read as usage compared as different from its own set-aside
+    /// copy, so a reset that stopped after setting it aside refused for good.
+    #[test]
+    fn a_stopped_reset_of_a_record_too_big_to_read_finishes_when_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::File::create(root.join(USAGE_FILE)).unwrap().set_len(MAX_USAGE_BYTES + 1).unwrap();
+        std::fs::copy(root.join(USAGE_FILE), root.join(USAGE_SET_ASIDE)).unwrap();
+        assert_eq!(ProjectUsage::reset(root).unwrap(), root.join(USAGE_SET_ASIDE));
+        assert!(ProjectUsage::read(root).known().is_some_and(|u| u.restarted), "counting starts again");
+        assert!(std::fs::metadata(root.join(USAGE_SET_ASIDE)).unwrap().len() > MAX_USAGE_BYTES, "the set-aside record is kept");
+    }
+
+    /// #2212 review: without hard links, reset checked that nothing was set aside and then renamed
+    /// over it, so a second Craft Anything in between could replace the set-aside record.
+    #[test]
+    fn without_hard_links_a_reset_copies_the_record_and_never_replaces_one_set_aside() {
+        let no_links = |_: &Path, _: &Path| Err(std::io::Error::other("no hard links here"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(USAGE_FILE), b"{ not json").unwrap();
+        assert_eq!(ProjectUsage::reset_linking(root, &no_links).unwrap(), root.join(USAGE_SET_ASIDE));
+        assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json", "copied as it was");
+        assert!(ProjectUsage::read(root).known().is_some_and(|u| u.restarted), "counting starts again");
+
+        // Another record set aside already: this one is refused and neither changes.
+        std::fs::write(root.join(USAGE_FILE), b"").unwrap();
+        let refused = ProjectUsage::reset_linking(root, &no_links).unwrap_err();
+        assert!(refused.message.contains(USAGE_SET_ASIDE), "{refused:?}");
+        assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json", "the earlier record is kept");
+        assert_eq!(std::fs::read(root.join(USAGE_FILE)).unwrap(), b"", "left as it was");
+    }
+
+    /// #2212 review: a restarted record stayed version 1, which a build from before `restarted`
+    /// accepts and saves without the field. It is now saved at a version such a build refuses.
+    #[test]
+    fn a_version_1_usage_record_is_saved_at_the_current_version_and_keeps_restarted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let on_disk = || serde_json::from_slice::<Value>(&std::fs::read(root.join(USAGE_FILE)).unwrap()).unwrap();
+
+        std::fs::write(root.join(USAGE_FILE), br#"{"version":1,"work_ms":7,"cost_usd":2.0,"priced":true}"#).unwrap();
+        let u = ProjectUsage::read(root).known().unwrap();
+        assert!(u.work_ms == 7 && u.priced && !u.restarted, "a version 1 record reads as it was: {u:?}");
+        ProjectUsage::update(root, |u| u.work_ms += 1).unwrap();
+        let saved = on_disk();
+        assert!(saved["version"].as_u64().is_some_and(|v| v > 1), "an older build that reads up to 1 refuses it: {saved}");
+        assert_eq!((saved["work_ms"].as_u64(), saved["restarted"].as_bool()), (Some(8), Some(false)));
+
+        // Written restarted at version 1 by #2212 before the number moved: the mark survives.
+        std::fs::write(root.join(USAGE_FILE), br#"{"version":1,"work_ms":3,"tokens_incomplete":true,"restarted":true}"#).unwrap();
+        assert!(ProjectUsage::read(root).known().is_some_and(|u| u.restarted && u.tokens_incomplete));
+        ProjectUsage::update(root, |u| u.work_ms += 1).unwrap();
+        assert_eq!(on_disk()["restarted"].as_bool(), Some(true), "still marked after the step");
+
+        // A record newer than this build is read as far as it's known and never written over.
+        let newer = format!(r#"{{"version":{},"work_ms":9,"restarted":true}}"#, USAGE_VERSION + 1);
+        std::fs::write(root.join(USAGE_FILE), &newer).unwrap();
+        assert!(ProjectUsage::read(root).known().is_some_and(|u| u.restarted && u.work_ms == 9));
+        assert!(ProjectUsage::update(root, |u| u.work_ms = 0).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(USAGE_FILE)).unwrap(), newer, "left as it was");
+    }
+
     /// A build turn and a question can save their cost together: neither may overwrite the other.
     #[test]
     fn concurrent_usage_updates_all_count() {
@@ -1791,7 +2084,7 @@ mod tests {
     fn checks_from_older_projects_are_judged_as_they_were() {
         let old = |json: &str| serde_json::from_str::<CheckResult>(json).unwrap();
         let built = old(r#"{"round":1,"similarity":null,"note":"Build succeeded.","at_ms":5}"#);
-        assert!(built.passed && built.check == CheckResult::BUILD && built.artifacts.is_empty());
+        assert!(built.passed && !built.skipped && built.check == CheckResult::BUILD && built.artifacts.is_empty());
         let failed = old(r#"{"round":2,"similarity":null,"note":"Build failed: error[E0308]","at_ms":5}"#);
         assert!(!failed.passed);
         let compared = old(r#"{"round":1,"similarity":71.0,"note":"1440 px: 71% alike","at_ms":5}"#);
@@ -1893,7 +2186,8 @@ mod tests {
         assert_eq!(Workspace::list(dir.path().parent().unwrap()).iter().filter(|w| w.root == dir.path()).count(), 1, "still listed");
 
         // A newer manifest whose shape this build can't read at all is refused, in plain words.
-        std::fs::write(dir.path().join(MANIFEST), r#"{"version": 7, "name": {"parts": []}}"#).unwrap();
+        let unreadable = serde_json::json!({"version": MANIFEST_VERSION + 1, "name": {"parts": []}});
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&unreadable).unwrap()).unwrap();
         let err = Workspace::open(dir.path()).unwrap_err();
         assert_eq!(err.code, ErrorCode::NotSupported);
         assert!(err.message.contains("newer Craft Anything") && err.remediation.is_some());
@@ -2002,6 +2296,17 @@ mod tests {
         assert!(clashes(&app, ExistingFiles::Edit).is_empty());
         assert!(Workspace::create_at(&app, "x", "x", TargetRef::None, Some(ExistingFiles::Edit)).is_ok());
         assert!(!checks.join(MANIFEST).exists());
+        let locked = d.path().join("their-lock");
+        std::fs::create_dir_all(locked.join("inbox")).unwrap();
+        let lock = locked.join(crate::feed::FEED_LOCK);
+        std::fs::write(&lock, b"Their existing file").unwrap();
+        for how in [ExistingFiles::Edit, ExistingFiles::StartFrom] {
+            assert_eq!(clashes(&locked, how), ["inbox"]);
+            let error = Workspace::create_at(&locked, "x", "x", TargetRef::None, Some(how)).unwrap_err();
+            assert!(error.message.contains("inbox"));
+            assert_eq!(std::fs::read(&lock).unwrap(), b"Their existing file");
+            assert!(!locked.join(MANIFEST).exists());
+        }
     }
 
     #[test]
@@ -2025,6 +2330,22 @@ mod tests {
     }
 
     #[test]
+    fn main_toolchains_and_early_language_records_survive_the_appended_migration() {
+        for recorded in [false, true] {
+            let mut old: Value = serde_json::from_slice(MANIFEST_V0.as_bytes()).unwrap();
+            old["version"] = 6.into();
+            old["toolchain"] = "Gradle".into();
+            if recorded {
+                old["website_language"] = serde_json::json!({"kind": "requested", "tag": "fr"});
+            }
+            let manifest = read_manifest(&serde_json::to_vec(&old).unwrap()).unwrap();
+            assert_eq!(manifest.version, MANIFEST_VERSION);
+            assert_eq!(manifest.toolchain.as_deref(), Some("Gradle"));
+            assert_eq!(manifest.website_language, recorded.then(|| WebsiteLanguage::Requested { tag: "fr".into() }));
+        }
+    }
+
+    #[test]
     fn a_version_1_manifest_reads_as_a_usual_project_and_new_fields_are_saved_only_when_set() {
         let v1 = br#"{"version":1,"name":"Old","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1}"#;
         let m = read_manifest(v1).unwrap();
@@ -2042,10 +2363,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
         let ws = Workspace::create_at(d.path(), "Site", "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
-        for own in ["craft.json", "feed.json", "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
+        for own in ["craft.json", "feed.json", crate::feed::FEED_LOCK, "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
             assert!(ws.is_own_record(&ws.root.join(own)), "{own}");
         }
-        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak"] {
+        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak", "feed.lock"] {
             assert!(!ws.is_own_record(&ws.root.join(theirs)), "{theirs}");
         }
         if cfg!(windows) {
@@ -2110,7 +2431,7 @@ mod tests {
         ws.manifest.toolchain = Some("Gradle".into());
         ws.save().unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(ws.root.join("craft.json")).unwrap()).unwrap();
-        assert_eq!((saved["version"].as_u64(), saved["toolchain"].as_str()), (Some(6), Some("Gradle")));
+        assert_eq!((saved["version"].as_u64(), saved["toolchain"].as_str()), (Some(u64::from(MANIFEST_VERSION)), Some("Gradle")));
         // A version-5 build reads up to 5, so it opens this one read-only (newer_manifests_open_read_only_and_are_never_overwritten).
         let mut old = saved.clone();
         old["version"] = 5.into();
@@ -2195,6 +2516,8 @@ mod tests {
         ws.manifest.agent_session = Some("old".into());
         ws.save().unwrap();
         std::fs::write(ws.agent_session_path(), "{}\n").unwrap();
+        crate::feed::save(&ws.root, &mut crate::feed::load_for_write(&ws)).unwrap();
+        assert!(ws.root.join(crate::feed::FEED_LOCK).is_file());
 
         ws.rename("  Snake II ").unwrap();
         assert_eq!(Workspace::open(&ws.root).unwrap().manifest.name, "Snake II");
@@ -2212,6 +2535,7 @@ mod tests {
         assert!(!copy.app_dir().join("target").exists(), "compiler output is made again, not copied");
         assert!(copy.manifest.agent_session.is_none(), "a copy has its own conversation");
         assert!(!copy.agent_session_path().exists(), "and doesn't carry the original's");
+        assert!(!copy.root.join(crate::feed::FEED_LOCK).exists(), "a copy does not share the original's feed lock");
 
         ws.delete().unwrap();
         assert!(!d.path().join("snake").exists(), "a project of its own goes with its folder");
@@ -2220,15 +2544,44 @@ mod tests {
         let mine = d.path().join("mine");
         std::fs::create_dir_all(&mine).unwrap();
         std::fs::write(mine.join("index.html"), "<p>hi</p>").unwrap();
-        let ws = Workspace::create_at(&mine, "Site", "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+        // Older in-place projects never reserved this root name. It stays app content
+        // even after saving a conversation creates our lock in the reserved inbox.
+        let personal_lock = b"The app's own lock record";
+        std::fs::write(mine.join("feed.lock"), personal_lock).unwrap();
+        let ws = Workspace::create_at(&mine, "Site", "x", TargetRef::None, Some(ExistingFiles::Edit))
+            .expect("an existing root feed.lock must remain the person's app content");
+        assert!(!ws.is_own_record(&mine.join("feed.lock")), "the older app filename remains unowned");
         std::fs::create_dir_all(ws.inbox_dir()).unwrap();
         std::fs::write(ws.agent_session_path(), "{}\n").unwrap();
+        crate::feed::save(&ws.root, &mut crate::feed::load_for_write(&ws)).unwrap();
+        assert!(mine.join(crate::feed::FEED_LOCK).is_file());
         let copy = ws.duplicate("Site copy").unwrap();
         assert!(copy.app_dir().join("index.html").is_file() && !copy.manifest.app_in_root, "the copy's app is in its app/");
         assert!(!copy.app_dir().join(MANIFEST).exists(), "without the original's records");
+        assert!(!copy.app_dir().join(crate::feed::FEED_LOCK).exists(), "the lock is an owned record, not app content");
+        assert_eq!(std::fs::read(mine.join("feed.lock")).unwrap(), personal_lock);
+        assert_eq!(std::fs::read(copy.app_dir().join("feed.lock")).unwrap(), personal_lock, "a root app lock is copied as app content");
         ws.delete().unwrap();
         assert_eq!(std::fs::read_to_string(mine.join("index.html")).unwrap(), "<p>hi</p>");
+        assert_eq!(std::fs::read(mine.join("feed.lock")).unwrap(), personal_lock, "ordinary deletion preserves the app's root lock");
         assert!(!mine.join(MANIFEST).exists() && !mine.join("inbox").exists() && !mine.join(AGENT_SESSION_FILE).exists());
+        assert!(!mine.join(crate::feed::FEED_LOCK).exists(), "an ordinary delete removes the owned lock record");
+    }
+
+    #[test]
+    fn duplicating_a_website_keeps_its_latest_language_choice() {
+        for language in [None, Some(WebsiteLanguage::Requested { tag: "de".into() }), Some(WebsiteLanguage::Original)] {
+            let d = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(d.path(), "Site", "Rebuild this website in French", TargetRef::None).unwrap();
+            ws.set_person(|m| m.website_language = Some(WebsiteLanguage::Requested { tag: "fr".into() })).unwrap();
+            let mut other = Workspace::open(&ws.root).unwrap();
+            other.set_person(|m| m.website_language = language.clone()).unwrap();
+            ws.save().unwrap();
+            assert_eq!(ws.manifest.website_language, Some(WebsiteLanguage::Requested { tag: "fr".into() }), "the copying handle is still stale");
+            let copy = ws.duplicate("Site copy").unwrap();
+            assert_eq!(copy.manifest.website_language, language);
+            assert_eq!(Workspace::open(&copy.root).unwrap().manifest.website_language, language, "the copy persists the current choice");
+        }
     }
 
     #[test]
