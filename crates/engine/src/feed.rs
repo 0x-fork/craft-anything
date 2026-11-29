@@ -303,6 +303,10 @@ pub fn history(ws: &Workspace) -> Vec<FeedItem> {
 /// Write the feed into the project folder (only one that exists; never creates one). A feed
 /// saved by a newer Craft Anything is never written over (docs/file-formats.md).
 pub fn save(root: &Path, feed: &mut LoadedFeed) -> Result<(), ToolError> {
+    save_with_limit(root, feed, MAX_FEED_BYTES)
+}
+
+fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result<(), ToolError> {
     if let Some(error) = &feed.not_loaded {
         return Err(error.clone());
     }
@@ -317,11 +321,13 @@ pub fn save(root: &Path, feed: &mut LoadedFeed) -> Result<(), ToolError> {
         return Err(ToolError::new(ErrorCode::FileChanged, "The damaged conversation changed before it could be saved.")
             .with_remediation("Reopen the project to read the current conversation. Nothing was written."));
     }
+    let damaged = match previous {
+        Some(bytes) if decode(&bytes)?.is_none() => Some(bytes),
+        _ => None,
+    };
+    let backup = damaged.as_ref().map(|_| unused_backup_path(root)).transpose()?;
     let mut items = feed.items.clone();
-    if let Some(bytes) = previous
-        && decode(&bytes)?.is_none()
-    {
-        let backup = keep_damaged(root, &bytes)?;
+    if let Some(backup) = &backup {
         let notice =
             FeedItem::Error { message: DAMAGED_NOTICE.into(), remediation: Some(format!("The complete original is kept at {}.", backup.display())), log: None };
         if let Some(item) = items.iter_mut().find(|item| matches!(item, FeedItem::Error { message, .. } if message == DAMAGED_NOTICE)) {
@@ -332,8 +338,11 @@ pub fn save(root: &Path, feed: &mut LoadedFeed) -> Result<(), ToolError> {
     }
     let saved = Saved { version: FEED_VERSION, items };
     let json = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
-    if json.len() as u64 > MAX_FEED_BYTES {
+    if json.len() as u64 > max_bytes {
         return Err(ToolError::new(ErrorCode::OverLimit, "The conversation is too large to save safely. Its saved file is unchanged."));
+    }
+    if let Some((backup, bytes)) = backup.as_ref().zip(damaged.as_ref()) {
+        keep_damaged(root, backup, bytes)?;
     }
     crate::project::write_atomic(&path, &json)?;
     feed.items = saved.items;
@@ -341,9 +350,25 @@ pub fn save(root: &Path, feed: &mut LoadedFeed) -> Result<(), ToolError> {
     Ok(())
 }
 
+/// Choose a name without writing anything, so the final notice fits the save limit before a
+/// recovery copy is made. The writer still uses `create_new` if another process takes the name.
+fn unused_backup_path(root: &Path) -> Result<PathBuf, ToolError> {
+    let dir = root.join(BACKUP_DIR);
+    for _ in 0..64 {
+        let id = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("feed-{}-{id}.json", std::process::id()));
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Ok(_) => continue,
+            Err(error) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+    Err(ToolError::new(ErrorCode::FileError, "Couldn't reserve a new conversation recovery copy. The original is unchanged."))
+}
+
 /// Keep one new, private copy. These are personal recovery files: never overwrite or delete an
 /// existing entry, including a partial copy left by a failed write.
-fn keep_damaged(root: &Path, bytes: &[u8]) -> Result<PathBuf, ToolError> {
+fn keep_damaged(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     let dir = root.join(BACKUP_DIR);
     match std::fs::create_dir(&dir) {
         Ok(()) => {}
@@ -361,24 +386,15 @@ fn keep_damaged(root: &Path, bytes: &[u8]) -> Result<PathBuf, ToolError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    for _ in 0..64 {
-        let id = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("feed-{}-{id}.json", std::process::id()));
-        let mut file = match options.open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(ToolError::io(path.display(), error)),
-        };
-        file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| {
-            ToolError::io(path.display(), e).with_remediation("The original conversation is unchanged. The incomplete copy is kept at the reported path.")
-        })?;
-        #[cfg(unix)]
-        for parent in [&dir, root] {
-            std::fs::File::open(parent).and_then(|file| file.sync_all()).map_err(|e| ToolError::io(parent.display(), e))?;
-        }
-        return Ok(path);
+    let mut file = options.open(path).map_err(|error| ToolError::io(path.display(), error))?;
+    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| {
+        ToolError::io(path.display(), e).with_remediation("The original conversation is unchanged. The incomplete copy is kept at the reported path.")
+    })?;
+    #[cfg(unix)]
+    for parent in [&dir, root] {
+        std::fs::File::open(parent).and_then(|file| file.sync_all()).map_err(|e| ToolError::io(parent.display(), e))?;
     }
-    Err(ToolError::new(ErrorCode::FileError, "Couldn't reserve a new conversation recovery copy. The original is unchanged."))
+    Ok(())
 }
 
 /// Record an answer given while no run is going (straight into the saved feed). `request` is the
@@ -460,6 +476,41 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&blocked).unwrap(), "An existing personal file");
         std::fs::remove_file(blocked).unwrap();
         super::save(&ws.root, &mut loaded).unwrap();
+        assert_ne!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn oversized_save_retries_leave_damaged_bytes_without_recovery_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Fallback", TargetRef::None).unwrap();
+        let path = ws.root.join(FEED_FILE);
+        let mut loaded = load_for_write(&ws);
+        let original = b"broken conversation";
+        std::fs::write(&path, original).unwrap();
+        let before = loaded.items.clone();
+        let without_path = serde_json::to_vec(&Saved { version: FEED_VERSION, items: before.clone() }).unwrap().len() as u64;
+        let dir = ws.root.join(BACKUP_DIR);
+
+        // The original items fit; adding the complete recovery path is what exceeds the limit.
+        // Use a small limit to exercise the real save path without a 64 MiB fixture.
+        for _ in 0..2 {
+            assert_eq!(save_with_limit(&ws.root, &mut loaded, without_path).unwrap_err().code, ErrorCode::OverLimit);
+            assert!(!dir.exists(), "a rejected save must not create a recovery folder or copy");
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(loaded.items, before);
+        }
+
+        std::fs::create_dir(&dir).unwrap();
+        let personal = dir.join("personal-notes.txt");
+        std::fs::write(&personal, "Keep my notes").unwrap();
+        assert_eq!(save_with_limit(&ws.root, &mut loaded, without_path).unwrap_err().code, ErrorCode::OverLimit);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(&personal).unwrap(), "Keep my notes");
+
+        super::save(&ws.root, &mut loaded).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "a later valid save keeps exactly one complete copy");
+        let backup = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).find(|p| p != &personal).unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), original);
         assert_ne!(std::fs::read(path).unwrap(), original);
     }
 

@@ -1914,6 +1914,9 @@ Gaps found while using the app for real projects.
       this computer has. Build it from a session kept in a temp folder with
       `engines.only_configured`, as `engine::testing::session()` does
       — claimed: Plastic-time, branch bugfix/r2.9-isolate-demo-engine-session
+- [x] Reject oversized conversation saves, including the recovery-path notice, before creating
+      a recovery copy, so retrying a rejected save does not fill the project with copies
+      — claimed: Afloat16, branch bugfix/r2.9-check-size-before-recovery-20261129
 - [x] A start or rebuild dialog taller than the window could not scroll, so its choices or buttons
       were covered on a 1366 x 768 screen (#2470). The shared modal scrolls inside the window, so
       every choice and button stays reachable
