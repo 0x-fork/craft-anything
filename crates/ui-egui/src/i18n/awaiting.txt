@@ -84,6 +84,12 @@ Sending your answer…
 UI scale
 UI scale percentage
 Reset UI scale
+Free models have their own daily request limits and can be busy.
+This model can't call tools, so builds ask it in plain text, which works less well.
+Its context window is only {tokens} tokens, so long builds may not fit.
+{n} models found, {free} free
+free
+no tools
 Coding agents
 Many sign in with your own subscription, so no key is needed.
 An API key, billed per use, or a model server such as llama.cpp.

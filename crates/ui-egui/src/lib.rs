@@ -189,7 +189,7 @@ pub enum Done {
     ModelsListed {
         slot: model_pick::Slot,
         seq: u64,
-        result: Result<Vec<String>, ToolError>,
+        result: Result<Vec<craft_anything_ai::openai::ListedModel>, ToolError>,
     },
     /// The endpoint in the form answered a tiny request (or didn't).
     EndpointTested {
