@@ -270,6 +270,18 @@ impl Inbox {
         Err(error)
     }
 
+    fn retire_failed_wait(&self, id: &str, path: &Path, request: &std::fs::File, mut error: ToolError) -> ToolError {
+        let outcome = match withdraw_request(path, request) {
+            Ok(()) => {
+                self.clear_request_lock(id);
+                "The waiting question was withdrawn. Its answer and delivery files were kept unchanged for recovery.".to_string()
+            }
+            Err(withdrawal) => format!("The question could not be withdrawn: {} Restore access to the inbox before answering it.", withdrawal.for_people()),
+        };
+        let guidance = error.remediation.take().map_or_else(|| outcome.clone(), |previous| format!("{previous} {outcome}"));
+        error.with_remediation(guidance)
+    }
+
     /// Post a request; returns its id.
     pub fn post(
         &self,
@@ -312,20 +324,36 @@ impl Inbox {
         self.published_using(id, read_answer)
     }
 
-    fn published_using(&self, id: &str, read: impl FnOnce(&Path) -> Result<Option<Answer>, ToolError>) -> Result<Option<(String, Option<String>)>, ToolError> {
-        let receipt = delivery::read(&self.dir, id)?;
-        if let Some(answer) = read(&self.path(id, "answer")?)? {
-            let hash = delivery::answer_hash(&answer)?;
-            if receipt.as_ref().is_some_and(|receipt| receipt.answer_sha256 != hash) {
-                return Err(ToolError::new(ErrorCode::GarbledOutput, "The saved answer doesn't match its delivery record.")
-                    .with_remediation("Keep both files unchanged and restore the matching reply before retrying."));
+    fn published_using(
+        &self,
+        id: &str,
+        mut read: impl FnMut(&Path) -> Result<Option<Answer>, ToolError>,
+    ) -> Result<Option<(String, Option<String>)>, ToolError> {
+        // A changed retry may replace a staged receipt before publishing its answer. This
+        // reader takes no reservation, so pair an answer only with an unchanged identity.
+        for _ in 0..3 {
+            let receipt = delivery::read(&self.dir, id)?;
+            if let Some(answer) = read(&self.path(id, "answer")?)? {
+                let current = delivery::read(&self.dir, id)?;
+                if receipt.as_ref().map(|receipt| (&receipt.submission, &receipt.answer_sha256))
+                    != current.as_ref().map(|receipt| (&receipt.submission, &receipt.answer_sha256))
+                {
+                    continue;
+                }
+                let hash = delivery::answer_hash(&answer)?;
+                if current.as_ref().is_some_and(|receipt| receipt.answer_sha256 != hash) {
+                    return Err(ToolError::new(ErrorCode::GarbledOutput, "The saved answer doesn't match its delivery record.")
+                        .with_remediation("Keep both files unchanged and restore the matching reply before retrying."));
+                }
+                return Ok(Some((hash, current.map(|receipt| receipt.submission))));
             }
-            return Ok(Some((hash, receipt.map(|receipt| receipt.submission))));
+            // The waiter confirms before removing the answer. Observe that receipt after the
+            // absent answer, rather than projecting an earlier staged snapshot as undelivered.
+            let receipt = delivery::read(&self.dir, id)?;
+            return Ok(receipt.filter(|receipt| receipt.state == delivery::State::Delivered).map(|receipt| (receipt.answer_sha256, Some(receipt.submission))));
         }
-        // The waiter confirms before removing the answer. Observe that receipt after the
-        // absent answer, rather than projecting an earlier staged snapshot as undelivered.
-        let receipt = delivery::read(&self.dir, id)?;
-        Ok(receipt.filter(|receipt| receipt.state == delivery::State::Delivered).map(|receipt| (receipt.answer_sha256, Some(receipt.submission))))
+        Err(ToolError::new(ErrorCode::FileChanged, "This question's delivery changed while it was being read.")
+            .with_remediation("Wait for the current reply to finish saving, then retry reading its delivery status."))
     }
 
     /// Does publication evidence belong to this exact saved submission? Legacy rows have none.
@@ -491,8 +519,25 @@ impl Inbox {
         id: &str,
         timeout: Duration,
         cancelled: &dyn Fn() -> bool,
-        mut sync: impl FnMut(&Path) -> Result<(), ToolError>,
+        sync: impl FnMut(&Path) -> Result<(), ToolError>,
     ) -> Result<Option<Answer>, ToolError> {
+        self.try_wait_observing(id, timeout, cancelled, read_answer, sync, || {})
+    }
+
+    fn try_wait_observing(
+        &self,
+        id: &str,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+        mut read: impl FnMut(&Path) -> Result<Option<Answer>, ToolError>,
+        mut sync: impl FnMut(&Path) -> Result<(), ToolError>,
+        mut blocked: impl FnMut(),
+    ) -> Result<Option<Answer>, ToolError> {
+        enum Observation {
+            Withdrawn,
+            Pending,
+            Published(Answer, Option<delivery::Receipt>),
+        }
         let (req, ans) = (self.path(id, "request")?, self.path(id, "answer")?);
         let start = Instant::now();
         loop {
@@ -518,41 +563,74 @@ impl Inbox {
                                 self.clear_request_lock(id);
                                 return Ok(None);
                             }
-                            return Err(error);
+                            if cancelled() || start.elapsed() >= timeout {
+                                let request = craft_anything_platform::fs::open_lock_file(&req, false).map_err(|withdrawal| {
+                                    ToolError::new(error.code, error.message.clone()).with_remediation(format!(
+                                        "The question could not be withdrawn: {} Restore access to the inbox before answering it.",
+                                        withdrawal.for_people()
+                                    ))
+                                })?;
+                                return Err(self.retire_failed_wait(id, &req, &request, error));
+                            }
+                            drop(coordination);
+                            std::thread::sleep(Duration::from_millis(200));
+                            continue;
                         }
                     };
-                    if withdrawn || request.metadata().map_err(|error| ToolError::io(req.display(), error))?.len() == 0 {
+                    if withdrawn {
                         self.clear_request_lock(id);
                         return Ok(None);
                     }
-                    if let Some(answer) = read_answer(&ans)? {
+                    let observed = (|| {
+                        if request.metadata().map_err(|error| ToolError::io(req.display(), error))?.len() == 0 {
+                            return Ok(Observation::Withdrawn);
+                        }
+                        let Some(answer) = read(&ans)? else { return Ok(Observation::Pending) };
                         let receipt = delivery::read(&self.dir, id)?;
                         let hash = delivery::answer_hash(&answer)?;
                         if receipt.as_ref().is_some_and(|receipt| receipt.answer_sha256 != hash) {
                             return Err(ToolError::new(ErrorCode::GarbledOutput, "The answer doesn't match its saved delivery record."));
                         }
-                        let confirmed = receipt.map_or(Ok(()), |receipt| delivery::confirm(&self.dir, receipt));
-                        match confirmed.and_then(|()| sync(&self.dir)) {
-                            Ok(()) => {
-                                let _ = std::fs::remove_file(&ans);
-                                match std::fs::remove_file(&req) {
-                                    Ok(()) => self.clear_request_lock(id),
-                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.clear_request_lock(id),
-                                    Err(_) => {}
-                                }
-                            }
-                            Err(error) => log::warn!("Couldn't retain the answer's delivery receipt; keeping its files: {}", error.message),
+                        Ok(Observation::Published(answer, receipt))
+                    })();
+                    match observed {
+                        Ok(Observation::Withdrawn) => {
+                            self.clear_request_lock(id);
+                            return Ok(None);
                         }
-                        return Ok(Some(answer));
-                    }
-                    if cancelled() || start.elapsed() >= timeout {
-                        withdraw_request(&req, &request)?;
-                        self.clear_request_lock(id);
-                        return Ok(None);
+                        Ok(Observation::Published(answer, receipt)) => {
+                            // Failed confirmation is not a handoff. Keep publication evidence
+                            // so a later wait can complete it, while changed replies stay refused.
+                            receipt.map_or(Ok(()), |receipt| delivery::confirm(&self.dir, receipt))?;
+                            sync(&self.dir)?;
+                            // End the request before handing the answer to the caller. Even if
+                            // answer cleanup fails, a later wait must not hand it out again.
+                            withdraw_request(&req, &request)?;
+                            self.clear_request_lock(id);
+                            let _ = std::fs::remove_file(&ans);
+                            return Ok(Some(answer));
+                        }
+                        Ok(Observation::Pending) => {
+                            if cancelled() || start.elapsed() >= timeout {
+                                withdraw_request(&req, &request)?;
+                                self.clear_request_lock(id);
+                                return Ok(None);
+                            }
+                        }
+                        Err(error) => {
+                            // A transient read can recover while this caller is still waiting.
+                            // Once it stops, its question must not accept an orphaned reply.
+                            if cancelled() || start.elapsed() >= timeout {
+                                return Err(self.retire_failed_wait(id, &req, &request, error));
+                            }
+                        }
                     }
                     Duration::from_millis(200)
                 }
-                Err(std::fs::TryLockError::WouldBlock) => LOCK_POLL,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    blocked();
+                    LOCK_POLL
+                }
                 Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(req.display(), error)),
             };
             drop(request);
