@@ -1194,12 +1194,14 @@ follow links before comparing paths. Resolve from the folder the command will ru
 command runs in app/, not the project root — and recheck a delete just before running it. Only a
 leading `cd` the guard can follow is followed: `\cd`, `builtin cd`, `command cd`, `eval`,
 `source`/`.`, `env`, `trap`, aliases, quoted and assignment-prefixed forms, cmd's caret and glued
-`cd..`/`cd\`, and a cross-drive cmd `cd` change the folder too. When the folder is unknown, refuse
-every relative delete, not only `..` ones: `builtin cd && rm -rf Documents` deletes in `$HOME`.
-Follow `cd` targets, path operands and `.` through links before comparing; a quoted or escaped
-delete name (`r\m`, `"rm"`) still names a delete, and cmd's caret can spell either. A nested
-shell that also deletes is refused, not parsed: its commands are another language inside a word.
-Test the
+`cd..`/`cd\`, `shopt`/`autocd`/`cdable_vars`, shell and PowerShell function/alias definitions,
+`time`/`!` prefixes, and a cross-drive cmd `cd` change the folder too. When the folder is unknown,
+refuse every relative delete, not only `..` ones: `builtin cd && rm -rf Documents` deletes in
+`$HOME`. Trust a relative delete only when a bare delete command starts its `&&` segment; a
+wrapper can run it elsewhere. Follow `cd` targets, path operands and `.` through links before
+comparing; a quoted or escaped delete name (`r\m`, `"rm"`) still names a delete, and cmd's caret
+can spell either. A nested shell that also deletes is refused, not parsed: its commands are
+another language inside a word. Test the
 project's own folder, a path past it, the root through `.`/`./` and a link, the temp folder, a
 link out, an unexpanded `$VAR`/`%VAR%` target, a `CDPATH` assignment, an attached `&`, a grouped
 command, a relative delete after each mover, and each spelling of `cd` and of the delete command.

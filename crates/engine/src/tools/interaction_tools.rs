@@ -914,7 +914,29 @@ fn unseen_directory_change(word: &str) -> bool {
     let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
     matches!(
         plain.to_ascii_lowercase().as_str(),
-        "cd" | "builtin" | "command" | "eval" | "chdir" | "source" | "." | "trap" | "alias" | "env" | "sudo" | "iex" | "invoke-expression"
+        "cd" | "builtin"
+            | "command"
+            | "eval"
+            | "chdir"
+            | "source"
+            | "."
+            | "trap"
+            | "alias"
+            | "env"
+            | "sudo"
+            | "iex"
+            | "invoke-expression"
+            | "time"
+            | "!"
+            | "shopt"
+            | "function"
+            | "new-alias"
+            | "set-alias"
+            | "set-variable"
+            | "new-variable"
+            | "hash"
+            | "enable"
+            | "import-module"
     )
 }
 
@@ -978,7 +1000,19 @@ fn cmd_glued_cd(command: &str) -> bool {
 /// a nested shell that also deletes is refused rather than parsed, and a path can change between
 /// this check and the delete (a build command is checked again just before it runs).
 fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -> bool {
+    let words = shell_words_spoken(command);
+    let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
+    let text_delete = DELETES.iter().any(|k| plain.contains(k)) || words.iter().any(|word| names_a_delete(&word.text));
+    if !text_delete {
+        // The build tool checks every command; a command that doesn't delete has nothing to check.
+        return false;
+    }
     if has_ambiguous_quote(command) || has_ambiguous_escape(command) {
+        return true;
+    }
+    // A nested shell's commands are another language inside a word: refuse rather than miss a
+    // `cd` and a delete in it.
+    if words.iter().any(|word| names_a_shell(&word.text)) {
         return true;
     }
     let temp = std::env::temp_dir();
@@ -1000,28 +1034,27 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
     // Only a chain of `&&` guarantees the `cd` succeeded before the delete runs. With `;`, `|`,
     // a newline or a standalone `&`, the list or background part can leave the shell somewhere
     // else, so keep reading every `..` as outside there.
-    let words = shell_words_spoken(command);
     // `pushd`/`popd`, PowerShell's location changes and `chdir` move the shell too, but this
     // check doesn't follow a directory stack; keep the stricter reading when they appear.
     let location = words
         .iter()
         .any(|word| matches!(word.text.to_ascii_lowercase().as_str(), "pushd" | "popd" | "push-location" | "pop-location" | "set-location" | "sl" | "chdir"));
     let execdir = words.iter().any(|word| word.text.eq_ignore_ascii_case("-execdir"));
+    // PowerShell's provider paths can redefine `cd` too (`Set-Item Alias:cd …`).
+    let redefines = words.iter().any(|word| {
+        let lower = word.text.to_ascii_lowercase();
+        ["alias:", "function:", "variable:"].iter().any(|name| lower.starts_with(name))
+    });
     let mut chain = root.is_some()
         && !command.contains([';', '|', '\n', '(', ')'])
         && !command.contains('^')
         && !has_background(command)
         && !location
         && !execdir
+        && !redefines
         && !cmd_glued_cd(command);
-    let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
-    let text_delete = DELETES.iter().any(|k| plain.contains(k)) || words.iter().any(|word| names_a_delete(&word.text));
-    if text_delete && words.iter().any(|word| names_a_shell(&word.text)) {
-        // A nested shell's commands are another language inside a word: refuse rather than miss
-        // a `cd` and a delete in it.
-        return true;
-    }
-    let search_path = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()) || command.to_ascii_uppercase().contains("CDPATH");
+    let search_path = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty())
+        || ["CDPATH", "CDABLE_VARS", "AUTOCD"].iter().any(|name| command.to_ascii_uppercase().contains(name));
     let mut cwd = from.or_else(|| root.clone());
     let mut cwd_known = chain;
     let mut start = true;
@@ -1126,6 +1159,15 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
         // Git Bash writes C:\x as /c/x.
         let tok = tok.strip_prefix("/c/").or_else(|| tok.strip_prefix("/C/")).map(|r| format!("c:/{r}")).unwrap_or_else(|| tok.to_string());
         let absolute = tok.starts_with('/') || tok.get(1..3).is_some_and(|d| d == ":/" || d == ":\\");
+        if chain && command_position && !delete_word && !operator && !tok.starts_with('-') && !has_expansion(&tok) && !tok.contains(['>', '<']) {
+            let candidate = if absolute { Some(PathBuf::from(&tok)) } else { cwd.as_ref().map(|base| base.join(&tok)) };
+            if candidate.as_deref().and_then(crate::workspace::real_path).is_some_and(|p| p.is_dir()) {
+                // A bare directory is a command only when the shell's `autocd` is on; where the
+                // next command runs can't be known, so stop trusting the folder.
+                chain = false;
+                cwd_known = false;
+            }
+        }
         if text_delete && !cwd_known && !delete_word && (lower.chars().any(char::is_whitespace) || DELETES.iter().any(|k| lower.contains(k))) {
             // A quoted script (`eval`, `sh -c`) hides its own commands; its folder is unknown.
             return true;
@@ -1135,10 +1177,11 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
             // written spelling would check a different file.
             return true;
         }
-        if text_delete && !cwd_known && segment_delete && !delete_word {
+        if text_delete && segment_delete && !delete_word {
             let redirection = !words[i].quoted && (tok.contains('>') || tok.contains('<'));
-            if !absolute && !tok.starts_with('-') && !redirection {
-                // A relative delete after the folder was lost could land anywhere.
+            if !absolute && !tok.starts_with('-') && !redirection && (!cwd_known || !segment_first.is_some_and(names_a_delete)) {
+                // A relative delete is only resolved in the shell's own folder and when the delete
+                // command itself starts the segment; a wrapper can run it somewhere else.
                 return true;
             }
         }
@@ -1205,7 +1248,9 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
         let assignment = tok.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         let redirection = !words[i].quoted
             && (tok.starts_with('>') || tok.starts_with('<') || (tok.chars().next().is_some_and(|c| c.is_ascii_digit()) && tok.contains(['>', '<'])));
-        argv_start = operator || assignment || redirection;
+        // A block opener keeps the next word in command position (`{ cd … }` in PowerShell).
+        let prefix = matches!(tok.as_str(), "{" | "then" | "do" | "else");
+        argv_start = operator || assignment || redirection || prefix;
         i += 1;
     }
     if text_delete && !cwd_known && !saw_delete {
@@ -2235,6 +2280,7 @@ mod tests {
     #[test]
     fn auto_mode_refuses_a_moved_or_indirect_delete() {
         let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("adir")).unwrap();
         for cmd in [
             "env -C /tmp rm -r ../victim",
             "env --chdir=/ rm -rf ../home/me",
@@ -2259,6 +2305,18 @@ mod tests {
             "sh -c 'rm -rf Documents'",
             "cmd /c del Documents",
             "powershell -Command 'Remove-Item Documents'",
+            "shopt -s cdable_vars && FOO=/ && cd FOO && rm -rf ../victim",
+            "shopt -s autocd && /tmp && rm -rf ../victim",
+            "time cd /tmp && rm -rf Documents",
+            "! cd /tmp && rm -rf Documents",
+            "ForEach-Object -InputObject x { cd /tmp } && rm -rf Documents",
+            "function cd { Set-Location /tmp } && cd app && rm -r ../../outside",
+            "New-Alias cd /tmp && cd app && rm -r ../../outside",
+            "set-alias cd /tmp && cd app && rm -r ../../outside",
+            "Set-Item Alias:cd /tmp && cd app && rm -r ../../outside",
+            "New-Item Function:\\cd -Value x && cd app && rm -r ../../outside",
+            "nice rm -rf Documents",
+            "adir && rm -rf ../victim",
         ] {
             assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
         }
@@ -2270,6 +2328,13 @@ mod tests {
             "find . -name x && rm -rf Documents",
             "npm run build && rm -rf Documents",
             "bash -c 'echo hi'",
+            "rm -rf cd",
+            "rm -rf source",
+            "rm -rf time",
+            "rm -rf adir",
+            "echo shopt && rm -rf Documents",
+            "echo time && rm -rf Documents",
+            "echo cd && rm -rf Documents",
         ] {
             assert!(!command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
         }
