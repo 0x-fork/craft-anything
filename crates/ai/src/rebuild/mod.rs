@@ -1765,17 +1765,15 @@ const EMPTY_TURN: &str =
     "The builder's turn ended twice without doing anything (no tokens, no reply, no tool calls, no file changes), so what it was sent didn't reach it.";
 const EMPTY_TURN_FIX: &str = "Send your message again. If it keeps happening, check that the coding agent answers when run on its own.";
 
-/// Wrap a check error that prevented verifying the finished build, preserving tool-setup
-/// remediation alongside the "Try again" guidance (#2178).
+/// Wrap a check error that prevented verifying the finished build, preserving its recovery
+/// guidance. Unavailable tools keep setup instructions alongside "Try again" (#2178).
 fn unchecked_build_error(e: ToolError) -> ToolError {
     const TRY_AGAIN: &str = "Press Try again to check it again. Nothing needs building again.";
-    let remediation = match e.remediation.as_deref().map(str::trim) {
-        Some(fix) if check::is_unavailable_tool_error(&e) && !fix.is_empty() => {
-            if fix.ends_with(['.', '!', '?', ':']) {
-                format!("{fix} {TRY_AGAIN}")
-            } else {
-                format!("{fix}. {TRY_AGAIN}")
-            }
+    let remediation = match e.remediation.as_deref() {
+        Some(fix) if !check::is_unavailable_tool_error(&e) => fix.to_string(),
+        Some(fix) if !fix.trim().is_empty() => {
+            let fix = fix.trim();
+            if fix.ends_with(['.', '!', '?', ':']) { format!("{fix} {TRY_AGAIN}") } else { format!("{fix}. {TRY_AGAIN}") }
         }
         _ => TRY_AGAIN.to_string(),
     };

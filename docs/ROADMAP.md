@@ -1887,6 +1887,10 @@ Owner: maintainers · Status: in progress
 ### R2.9 Everyday use: typing, projects, settings
 Owner: maintainers · Status: in progress
 Gaps found while using the app for real projects.
+- [x] Keep a failed check's recovery guidance after its automatic retry, using generic advice
+      only when none was supplied. Unavailable tools keep their setup instructions and Try
+      again; cancellation still returns unchanged. Split from PR #2218 for independent review
+      — claimed: Afloat16, branch bugfix/r2.9-check-recovery-guidance-20261129
 - [x] Keep a damaged saved conversation before replacing it, and keep a writer read-only when
       its original read failed. Bound saved-feed reads and show where the unchanged original
       was kept. First part split from PR #2183; background display reads remain a follow-up
