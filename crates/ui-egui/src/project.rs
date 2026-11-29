@@ -2791,11 +2791,12 @@ mod tests {
         for fail_start in [false, true] {
             for pictures in [false, true] {
                 let d = tempfile::tempdir().unwrap();
-                let shown = ["Repeat these words".to_string(), prompt_box::attached_line(if pictures { &[PathBuf::from("reference.png")][..] } else { &[] })]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let shown =
+                    ["Repeat these words".to_string(), prompt_box::attached_line(&if pictures { vec![PathBuf::from("reference.png")] } else { Vec::new() })]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                 let a = Workspace::create(d.path(), "Alpha", &shown, TargetRef::None).unwrap();
                 let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
                 let runs = if fail_start { rebuild::StandIns::new().failing("Alpha") } else { rebuild::StandIns::new() };
