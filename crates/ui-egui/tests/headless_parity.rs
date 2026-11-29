@@ -160,6 +160,7 @@ const ACTIONS: &[Action] = &[
     a("stop",                "stop answering and cancel running work",         UiOnly("cancelling belongs to the caller: Ctrl-C in the CLI, notifications/cancelled over MCP")),
     a("load_rail",           "fill a workbench list",                          UiOnly("a view; each list is a tool call by id")),
     a("load_view",           "fill a workbench view",                          UiOnly("a view; each view is a tool call by id")),
+    a("load_saved",          "fill the Saved findings list",                   Tool(&["core_evidence_groups_list"])),
     a("ensure_rail_loaded",  "fill the current list if empty",                 UiOnly("a view")),
     a("pick",                "a native open or save dialog",                   UiOnly("dialogs never open for programmatic calls; headless callers pass paths")),
     a("open_log",            "show a failure log in the system's text viewer", UiOnly("a native viewer; headless callers read the reported log file")),
