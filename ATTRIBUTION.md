@@ -89,6 +89,29 @@ under MIT OR Apache-2.0. The inputs are generated with the repository testkit; t
 caller comparison reuses its existing keyed-archive example unchanged. No
 third-party files or assets are included.
 
+## GGUF weight-layout fixtures
+
+`crates/formats/tests/fixtures/gguf_current/fixtures.json` contains seven small GGUF files,
+stored as hexadecimal text with the official reader's tensor sizes and SHA-256 digests.
+The inputs and generation scripts are original work by **Afloat16**, licensed under
+**MIT OR Apache-2.0**. The inputs repeat eight stated floating-point values in three rows,
+with two storage blocks per row; there are no trained weights or third-party assets.
+
+`generate.py` and `quantize.c` in the same folder generate the files using the official
+GGUF writer and quantizers from [llama.cpp at
+`a0677c341ba6bbfbbf74fa3c966f4dba74e1c830`](https://github.com/ggml-org/llama.cpp/tree/a0677c341ba6bbfbbf74fa3c966f4dba74e1c830).
+The upstream GGUF writer and quantizers are by the ggml authors under the [MIT licence](https://github.com/ggml-org/llama.cpp/blob/a0677c341ba6bbfbbf74fa3c966f4dba74e1c830/LICENSE);
+their implementation is not bundled here. The script checks the official type traits, reader
+and dequantizer, and verifies rejection when a tensor is cut one byte short. Rust tests read
+the committed fixtures without requiring the generator. Format facts follow the
+[GGUF specification](https://github.com/ggml-org/ggml/blob/d9fe7bff3d2bf4d077e25c654486d02c321734aa/docs/gguf.md#file-structure)
+and the pinned writer's published type and block-size declarations.
+
+The same Rust test file reconstructs big-endian headers from the corpus metadata while
+retaining its byte payloads, and constructs malformed-row, overflow and unknown-type controls
+from the public specification. These inline variants are original work by Afloat16 under the
+same licence; they are not output from the official writer.
+
 ## Icons (`assets/icons/`)
 
 | Files | Set | Copyright | Source | Licence |
@@ -116,3 +139,11 @@ own `ATTRIBUTION.md` names their authors and pinned sources.
 | Generator | Fixture | Author | Source and inputs | Licence | How made |
 |---|---|---|---|---|---|
 | `crates/engine/src/tools/wasm_compare_tools.rs`: `resource_module`, `many_table_module`, and `resource_imports_use_independent_index_spaces` | Temporary core modules for memory/table interface comparisons | Afloat16 | Original numeric limits and names, following [WebAssembly Core 3.0 binary limits, memory and table types](https://webassembly.github.io/spec/core/binary/types.html) and the [Threads proposal's shared memory limits](https://github.com/WebAssembly/threads/blob/main/proposals/threads/Overview.md#binary-format) | MIT OR Apache-2.0 | Generated in the committed Rust tests from literal section fields; no external module bytes, assets, or target execution. |
+
+## Test fixtures
+
+Files only tests read; they are not shipped.
+
+| File | What | Source | Licence | How obtained |
+|---|---|---|---|---|
+| `crates/testkit/fixtures/unity_crunch/dxt1.crn`, `dxt5.crn` | 512×512 picture of Ferris the Rustacean as Unity's crunch fork writes it (DXT1, DXT5) | https://github.com/UniversalGameExtraction/texture2ddecoder, `resources/tests/textures/UNITYCRUNCH_DXT1.crn` and `UNITYCRUNCH_DXT5.crn` at commit 551fcbfbe86c05424ccc2ff942525c0ec7171d65 (added in its PR #1); sha256 `bfe5f953…84ef`, `5dc5e390…2735`. The picture: Ferris, https://rustacean.net, CC0 by Karen Rustad Tölva | MIT OR Apache-2.0 (the texture2ddecoder repository) | Downloaded unchanged and renamed |

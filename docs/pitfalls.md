@@ -255,6 +255,11 @@ test's child ending) during a loopback call, and every error that wasn't a timeo
 session". An interrupted system call is not an answer: decide on the error's typed kind
 (`ErrorKind::Interrupted`), call again within the same time limit when the request is safe to
 repeat (`platform::retry::when_interrupted`), and otherwise say it was interrupted.
+The fix then failed the same test in another way: its stand-in session took one connection and
+panicked on any error, so when an interrupted first call was dropped and made again, the stand-in
+failed writing to the dropped one (BrokenPipe), its listener closed and the second call was reset.
+When a client learns to call again, every stand-in it talks to must take the repeated call: serve
+connections until one request is answered, and test a first call dropped part-way.
 
 **A stand-in server that answers every request in order.** The AI tests' `mock` answered each
 request with the next scripted reply, so when the agent began asking the server for its context
@@ -616,6 +621,12 @@ when a header is renamed or blanked.
 from #1679 and #1702 failed every night on FreeBSD, whose capture was a stub that refused to run
 anything. A test gated on `unix` must only need what every Unix build has; FreeBSD now captures
 through pipes, as Windows does.
+
+**Idle CPU passed while every frame cost a third of a second.** WARP was checked by leaving the window
+alone (busy for 5 s after start, then 0%), so nobody saw that each frame of a maximized window took
+about 0.3 s on every core: on a VM without a GPU, moving the mouse or clicking kept the CPU at 100%.
+Measure a renderer with frames being drawn too: move the mouse over the window and count frames, or
+redraw continuously, and compare the cost of one frame.
 
 ## Design
 
@@ -1103,6 +1114,14 @@ computer. Say what ran and what it printed, write the rest to a log the person c
 agent run does: `crate::failure_log`), and never name a next step you don't spell out. Exit 255
 from ssh is ssh's own failure: don't blame the remote program. Test a message by causing the failure.
 
+**A retry that erased the error's recovery advice.** A broken website study inventory said to
+restore the record or study the site again, but the retry wrapper replaced that with "Try again".
+Keep a failed check's supplied remediation, default only when it is absent, and return cancellation
+unchanged. Unavailable tools keep their setup guidance alongside "Try again"; other checks keep
+their supplied text, including an empty value. Preserve the error details in both cases. Test the
+real wrapper as well as the check: a lower-level error assertion cannot catch recovery guidance
+lost before it reaches the person.
+
 **A rule in the brief taken for a guard.** Every brief says everything outside `app/` is read-only,
 and an OpenCode builder still wrote its own progress notes over `inbox/build-progress.json`. The
 run read the record strictly, as it should, and every Try again stopped at "unknown field `step`"
@@ -1394,6 +1413,27 @@ child. Preserve ordinary output paths and put collisions in an independent input
 directory; keep complete source identities in the manifest. Check both prefix orders and
 same-named input scripts through the real recovery tool, and retain the writer's symlink and
 exclusive-creation checks after selecting a name.
+
+**A suggestion in a form was sent as the person's choice.** The endpoint form's model list started
+on its first chat model (with none, on its first entry), and Add passed that to the hub as a named
+model. A named model skips the hub's own choice, so a server listing only an embedding model was
+saved as a chat AI, and the model a server had loaded lost to the first one it lists. A value the
+app fills in isn't one the person chose: keep the two apart (nothing picked reads Automatic), leave
+the decision with the code that owns it, and test the whole path (list, form, Add), not the picker
+alone.
+
+**A key check in front of every provider locked out the one that needs none.** The asset tools
+refused to start unless some provider had a key, so a ComfyUI server on the person's own network
+could not make a picture until they pasted a key they had no use for. The check belongs per
+provider, at the point the key is read (`AssetProvider::needs_key`), not once up front for all of
+them. A test for it must run with no key of any kind and must fail when the check is put back.
+
+**A workflow's size was limited before its placeholders were filled.** A ComfyUI workflow file is
+read up to 2 MB, but every `{{prompt}}` in it then took the whole prompt with no limit on the
+total: 200,000 placeholders fit in the file and would fill in to about 400 MB before the request
+was built. A limit on an input says nothing about what the input expands to. Count what an
+expansion adds over the whole document, refuse before copying the text that goes over, and test
+with a small budget and a placeholder repeated across nodes.
 
 **A settings smoke test clicked before scrolling settled.** An asynchronous refusal added a row,
 then a fixed number of frames left the next action outside the settled layout. Wait for the

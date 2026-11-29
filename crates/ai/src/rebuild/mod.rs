@@ -45,6 +45,7 @@ pub mod feed;
 mod kept_check;
 pub mod kinds;
 mod locate;
+mod long_step;
 pub mod notes;
 mod output;
 pub mod project;
@@ -395,6 +396,7 @@ impl RebuildRun {
             taken_in_turn: Vec::new(),
             keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
+            long_step: Default::default(),
         };
         let r2 = running.clone();
         let key_store = hub.keys.clone();
@@ -603,8 +605,8 @@ struct Worker {
     editor: Option<PathBuf>,
     notes: Arc<Mutex<Vec<Note>>>,
     feed: Arc<Mutex<feed::FeedLog>>,
-    /// An asset provider's key is set up, so the builder can generate pictures and 3D models if the
-    /// project allows it.
+    /// An asset provider's key is set up (or a ComfyUI server, which needs none), so the builder can
+    /// generate pictures and 3D models if the project allows it.
     assets: bool,
     /// Where this run adds its working time, tokens and cost (`None` in tests that don't build).
     usage: Option<UsageClock>,
@@ -619,6 +621,8 @@ struct Worker {
     keys: crate::keys::KeyStore,
     /// The last check round in which everything worked, kept while nothing it looks at changes.
     kept_checks: Mutex<kept_check::KeptChecks>,
+    /// When a builder step that is still running is named in the feed (#2429).
+    long_step: long_step::LongStepLimits,
 }
 
 /// The project a run records its usage in, and when it last did.
@@ -754,8 +758,9 @@ impl Worker {
         session.label("Load the asset keys");
         let providers = session.ext.get::<craft_anything_engines::assets::AssetProviders>().map(|p| p.as_ref().clone()).unwrap_or_default();
         let keys = self.engine.load_asset_keys(&mut session, || crate::keys::asset_keys(store, &providers));
-        // The brief offers the built-in models, so a key for another provider doesn't count.
-        self.assets = craft_anything_engines::assets::AssetProviders::built_in().ids().into_iter().any(|id| keys.get(id).is_some());
+        // The brief offers the built-in models and the person's configured ComfyUI server.
+        self.assets = session.settings.assets.comfyui_ready()
+            || craft_anything_engines::assets::AssetProviders::built_in().ids().into_iter().any(|id| keys.get(id).is_some());
     }
 
     /// The engine whose session the app shows: the app's, beside a run with an engine of its own.
@@ -1079,7 +1084,7 @@ impl Worker {
                 self.step(ws, Step::Build, Status::Building, doing)?;
                 ws.manifest.awaiting_check = false;
                 let language_files = stacks::language_files(&ws.app_dir());
-                let reply = self.turn(ws, agent.as_mut(), &prompt, deep, fresh.take());
+                let reply = self.builder_turn(ws, agent.as_mut(), &prompt, deep, fresh.take(), &mut fingerprints);
                 // Kept even when the turn failed: the conversation is still worth carrying.
                 if let Some(a) = &keeper {
                     self.keep_session(ws, a.as_ref());
@@ -1233,10 +1238,14 @@ impl Worker {
         }
         ws.set_status(Status::Ready, summary.clone())?;
         self.emit(RunEvent::Step { step: Step::Done, text: summary.clone() });
-        if matches!(ws.manifest.target, TargetRef::Website { .. })
-            && let Some(list) = kinds::carry_over::carry_over(&kinds::carry_over::pages(ws))
-        {
-            self.emit(RunEvent::Step { step: Step::Done, text: list });
+        if matches!(ws.manifest.target, TargetRef::Website { .. }) {
+            let list = match kinds::carry_over::pages(ws) {
+                Ok(pages) => kinds::carry_over::carry_over(&pages),
+                Err(e) => Some(e.for_people()),
+            };
+            if let Some(list) = list {
+                self.emit(RunEvent::Step { step: Step::Done, text: list });
+            }
         }
         Ok(summary)
     }
@@ -1372,6 +1381,35 @@ impl Worker {
         })
     }
 
+    /// One builder turn, sent once more when it did nothing (#2431): the agent ended it cleanly
+    /// with its own count of zero tokens both ways, no text, no tool call, and app/ is as it was.
+    /// What it was sent never reached it, so the same message goes again, once; a second empty
+    /// turn ends the run with a problem that says so, rather than checking a build nobody touched
+    /// as if the request had been carried out. A turn that did anything, was stopped or failed is
+    /// left to [`Self::turn`]; when app/ can't be read, an empty turn isn't sent again.
+    fn builder_turn(
+        &mut self,
+        ws: &mut Workspace,
+        agent: &mut dyn Conversation,
+        prompt: &str,
+        deep: bool,
+        fresh: Option<String>,
+        fingerprints: &mut AppFingerprintCache,
+    ) -> Result<String, ToolError> {
+        for attempt in 0..EMPTY_TURN_TRIES {
+            let before = fingerprints.scan(ws, &self.stop).ok();
+            // The empty turn never reached the agent, so the retry carries the same fresh context.
+            let reply = self.turn(ws, agent, prompt, deep, fresh.clone())?;
+            if !agent.last_turn_empty() || before.is_none() || fingerprints.scan(ws, &self.stop).ok() != before {
+                return Ok(reply);
+            }
+            if attempt + 1 < EMPTY_TURN_TRIES {
+                self.emit(RunEvent::Agent(AgentEvent::Status { text: EMPTY_TURN_AGAIN.into() }));
+            }
+        }
+        Err(ToolError::new(ErrorCode::ProgramFailed, EMPTY_TURN).with_remediation(EMPTY_TURN_FIX))
+    }
+
     /// Keep the session the agent reported, with the mode it ran in; a lost one leaves neither.
     fn remember_session(ws: &mut Workspace, session: Option<String>, deep: bool) -> Result<(), ToolError> {
         ws.manifest.agent_session_deep = session.is_some().then_some(deep);
@@ -1494,11 +1532,16 @@ impl Worker {
         // session when its last one finishes: the refresh waits for a free moment, so the loop
         // keeps reading what that tool says meanwhile.
         let mut refresh = false;
+        // Steps that run unusually long are named in the feed (#2429), never stopped.
+        let mut long = long_step::LongSteps::new(self.long_step);
+        let roots = [ws.app_dir(), ws.root.clone()];
         loop {
             if self.stop.is_cancelled() {
                 agent.stop();
+                long.clear();
             }
             for e in agent.poll() {
+                long.observe(&e, Instant::now(), &roots);
                 refresh |= matches!(e, AgentEvent::ToolFinished { .. });
                 if matches!(e, AgentEvent::TurnDone { .. }) {
                     refresh_investigation(&mut self.shown().session(), ws);
@@ -1551,6 +1594,11 @@ impl Worker {
             if refresh && let Some(mut session) = self.shown().try_session() {
                 refresh_investigation(&mut session, ws);
                 refresh = false;
+            }
+            if !self.stop.is_cancelled() {
+                for text in long.due(Instant::now()) {
+                    self.emit(RunEvent::Agent(AgentEvent::Status { text }));
+                }
             }
             self.relay_inbox();
             self.relay_read_notes(ws)?;
@@ -1736,17 +1784,25 @@ For a plugin's tool, the plugin's `consent` setting in the person's config.toml 
 /// across runs, so a build that never came up was checked 40 and 49 times (#736).
 pub const NOT_WORKING_CHECK_LIMIT: u32 = 10;
 
-/// Wrap a check error that prevented verifying the finished build, preserving tool-setup
-/// remediation alongside the "Try again" guidance (#2178).
+/// How many times a builder turn that did nothing is sent (see [`Worker::builder_turn`]).
+const EMPTY_TURN_TRIES: u32 = 2;
+/// Said when a builder turn did nothing and its message goes once more.
+const EMPTY_TURN_AGAIN: &str =
+    "The builder's turn ended at once without doing anything (no tokens, no reply, no tool calls, no file changes). Sending the same message again…";
+/// The run's error when the builder did nothing twice in a row.
+const EMPTY_TURN: &str =
+    "The builder's turn ended twice without doing anything (no tokens, no reply, no tool calls, no file changes), so what it was sent didn't reach it.";
+const EMPTY_TURN_FIX: &str = "Send your message again. If it keeps happening, check that the coding agent answers when run on its own.";
+
+/// Wrap a check error that prevented verifying the finished build, preserving its recovery
+/// guidance. Unavailable tools keep setup instructions alongside "Try again" (#2178).
 fn unchecked_build_error(e: ToolError) -> ToolError {
     const TRY_AGAIN: &str = "Press Try again to check it again. Nothing needs building again.";
-    let remediation = match e.remediation.as_deref().map(str::trim) {
-        Some(fix) if check::is_unavailable_tool_error(&e) && !fix.is_empty() => {
-            if fix.ends_with(['.', '!', '?', ':']) {
-                format!("{fix} {TRY_AGAIN}")
-            } else {
-                format!("{fix}. {TRY_AGAIN}")
-            }
+    let remediation = match e.remediation.as_deref() {
+        Some(fix) if !check::is_unavailable_tool_error(&e) => fix.to_string(),
+        Some(fix) if !fix.trim().is_empty() => {
+            let fix = fix.trim();
+            if fix.ends_with(['.', '!', '?', ':']) { format!("{fix} {TRY_AGAIN}") } else { format!("{fix}. {TRY_AGAIN}") }
         }
         _ => TRY_AGAIN.to_string(),
     };

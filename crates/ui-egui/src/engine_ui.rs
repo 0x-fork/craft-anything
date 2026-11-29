@@ -210,7 +210,6 @@ pub fn deep_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
 /// Asked when Deep mode could use Ghidra and it isn't here: get it (then use it), or go on without.
 pub fn ghidra_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     let t = Tokens::get(ui.ctx());
-    ui.set_width(520.0);
     let ready = app.ghidra_ready();
     let downloading = app.ghidra_download();
     ui.horizontal(|ui| {
@@ -425,7 +424,8 @@ impl CraftApp {
 
     /// Let the builder generate pictures and 3D models, or not: for the open project on its screen
     /// (through the project_assets_allow tool), else for the game being set up on Make. Turning it
-    /// on without a fal.ai key asks for one.
+    /// on without a fal.ai key asks for one; with ComfyUI as the picture model it opens Settings →
+    /// Builds instead, when its address or checkpoint is missing.
     pub fn set_generate_assets(&mut self, on: bool) {
         let project = self.workspace.as_ref().filter(|_| self.state.screen == Screen::Project).map(|w| w.root.clone());
         match project {
@@ -435,7 +435,13 @@ impl CraftApp {
             }
             None => self.state.make.generate_assets = on,
         }
-        if on && self.fal_key() == Some(false) {
+        let assets = &self.settings.assets;
+        if on && assets.comfyui_chosen() {
+            if !assets.comfyui_ready() {
+                self.state.settings_open = true;
+                self.state.settings_tab = crate::state::SettingsTab::Builds;
+            }
+        } else if on && self.fal_key() == Some(false) {
             self.state.modal = Some(Modal::Assets);
         }
     }
@@ -484,9 +490,15 @@ pub fn assets_toggle(app: &mut CraftApp, ui: &mut Ui, mut on: bool) {
     if widgets::toggle(ui, &mut on, "Generate custom pictures and models").changed() {
         app.set_generate_assets(on);
     }
-    let no_key = on && app.fal_key() == Some(false);
-    let note = if no_key {
+    let (comfy, chosen) = (app.settings.assets.comfyui_ready(), app.settings.assets.comfyui_chosen());
+    let no_key = on && app.fal_key() == Some(false) && !chosen;
+    let unready = on && chosen && !comfy;
+    let note = if unready {
+        tr("Needs a ComfyUI address and checkpoint in Settings → Builds. Until then the game is built without them.")
+    } else if no_key {
         tr("Needs a fal.ai key. Until then the game is built without them.")
+    } else if comfy {
+        tr("No key needed; pictures are made on your server.")
     } else {
         let p = AssetPrices::of(app);
         trf(
@@ -494,7 +506,7 @@ pub fn assets_toggle(app: &mut CraftApp, ui: &mut Ui, mut on: bool) {
             &[("model", &p.model), ("picture", &p.picture)],
         )
     };
-    let ink = if no_key { t.warning } else { t.text_faint };
+    let ink = if no_key || unready { t.warning } else { t.text_faint };
     ui.add(egui::Label::new(RichText::new(note).color(ink).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
     if no_key && widgets::link(ui, "Add a fal.ai key").clicked() {
         app.state.modal = Some(Modal::Assets);
@@ -504,7 +516,6 @@ pub fn assets_toggle(app: &mut CraftApp, ui: &mut Ui, mut on: bool) {
 /// Asks for a fal.ai key when generated assets are turned on without one.
 pub fn assets_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     let t = Tokens::get(ui.ctx());
-    ui.set_width(520.0);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, t.radius, t.accent_soft);
@@ -818,7 +829,6 @@ fn steps(app: &CraftApp, b: Builder, inv: &Inventory) -> Vec<Step> {
 /// The body of the "Get <engine>" dialog. Sets `close` when the person is done with it.
 pub fn modal(app: &mut CraftApp, ui: &mut Ui, b: Builder, close: &mut bool) {
     let t = Tokens::get(ui.ctx());
-    ui.set_width(520.0);
     let Some(inv) = app.game_engines.clone() else {
         ui.horizontal(|ui| {
             ui.add(crate::widgets::Spinner::new().size(theme::icon::MD).color(t.accent));
