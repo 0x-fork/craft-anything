@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn secrets_are_hidden_in_every_kind_of_entry() {
-        let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        let key = "sk-test-abcdefghijklmnopqrstuvwxyz0123456789";
         let mut log = RawLog::new("Claude");
         log.record_sent(&format!("use the key {key} please"));
         log.record(&[
