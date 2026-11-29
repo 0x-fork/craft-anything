@@ -408,7 +408,7 @@ pub fn ghidra_memory_setting(app: &mut CraftApp, ui: &mut Ui) {
 /// one verdict shared with `engines_list`, the doctor and Deep mode, looked up once and
 /// remembered (looking searches folders, so it isn't done while drawing).
 pub fn ghidra_status(app: &mut CraftApp, ui: &mut Ui) {
-    use craft_anything_engines::ghidra::get::GhidraState;
+    use craft_anything_engines::ghidra::get::{GhidraSource, GhidraState};
     let t = Tokens::get(ui.ctx());
     if let Some((fraction, message)) = app.ghidra_download() {
         progress_bar(ui, fraction, &message);
@@ -417,8 +417,16 @@ pub fn ghidra_status(app: &mut CraftApp, ui: &mut Ui) {
     let st = app.ghidra_status_cached();
     let detail = |st: Option<&craft_anything_engines::ghidra::get::GhidraStatus>| {
         st.and_then(|s| s.install.as_ref()).map(|i| {
-            let version = i.version_hint.as_ref().map(|v| v.to_string()).unwrap_or_else(|| "unknown version".into());
-            format!("Ghidra {version}: {}, from {}.", i.launcher.display(), i.source.label())
+            // Said in the person's language; a proper name (PATH, Homebrew) stays itself.
+            let source = match &i.source {
+                GhidraSource::UserFolder => tr("the folder set in Settings → Engines"),
+                GhidraSource::EngineStore => tr("the engine store"),
+                GhidraSource::StandardLocation => tr("a standard install folder"),
+                GhidraSource::UnpackedFolder => tr("an unpacked copy"),
+                GhidraSource::Path | GhidraSource::PackageManager(_) => i.source.label(),
+            };
+            let version = i.version_hint.as_ref().map(|v| v.to_string()).unwrap_or_else(|| tr("unknown version"));
+            trf("Ghidra {version}: {path}, from {source}.", &[("version", &version), ("path", &i.launcher.display().to_string()), ("source", &source)])
         })
     };
     let get = |app: &mut CraftApp, ui: &mut Ui, label: &str, upgrade: bool| {
