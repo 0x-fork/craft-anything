@@ -2514,6 +2514,8 @@ mod model_options_tests {
         h.get_by_label("OpenAI key").type_text("sk-first-run-key");
         h.run_steps(2);
         assert!(!h.get_by_label("Connect").accesskit_node().is_disabled());
+        h.get_by_label("Connect").scroll_to_me();
+        h.run_steps(3);
         h.get_by_label("Connect").click();
         h.run_steps(2);
 
