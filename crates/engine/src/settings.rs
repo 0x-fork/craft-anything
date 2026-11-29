@@ -331,9 +331,21 @@ pub fn read_settings(text: &str) -> Result<Settings, String> {
     table.try_into::<Settings>().map_err(|e| e.to_string())
 }
 
-/// Where settings, logs and the engine store live: `CRAFT_ANYTHING_CONFIG_DIR`, then a portable
-/// `portable.txt` marker next to the executable, then the platform config dir.
+static CONFIG_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Locks [`config_dir`] to an app-validated directory (such as a Nightly launch profile) for the
+/// lifetime of the process without mutating environment variables.
+pub fn set_config_dir_override(dir: PathBuf) -> Result<(), PathBuf> {
+    CONFIG_DIR_OVERRIDE.set(dir)
+}
+
+/// Where settings, logs and the engine store live: a process-locked override (Nightly profile),
+/// `CRAFT_ANYTHING_CONFIG_DIR`, then a portable `portable.txt` marker next to the executable,
+/// then the platform config dir.
 pub fn config_dir() -> PathBuf {
+    if let Some(dir) = CONFIG_DIR_OVERRIDE.get() {
+        return dir.clone();
+    }
     if let Some(dir) = std::env::var_os("CRAFT_ANYTHING_CONFIG_DIR") {
         return PathBuf::from(dir);
     }
