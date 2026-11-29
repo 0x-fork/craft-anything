@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::version::Version;
+
 /// What a JDK folder is worth for a program needing at least `min`: a known version that is
 /// good enough ([`JavaVerdict::Ok`]), a known one that is too old ([`JavaVerdict::TooOld`]), or
 /// one we can't read ([`JavaVerdict::Unknown`]) — the caller decides whether that is a hard stop
@@ -35,16 +37,27 @@ pub fn home_in(dir: &Path) -> Option<PathBuf> {
     has_java(&mac).then_some(mac)
 }
 
+/// The `JAVA_VERSION` line of a home's `release` file, as written: `21.0.5`.
+fn version_line(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(home.join("release")).ok()?;
+    let line = text.lines().find(|l| l.starts_with("JAVA_VERSION="))?;
+    Some(line.trim_start_matches("JAVA_VERSION=").trim().trim_matches('"').to_string())
+}
+
 /// The Java major version a home runs, read from its `release` file (`JAVA_VERSION="21.0.5"`).
 /// The old scheme (`1.8.0_402`) reads as `8`. `None` when there is no readable version to find.
 pub fn major(home: &Path) -> Option<u32> {
-    let text = std::fs::read_to_string(home.join("release")).ok()?;
-    let line = text.lines().find(|l| l.starts_with("JAVA_VERSION="))?;
-    let value = line.trim_start_matches("JAVA_VERSION=").trim().trim_matches('"');
+    let value = version_line(home)?;
     let mut parts = value.split('.');
     let first = parts.next()?.parse().ok()?;
     // `1.8.0_402` was Java 8, not Java 1.
     if first == 1 { parts.next()?.parse().ok() } else { Some(first) }
+}
+
+/// The whole Java version a home runs, every number of it, so two JDKs on the same major
+/// compare by patch. `None` when there is no readable version to find.
+pub fn version(home: &Path) -> Option<Version> {
+    version_line(home).and_then(|v| crate::version::parse(&v))
 }
 
 /// Whether `home` can run a program that needs at least `min`.
