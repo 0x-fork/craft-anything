@@ -849,7 +849,7 @@ Owner: open · Status: todo
       `supported_parameters` and `context_length`: its rows say "free" and "no tools", the status
       line counts the free ones, and a picked model that is free, can't call tools or has a window
       under 32k tokens says so before it's added. `ai models` returns the same as `details`
-      — claimed: ilijachrchev, branch feature/2504-openrouter-models
+      - claimed: ilijachrchev, branch feature/2504-openrouter-models
 - [ ] Check #2504 live with a real OpenRouter key: the free models are marked, and a build on one
       runs (or stops at its daily limit with a plain message)
 - [ ] An OpenRouter AI has no headless way to list its models from MCP (`ai_models_list` covers
