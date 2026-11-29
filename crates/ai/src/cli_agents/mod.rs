@@ -57,6 +57,7 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("dsh", "dsh", "DeepSeek Harness"),
     ("devin", "devin", "Devin"),
     ("kimi-code", "kimi", "Kimi Code CLI"),
+    ("zcode", "zcode", "ZCode"),
 ];
 
 pub fn program_for(agent: &str) -> String {
@@ -212,8 +213,13 @@ fn macos_codex_in(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
 }
 
 /// Agents whose Windows desktop app keeps the command-line program in its own folder, under
-/// another name and off the search path, relative to `%LOCALAPPDATA%` (#1060).
-const IN_DESKTOP_APP: &[(&str, &str)] = &[("opencode", r"Programs\ai.opencode.desktop\resources\opencode-cli.exe")];
+/// another name and off the search path, relative to `%LOCALAPPDATA%` (#1060), with a file it
+/// needs beside it to run headless, if any. ZCode's program is the app itself, which runs its
+/// `resources\glm\zcode.cjs` as Node (#1781); an app without that script has no headless mode.
+const IN_DESKTOP_APP: &[(&str, &str, Option<&str>)] = &[
+    ("opencode", r"Programs\ai.opencode.desktop\resources\opencode-cli.exe", None),
+    ("zcode", r"Programs\ZCode\ZCode.exe", Some(r"Programs\ZCode\resources\glm\zcode.cjs")),
+];
 
 fn local_app_data() -> Option<PathBuf> {
     cfg!(windows).then(|| std::env::var_os("LOCALAPPDATA")).flatten().map(PathBuf::from)
@@ -221,8 +227,9 @@ fn local_app_data() -> Option<PathBuf> {
 
 /// `program`'s command-line program inside its desktop app, if that's installed under `local_data`.
 fn desktop_cli(program: &str, local_data: Option<&Path>) -> Option<PathBuf> {
-    let (_, inside) = IN_DESKTOP_APP.iter().find(|(name, _)| *name == program)?;
-    Some(local_data?.join(inside)).filter(|cli| cli.is_file())
+    let (_, inside, needs) = IN_DESKTOP_APP.iter().find(|(name, _, _)| *name == program)?;
+    let local_data = local_data?;
+    Some(local_data.join(inside)).filter(|cli| cli.is_file() && needs.is_none_or(|n| local_data.join(n).is_file()))
 }
 
 /// Default per-candidate timeout for multi-candidate OpenCode version probes.
@@ -325,7 +332,7 @@ fn probe_opencode_v2(candidate: &Path, timeout: Duration) -> Option<bool> {
         }
     }
     let (help, needed) = adapters::OpenCode.required_flags();
-    let result = verify_flags_within(&candidate.to_string_lossy(), help, needed, timeout);
+    let result = verify_flags_within(Process::new(candidate), help, needed, timeout);
     if let (Some((mtime, len)), Some(is_v2)) = (stamp, result) {
         let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.len() >= OPENCODE_PROBE_CACHE_CAP && !guard.contains_key(&key) {
@@ -527,12 +534,12 @@ pub fn build_args(
     resume: Option<&str>,
     access: Access,
 ) -> Vec<String> {
-    args_for(adapter, opts, prompt, preamble, mcp, resume, access, None)
+    args_for(adapter, opts, prompt, preamble, mcp, resume, access, None, None)
 }
 
 /// [`build_args`], with the message already written to `message_file` for an adapter that
 /// [reads it there](AgentAdapter::reads_message_file).
-#[expect(clippy::too_many_arguments, reason = "build_args' inputs and the file")]
+#[expect(clippy::too_many_arguments, reason = "build_args' inputs, the message file and the run's folder")]
 fn args_for(
     adapter: &dyn AgentAdapter,
     opts: &BackendOptions,
@@ -542,13 +549,14 @@ fn args_for(
     resume: Option<&str>,
     access: Access,
     message_file: Option<&Path>,
+    run_dir: Option<&Path>,
 ) -> Vec<String> {
     // A leading dash would be read as a flag.
     let prompt = if prompt.starts_with('-') { format!(" {prompt}") } else { prompt.to_string() };
     let builder = matches!(access, Access::Build | Access::CleanRoomBuild);
     let question = matches!(access, Access::Question | Access::CleanRoomQuestion);
     let reads_checked = matches!(access, Access::CleanRoomBuild | Access::CleanRoomQuestion | Access::CleanRoomAnalyse);
-    adapter.args(&ArgsCx { options: opts, prompt: &prompt, preamble, mcp, resume, builder, reads_checked, question, message_file })
+    adapter.args(&ArgsCx { options: opts, prompt: &prompt, preamble, mcp, resume, builder, reads_checked, question, message_file, run_dir })
 }
 
 /// The message written to a private file for one run, removed when the run is over.
@@ -577,6 +585,53 @@ impl Drop for MessageFile {
     }
 }
 
+/// A folder of one run's own for the files it writes — a tool server's config, an overlay carrying
+/// the chosen model — deleted when the run is over, a stopped run included. A tool server's config
+/// may hold a key inline, and copies of a key must not pile up in the temporary folder; private is
+/// not the same as gone.
+struct RunDir(PathBuf);
+
+impl RunDir {
+    /// None when the folder can't be made: the run then writes no files, as some adapters already
+    /// do without one, rather than writing them somewhere they would stay.
+    fn make() -> Option<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("craft-anything-run-{}-{n}", std::process::id()));
+        // `create_dir` refuses a path that is already there, so a folder prepared beforehand is
+        // never written through.
+        match private_dir().create(&dir) {
+            Ok(()) => Some(Self(dir)),
+            Err(e) => {
+                log::warn!("couldn't make a folder for this run's files, so it writes none: {}", dir.display());
+                let _ = e;
+                None
+            }
+        }
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        // The whole folder: an adapter writes one or two files inside it, and nothing else may.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A builder for one run's folder, owner-only from the moment it exists.
+#[cfg(unix)]
+fn private_dir() -> std::fs::DirBuilder {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+}
+
+#[cfg(not(unix))]
+fn private_dir() -> std::fs::DirBuilder {
+    std::fs::DirBuilder::new()
+}
+
 /// What a run may do with files: a question reads only, a builder builds, anything else analyses;
 /// Deep mode or not decides whether the original is in reach (#564).
 fn access_for(builder: bool, deep: bool, question: bool) -> Access {
@@ -590,18 +645,19 @@ fn access_for(builder: bool, deep: bool, question: bool) -> Access {
     }
 }
 
-/// Whether `program`'s help mentions every required flag (10 s limit, stdin closed); `None` when
-/// the help couldn't be read (the program is missing, or too slow).
-pub fn verify_flags(program: &str, help_args: &[&str], needed: &[&str]) -> Option<bool> {
-    verify_flags_within(program, help_args, needed, Duration::from_secs(10))
+/// Whether the help of the program `proc` starts (as the adapter starts it, so a desktop app runs
+/// headless here too) mentions every required flag (10 s limit, stdin closed); `None` when the
+/// help couldn't be read (the program is missing, or too slow).
+pub fn verify_flags(proc: Process, help_args: &[&str], needed: &[&str]) -> Option<bool> {
+    verify_flags_within(proc, help_args, needed, Duration::from_secs(10))
 }
 
 /// [`verify_flags`] with a caller-chosen timeout.
-fn verify_flags_within(program: &str, help_args: &[&str], needed: &[&str], timeout: Duration) -> Option<bool> {
+fn verify_flags_within(proc: Process, help_args: &[&str], needed: &[&str], timeout: Duration) -> Option<bool> {
     if needed.is_empty() {
         return Some(true);
     }
-    match Process::new(program).args(help_args).timeout(timeout).stdout_cap(256 * 1024).run() {
+    match proc.args(help_args).timeout(timeout).stdout_cap(256 * 1024).run() {
         Ok(out) => {
             let text = format!("{}{}", out.stdout_text(), out.stderr_text());
             if needed.iter().all(|f| text.contains(f)) {
@@ -754,6 +810,13 @@ pub struct StreamParser {
     /// Claude Code said the plan's limit refused this turn: which limit (`five_hour`,
     /// `seven_day`…) and when it resets, in Unix seconds.
     pub plan_limit: Option<(String, Option<u64>)>,
+    /// This run's stream carried a token count (`input_tokens`/`output_tokens` were read from it,
+    /// zero or not). An agent that never reports one leaves it false, so its zeros mean "unknown".
+    pub usage_reported: bool,
+    /// The stream showed the agent doing something: text, a tool call or a consent request.
+    pub did_work: bool,
+    /// The stream (stdout or stderr) said something went wrong.
+    pub said_error: bool,
 }
 
 fn short_tool(name: &str) -> String {
@@ -801,13 +864,31 @@ impl StreamParser {
             session_missing: false,
             failure: None,
             plan_limit: None,
+            usage_reported: false,
+            did_work: false,
+            said_error: false,
+        }
+    }
+
+    /// Keep what `events`, parsed from this run's output, say about the turn (see
+    /// [`StreamParser::did_work`] and [`StreamParser::said_error`]).
+    pub fn note(&mut self, events: &[AgentEvent]) {
+        for e in events {
+            match e {
+                AgentEvent::TextDelta { text } => self.did_work |= !text.trim().is_empty(),
+                AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } | AgentEvent::ConsentNeeded { .. } => self.did_work = true,
+                AgentEvent::Error { .. } => self.said_error = true,
+                _ => {}
+            }
         }
     }
 
     /// Events for one output line.
     pub fn line(&mut self, line: &str) -> Vec<AgentEvent> {
         if !self.adapter.streams_json() {
-            return vec![AgentEvent::TextDelta { text: format!("{line}\n") }];
+            let events = vec![AgentEvent::TextDelta { text: format!("{line}\n") }];
+            self.note(&events);
+            return events;
         }
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
             // Non-JSON lines (warnings, banners) are shown as status, not answer text.
@@ -815,7 +896,9 @@ impl StreamParser {
             return if t.is_empty() { Vec::new() } else { vec![AgentEvent::Status { text: summary_of(t) }] };
         };
         let adapter = self.adapter.clone();
-        adapter.parse(self, &v)
+        let events = adapter.parse(self, &v);
+        self.note(&events);
+        events
     }
 
     /// A tool call began (adapters call this from `parse`).
@@ -1036,6 +1119,8 @@ pub struct CliConversation {
     /// The last run's saved session wasn't there (see [`Conversation::session_lost`]).
     lost: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<TurnFailure>>>,
+    /// The last run did nothing (see [`Conversation::last_turn_empty`]).
+    empty: Arc<AtomicBool>,
 }
 
 impl CliConversation {
@@ -1054,6 +1139,7 @@ impl CliConversation {
             verified: Arc::default(),
             lost: Arc::default(),
             failure: Arc::default(),
+            empty: Arc::default(),
         }
     }
 
@@ -1073,9 +1159,16 @@ impl CliConversation {
         }
         self.stop.reset();
         self.lost.store(false, Ordering::SeqCst);
+        self.empty.store(false, Ordering::SeqCst);
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let (spec, tx, stop, busy) = (self.spec.clone(), self.tx.clone(), self.stop.clone(), self.busy.clone());
-        let state = RunState { session: self.session.clone(), verified: self.verified.clone(), lost: self.lost.clone(), failure: self.failure.clone() };
+        let state = RunState {
+            session: self.session.clone(),
+            verified: self.verified.clone(),
+            lost: self.lost.clone(),
+            failure: self.failure.clone(),
+            empty: self.empty.clone(),
+        };
         let text = text.to_string();
         let spawned = std::thread::Builder::new().name("ai-cli".into()).spawn(move || {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_cli(&spec, &text, retry, &tx, &stop, &state))).unwrap_or_else(|_| {
@@ -1134,12 +1227,13 @@ fn remote_command(program: &str, args: Vec<String>, env: &[(&'static str, String
 }
 
 /// The run's shared state: the session it continues and reports, whether the agent's flags were
-/// checked, and whether the session it was to continue was missing.
+/// checked, whether the session it was to continue was missing, and whether the run did nothing.
 struct RunState {
     session: Arc<Mutex<Option<String>>>,
     verified: Arc<Mutex<Option<bool>>>,
     lost: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<TurnFailure>>>,
+    empty: Arc<AtomicBool>,
 }
 
 /// End a turn: take the next message first, then say the turn is done (`send(done)`), since
@@ -1168,7 +1262,7 @@ const RESULT_GRACE: Duration = Duration::from_secs(5);
 /// next message; one it was asked to continue but doesn't have is forgotten and flagged in
 /// `state.lost` before the error that says so is sent.
 fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, stop: &Stop, state: &RunState) -> AgentEvent {
-    let RunState { session, verified, lost, failure } = state;
+    let RunState { session, verified, lost, failure, empty } = state;
     let name = spec.config.name.clone();
     let agent = spec.config.model.clone();
     let program = match program_of(&spec.config, &spec.options) {
@@ -1232,7 +1326,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 // a program updated in place is seen.
                 let mut v = verified.lock().unwrap_or_else(PoisonError::into_inner);
                 if *v != Some(true) {
-                    *v = verify_flags(&program, help, needed);
+                    *v = verify_flags(adapter.process(&program), help, needed);
                 }
                 *v
             }
@@ -1276,8 +1370,27 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     // Kept until the run is over; over SSH the file would be on the wrong computer.
     let message_file =
         (remote.is_none() && adapter.reads_message_file()).then(|| MessageFile::write(&std::env::temp_dir(), &format!("{preamble}{text}"))).flatten();
+    // Files this run writes are kept here and removed with it, over SSH too: an adapter that writes
+    // them writes them where the agent runs, and the folder's name is what the run is given.
+    let run_dir = adapter.run_files().then(RunDir::make).flatten();
     let resume_arg = if adapter.resumes() { resume.as_deref() } else { None };
-    let args = args_for(adapter.as_ref(), &spec.options, text, &preamble, &mcp, resume_arg, access, message_file.as_ref().map(|f| f.0.as_path()));
+    let args = args_for(
+        adapter.as_ref(),
+        &spec.options,
+        text,
+        &preamble,
+        &mcp,
+        resume_arg,
+        access,
+        message_file.as_ref().map(|f| f.0.as_path()),
+        run_dir.as_ref().map(|d| d.0.as_path()),
+    );
+    // A message the command line can't hold is refused here, with a fix, rather than by the
+    // system with "The filename or extension is too long" (#402).
+    if let Err(e) = adapter.check_argv(&program, &args) {
+        let _ = tx.send(AgentEvent::Error { message: e.message, remediation: e.remediation, log: None });
+        return nothing_done(&name);
+    }
     let shown = FailureContext::new(&program, &args, text, remote.as_deref(), spec);
     // A builder turn may take hours and sit silent for long stretches: Ghidra's first look at a big
     // game, an engine build, or the person answering a question. Claude Code's own limits are
@@ -1387,6 +1500,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
             let mut p = stderr_parser.lock().unwrap_or_else(PoisonError::into_inner);
             let adapter = p.adapter.clone();
             let events = adapter.parse_stderr(&mut p, l);
+            p.note(&events);
             if p.session_missing {
                 stderr_lost.store(true, Ordering::SeqCst);
             }
@@ -1431,6 +1545,24 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         Ok(out) => !out.success,
         Err(_) => true,
     };
+    // #2431: the agent ended the turn cleanly, but its own count says it read and wrote nothing,
+    // and its stream showed no text, tool call or error. Only typed facts decide it: an agent that
+    // reports no count, a stop, a failure or a missing session never makes a turn empty.
+    let clean_end = match &result {
+        Ok(out) => out.success,
+        Err(_) => ended_after_result,
+    };
+    let did_nothing = clean_end
+        && p.usage_reported
+        && p.input_tokens == 0
+        && p.output_tokens == 0
+        && !p.did_work
+        && !p.said_error
+        && !p.session_missing
+        && p.failure.is_none()
+        && !failed_tools.load(Ordering::SeqCst)
+        && !stop.is_stopped();
+    empty.store(did_nothing, Ordering::SeqCst);
     match result {
         // The protocol already named the required tool server. Stop the owned process without
         // replacing that useful error with the cancellation used to stop it.
@@ -1445,7 +1577,10 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         }
         // It said why already, and there's nothing more in its output to keep.
         Ok(_) if p.session_missing => {}
-        Ok(out) if !out.success && !p.saw_result => {
+        // An agent that said nothing of why gets the exit code and the end of its output as the
+        // error. One that already sent an error (ZCode's "no model yet" with its fix) keeps it: a
+        // run takes the turn's last error, so a later generic one would hide the fix.
+        Ok(out) if !out.success && !p.saw_result && !p.said_error => {
             let _ = tx.send(shown.exit_event(&agent, &out));
         }
         Ok(out) if !out.success => {
@@ -1633,6 +1768,11 @@ impl Conversation for CliConversation {
     /// Set by the last run (see `run_cli`) and cleared when the next message is sent.
     fn session_lost(&self) -> bool {
         self.lost.load(Ordering::SeqCst)
+    }
+
+    /// Set by the last run (see `run_cli`) and cleared when the next message is sent.
+    fn last_turn_empty(&self) -> bool {
+        self.empty.load(Ordering::SeqCst)
     }
 
     /// Runs the message on a thread of its own; a message while one is running is refused with an
@@ -2333,6 +2473,23 @@ mod tests {
         assert_eq!(desktop_cli("codex", Some(d.path())), None, "only the agents listed");
     }
 
+    /// #1781: ZCode's program is its desktop app, found only when its headless runtime is there.
+    #[test]
+    fn zcode_is_found_only_with_its_headless_runtime() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, exe, needs) = IN_DESKTOP_APP.iter().find(|(id, _, _)| *id == "zcode").copied().unwrap();
+        assert_eq!(desktop_cli("zcode", Some(d.path())), None, "not installed");
+        let app = d.path().join(exe);
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::write(&app, b"").unwrap();
+        assert_eq!(desktop_cli("zcode", Some(d.path())), None, "an app without zcode.cjs has no headless mode");
+        let runtime = d.path().join(needs.unwrap());
+        std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        std::fs::write(&runtime, b"").unwrap();
+        assert_eq!(desktop_cli("zcode", Some(d.path())), Some(app));
+        assert_eq!(desktop_cli("zcode", None), None, "not Windows");
+    }
+
     const UNFINISHED_CHILD_ENV: &str = "CRAFT_ANYTHING_TEST_UNFINISHED_CHILD";
 
     /// The stand-in agent of `a_stopped_turn_discards_its_session`: it names its session in
@@ -2488,7 +2645,7 @@ mod tests {
         let pos = |f: &str| a.iter().position(|x| x == f).unwrap();
         assert_eq!(a[pos("--output-format") + 1], "stream-json");
         assert!(a.contains(&"--verbose".to_string()));
-        assert_eq!(a[pos("--tools") + 1], "", "built-in tools are opt-in");
+        assert_eq!(a[pos("--tools") + 1], "ToolSearch", "built-in tools are opt-in; ToolSearch only defers our tools' schemas");
         for access in [Access::Build, Access::CleanRoomBuild] {
             let builder = build_args(adapter_for("claude-code").as_ref(), &BackendOptions::default(), "build it", "PRE", &mcp(), None, access);
             let builder_pos = builder.iter().position(|x| x == "--tools").unwrap();
@@ -2497,6 +2654,8 @@ mod tests {
             assert!(tools.split(',').any(|tool| tool == "Write"), "{access:?}: {tools}");
             // #1105: a Deep builder can start subagents; Clean room keeps them out.
             assert_eq!(tools.split(',').any(|tool| tool == "Agent"), access == Access::Build, "{access:?}: {tools}");
+            // Without ToolSearch, Claude Code puts every MCP tool's schema into every turn.
+            assert!(tools.split(',').any(|tool| tool == "ToolSearch"), "{access:?}: {tools}");
             // #2428: and is told how to wait for them, which a builder without them isn't.
             let prompt = &builder[builder.iter().position(|x| x == "--append-system-prompt").unwrap() + 1];
             assert_eq!(prompt.starts_with("PRE") && prompt.contains("notification"), access == Access::Build, "{access:?}: {prompt}");
@@ -4035,7 +4194,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         reg.register(Arc::new(EchoAgent));
         assert_eq!(
             format!("{reg:?}"),
-            r#"["claude-code", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "echo-agent"]"#
+            r#"["claude-code", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "zcode", "echo-agent"]"#
         );
     }
 
@@ -4166,7 +4325,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             let options = BackendOptions { acp: Some(false), command: Some("no-such-copilot-xyz".into()), ..Default::default() };
             let spec = CliSpec::new(config, options, false, None);
             let (sender, receiver) = std::sync::mpsc::channel();
-            let state = RunState { session: Arc::default(), verified: Arc::default(), lost: Arc::default(), failure: Arc::default() };
+            let state = RunState { session: Arc::default(), verified: Arc::default(), lost: Arc::default(), failure: Arc::default(), empty: Arc::default() };
             let done = run_cli(&spec, "hello", false, &sender, &Stop::default(), &state);
             let mut output: Vec<_> = receiver.try_iter().collect();
             output.push(done);
@@ -4203,7 +4362,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             let mut spec = CliSpec::new(config, BackendOptions::default(), false, None);
             spec.adapters.register(Arc::new(AcpOnlyAgent(guidance)));
             let (sender, receiver) = std::sync::mpsc::channel();
-            let state = RunState { session: Arc::default(), verified: Arc::default(), lost: Arc::default(), failure: Arc::default() };
+            let state = RunState { session: Arc::default(), verified: Arc::default(), lost: Arc::default(), failure: Arc::default(), empty: Arc::default() };
             let done = run_cli(&spec, "hello", false, &sender, &Stop::default(), &state);
             let mut output: Vec<_> = receiver.try_iter().collect();
             output.push(done);
