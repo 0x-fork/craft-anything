@@ -57,19 +57,17 @@ pub fn env_keys(get: impl Fn(&str) -> Option<String>) -> Vec<Detected> {
         },
         needs_key: !gemini,
     });
-    // Kimi K3.1 Pro builds through OpenRouter: with its key found, or one the person pastes.
-    let found = get("OPENROUTER_API_KEY").is_some_and(|v| !v.trim().is_empty());
-    out.push(Detected {
-        suggestion: cfg(KIMI_NAME, BackendKind::Openrouter, crate::openai::KIMI_K3_1),
-        reason: if found {
-            "Kimi K3.1 Pro through OpenRouter, with the OPENROUTER_API_KEY in your environment".into()
-        } else {
-            "Kimi K3.1 Pro through OpenRouter: paste your OpenRouter key (it starts with sk-or-)".into()
-        },
-        needs_key: !found,
-    });
+    // OpenRouter reaches many models with one key: when its key isn't set the card is offered to
+    // paste it (with the key set, the first loop above already offers it).
+    if !get("OPENROUTER_API_KEY").is_some_and(|v| !v.trim().is_empty()) {
+        out.push(Detected {
+            suggestion: cfg("OpenRouter", BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL),
+            reason: "OpenRouter: paste your key (it starts with sk-or-), then choose any model it offers".into(),
+            needs_key: true,
+        });
+    }
     // OpenCode Go: a paid subscription, so it is offered only when its key is already set. Gemini
-    // and Kimi are offered keyless because they are general model APIs.
+    // and OpenRouter are offered keyless because they are general model APIs.
     let go = ["OPENCODEGO_API_KEY", "OPENCODE_GO_API_KEY"].iter().any(|v| get(v).is_some_and(|k| !k.trim().is_empty()));
     if go {
         out.push(Detected {
@@ -81,8 +79,6 @@ pub fn env_keys(get: impl Fn(&str) -> Option<String>) -> Vec<Detected> {
     out
 }
 
-/// The name Kimi K3.1 Pro is added under.
-pub const KIMI_NAME: &str = "Kimi K3.1 Pro (OpenRouter)";
 /// Name given to a Google AI Studio (Gemini API key) backend.
 pub const GEMINI_NAME: &str = "Gemini (Google AI Studio)";
 
@@ -122,22 +118,31 @@ fn can_chat(model: &str) -> bool {
     !(specialised(name) || generic_gguf && specialised(model_directory))
 }
 
+/// The first model in a list that can chat, for a picker to start on.
+pub fn first_chat_model(models: &[String]) -> Option<String> {
+    chat_model(models)
+}
+
 /// One local server: connect, then list models.
 pub fn probe_local(label: &str, base: &str) -> Option<Detected> {
     if !port_open(base, PROBE) {
         return None;
     }
-    let models = match OpenAi::compatible(label, base, None, "").list_models(Duration::from_millis(700)) {
+    let timeout = Duration::from_millis(700);
+    let server = OpenAi::compatible(label, base, None, "");
+    let catalog = match server.model_catalog(timeout, timeout) {
         Ok(m) => m,
         // Something else listens there (another app's web server on 8080 answering 404): no model
         // server, so chats with it could only fail (#30).
         Err(e) if e.code == ErrorCode::GarbledOutput || e.details.as_ref().is_some_and(|d| d.get("status").is_some()) => return None,
         // No answer in time: it may still be loading a model.
-        Err(_) => Vec::new(),
+        Err(_) => Default::default(),
     };
+    let label = if label == "vLLM" && catalog.rapid_mlx { "Rapid-MLX" } else { label };
+    let models = catalog.ids;
     // A model the server has loaded comes first: LM Studio's list holds every model downloaded,
     // FastFlowLM's every model it can download, and asking for another loads or downloads it (#1434).
-    let loaded = if models.is_empty() { None } else { chat_model(&OpenAi::compatible(label, base, None, "").loaded_models(Duration::from_millis(700))) };
+    let loaded = if models.is_empty() { None } else { chat_model(&server.loaded_models(timeout)) };
     let model = match loaded.or_else(|| chat_model(&models)) {
         Some(model) => model,
         None if models.is_empty() => String::new(),
@@ -155,10 +160,21 @@ pub fn probe_local(label: &str, base: &str) -> Option<Detected> {
 
 /// Agent CLIs on PATH.
 pub fn agent_clis() -> Vec<Detected> {
+    detect_agent_clis(|_| true, None)
+}
+
+/// Detect agent CLIs matching `include`; an optional `probe_timeout` bounds multi-candidate
+/// OpenCode version probes during discovery so one slow probe fits inside [`TOTAL`].
+fn detect_agent_clis(include: impl Fn(&str) -> bool, probe_timeout: Option<Duration>) -> Vec<Detected> {
     crate::cli_agents::KNOWN
         .iter()
+        .filter(|(id, _, _)| include(id))
         .filter_map(|(id, prog, display)| {
-            crate::cli_agents::find_program(prog).map(|p| Detected {
+            let found = match probe_timeout {
+                Some(limit) => crate::cli_agents::find_program_within(prog, limit),
+                None => crate::cli_agents::find_program(prog),
+            };
+            found.map(|p| Detected {
                 suggestion: cfg(display, BackendKind::AgentCli, id),
                 reason: format!("Found {display} at {}", p.display()),
                 needs_key: false,
@@ -351,7 +367,21 @@ pub fn detect_all() -> Vec<Detected> {
         if std::thread::Builder::new()
             .name("ai-detect".into())
             .spawn(move || {
-                let _ = tx.send((5, agent_clis()));
+                // Keep pure filesystem CLI lookups separate from OpenCode's version probe (#1111)
+                // so a slow OpenCode probe can never starve the rest of the CLI list.
+                let _ = tx.send((5, detect_agent_clis(|id| id != "opencode", None)));
+            })
+            .is_ok()
+        {
+            jobs += 1;
+        }
+    }
+    {
+        let tx = tx.clone();
+        if std::thread::Builder::new()
+            .name("ai-detect-opencode".into())
+            .spawn(move || {
+                let _ = tx.send((6, detect_agent_clis(|id| id == "opencode", Some(Duration::from_millis(900)))));
             })
             .is_ok()
         {
@@ -385,7 +415,11 @@ fn remote_agents(host: String) -> Vec<Detected> {
         .map(|(id, label)| {
             let mut c = cfg(&format!("{label} on {host}"), BackendKind::AgentCli, id);
             c.ssh_host = Some(host.clone());
-            Detected { suggestion: c, reason: format!("SSH host {host} from ~/.ssh/config (check that {label} is installed there)"), needs_key: false }
+            Detected {
+                suggestion: c,
+                reason: format!("SSH host {host} from ~/.ssh/config (adding it checks that {label} is installed there)"),
+                needs_key: false,
+            }
         })
         .collect()
 }
@@ -447,16 +481,20 @@ mod tests {
         assert!(find("OpenRouter").reason.contains("OPENROUTER_API_KEY"));
         // Gemini is always offered; without its key it asks for one.
         assert!(find(GEMINI_NAME).needs_key);
-        // Kimi K3.1 Pro rides on the OpenRouter key, so it needs none of its own.
-        assert!(!find(KIMI_NAME).needs_key);
+        // With its key found, OpenRouter is offered once, as ready.
+        assert!(!find("OpenRouter").needs_key);
+        assert_eq!(d.iter().filter(|x| x.suggestion.name == "OpenRouter").count(), 1);
         // A paid subscription is not advertised to someone who has no key for it.
         assert!(d.iter().all(|x| x.suggestion.name != OPENCODE_GO_NAME));
         // Without any key, everything that can be pasted is still offered.
         let none = env_keys(|_| Some("  ".into()));
         assert!(none.iter().all(|x| x.needs_key));
-        for name in [GEMINI_NAME, KIMI_NAME] {
+        for name in [GEMINI_NAME, "OpenRouter"] {
             assert!(none.iter().any(|x| x.suggestion.name == name), "{name} offered");
         }
+        let card = none.iter().find(|x| x.suggestion.name == "OpenRouter").expect("OpenRouter card");
+        assert_eq!((card.suggestion.kind, card.suggestion.model.as_str()), (BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL));
+        assert_eq!(none.iter().filter(|x| x.suggestion.name == "OpenRouter").count(), 1);
     }
 
     /// OpenCode Go is offered when its key is set, under either of its environment names.
@@ -510,6 +548,23 @@ mod tests {
         let found = probe_local("llama.cpp server", &serve("200 OK", r#"{"object":"list","data":[{"id":"qwen3-8b"}]}"#)).unwrap();
         assert_eq!((found.suggestion.name.as_str(), found.suggestion.model.as_str()), ("llama.cpp server (local)", "qwen3-8b"));
         assert!(probe_local("Ollama", &serve("200 OK", r#"{"object":"list","data":[]}"#)).is_some(), "running with no model yet");
+    }
+
+    #[test]
+    fn local_model_detection_identifies_rapid_mlx_on_the_vllm_port() {
+        use crate::tests::serve;
+        for (body, label) in [
+            (r#"{"data":[{"id":"qwen3-8b","owned_by":"rapid-mlx"}]}"#, "Rapid-MLX"),
+            (r#"{"data":[{"id":"qwen3-8b","owned_by":"vllm"}]}"#, "vLLM"),
+            (r#"{"data":[{"id":"qwen3-8b"}]}"#, "vLLM"),
+        ] {
+            let url = serve("200 OK", body);
+            let found = probe_local("vLLM", &url).unwrap();
+            assert_eq!(found.suggestion.name, format!("{label} (local)"));
+            assert_eq!(found.reason, format!("Found {label} running with 1 model"));
+            assert_eq!(found.suggestion.model, "qwen3-8b");
+            assert_eq!(found.suggestion.base_url.as_deref(), Some(url.as_str()));
+        }
     }
 
     /// #127: an embedding model listed first isn't the one chatted with.
