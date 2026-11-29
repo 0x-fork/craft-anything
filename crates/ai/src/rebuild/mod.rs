@@ -684,6 +684,7 @@ const LEAVING_REFRESH_WAIT: Duration = Duration::from_secs(2);
 /// How often one turn is tried again at a rate limit before the build stops (#2379). Each try of a
 /// coding agent can cost tokens, so it ends even when the service never says the limit can't lift.
 const RATE_LIMIT_TRIES: u64 = 15;
+const TRANSIENT_RETRIES: u64 = 3;
 /// Tries at a rate limit that wait only as long as the service asks; later ones wait at least as
 /// long as without its advice, so a service asking for a second doesn't use the tries up at once.
 const RATE_LIMIT_ADVISED: u64 = 3;
@@ -1479,7 +1480,7 @@ impl Worker {
         // taken in this turn so far is one the feed already shows as delivered.
         self.taken_in_turn.clear();
         loop {
-            let result = self.converse_turn(ws, agent, &prompt, retry);
+            let result = self.converse_turn(ws, agent, &prompt, retry, tries >= TRANSIENT_RETRIES);
             let lost = result.is_err() && agent.session_lost();
             if lost {
                 // The id is for a session this computer doesn't have: never ask for it again.
@@ -1510,7 +1511,7 @@ impl Worker {
                     if !lost
                         && e.code == ErrorCode::ProgramFailed
                         && let Some(failure) = agent.last_failure().filter(|f| f.retryable())
-                        && (tries < 3 || failure.kind == crate::FailureKind::RateLimited) =>
+                        && (tries < TRANSIENT_RETRIES || failure.kind == crate::FailureKind::RateLimited) =>
                 {
                     let rate_limited = failure.kind == crate::FailureKind::RateLimited;
                     if rate_limited && limited >= RATE_LIMIT_TRIES {
@@ -1521,7 +1522,6 @@ impl Worker {
                     let count = if rate_limited { &mut limited } else { &mut tries };
                     *count += 1;
                     let n = *count;
-                    let why = e.message.chars().take(160).collect::<String>();
                     // Typed status decides whether to retry. A display-only wait remains a
                     // compatibility hint, and never overrides a structured provider delay.
                     let delay = failure.retry_after_secs.or_else(|| crate::failure::retry_after(&e.message));
@@ -1532,20 +1532,18 @@ impl Worker {
                                 Some(asked) if n <= RATE_LIMIT_ADVISED => asked,
                                 asked => asked.unwrap_or(0).max(own),
                             };
+                            let why = e.message.chars().take(160).collect::<String>();
                             let note = format!(
                                 "The AI's rate limit was reached. Trying again in {secs} s (try {n} of {RATE_LIMIT_TRIES}; the build stops if the limit hasn't lifted by the last one). It said: {why}"
                             );
                             self.step(ws, Step::Build, Status::Building, &note)?;
                             secs
                         }
-                        Some(secs) => {
-                            let note = format!("The AI service is busy, and asked to wait {secs} s. Trying again then…");
+                        delay => {
+                            let seconds = delay.map_or(30 * n, |secs| secs.saturating_add(1).min(crate::failure::MAX_RETRY_WAIT));
+                            let note = format!("Waiting {seconds} seconds before retrying the builder (retry {n} of {TRANSIENT_RETRIES}).");
                             self.step(ws, Step::Build, Status::Building, &note)?;
-                            secs.saturating_add(1).min(crate::failure::MAX_RETRY_WAIT)
-                        }
-                        None => {
-                            self.step(ws, Step::Build, Status::Building, &format!("The builder stopped ({why}). Picking up where it left off…"))?;
-                            30 * n
+                            seconds
                         }
                     };
                     wait_for(&self.stop, seconds)?;
@@ -1560,10 +1558,17 @@ impl Worker {
     /// Send one message and pump the agent until its turn ends, relaying events and inbox
     /// requests. Returns the agent's reply text.
     fn converse(&mut self, ws: &mut Workspace, agent: &mut dyn Conversation, text: &str) -> Result<String, ToolError> {
-        self.converse_turn(ws, agent, text, false)
+        self.converse_turn(ws, agent, text, false, false)
     }
 
-    fn converse_turn(&mut self, ws: &mut Workspace, agent: &mut dyn Conversation, text: &str, retry: bool) -> Result<String, ToolError> {
+    fn converse_turn(
+        &mut self,
+        ws: &mut Workspace,
+        agent: &mut dyn Conversation,
+        text: &str,
+        retry: bool,
+        transient_retries_exhausted: bool,
+    ) -> Result<String, ToolError> {
         if retry {
             agent.retry(text);
         } else {
@@ -1584,7 +1589,21 @@ impl Worker {
                 agent.stop();
                 long.clear();
             }
-            for e in agent.poll() {
+            for mut e in agent.poll() {
+                // Report the final retry failure on the error card that offers Try again.
+                if transient_retries_exhausted
+                    && let AgentEvent::Error { remediation, .. } = &mut e
+                    && !agent.session_lost()
+                    && agent.last_failure().is_some_and(|f| f.kind == crate::FailureKind::Transient)
+                {
+                    let mut guidance =
+                        format!("The build stopped after {TRANSIENT_RETRIES} retries. Your progress is saved. Try again to continue this project.");
+                    if let Some(previous) = remediation.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+                        guidance.push(' ');
+                        guidance.push_str(previous);
+                    }
+                    *remediation = Some(guidance);
+                }
                 long.observe(&e, Instant::now(), &roots);
                 refresh |= matches!(e, AgentEvent::ToolFinished { .. });
                 if matches!(e, AgentEvent::TurnDone { .. }) {
