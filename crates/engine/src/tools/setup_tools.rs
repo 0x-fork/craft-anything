@@ -534,6 +534,9 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     // version would get. An outside Ghidra that would run on a too-old Java isn't reused, so the
     // setup can bring Java 25.
     let explicit_java = ctx.session.settings.engines.ghidra.java_home.clone();
+    // The Ghidra folder set in Settings: a copy there that already holds this release is used as
+    // it is, and the setting that selects it stays (#2524).
+    let install_dir = ctx.session.settings.engines.ghidra.install_dir.clone();
     let c = ctx.cancel.clone();
     let cancel: craft_anything_platform::process::Cancel = Arc::new(move || c.is_cancelled());
     let mb = |n: u64| n / (1024 * 1024);
@@ -543,7 +546,7 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
                 let fraction = total.filter(|t| *t > 0).map(|t| got as f32 / t as f32);
                 ctx.report(fraction, format!("{what}: {} of {} MB", mb(got), total.map_or("?".into(), |t| mb(t).to_string())));
             };
-            craft_anything_engines::ghidra::get::install(&store, explicit_java.as_deref(), Some(cancel), &progress)?
+            craft_anything_engines::ghidra::get::install(&store, install_dir.as_deref(), explicit_java.as_deref(), Some(cancel), &progress)?
         }
         "godot" => {
             let progress = |got: u64, total: Option<u64>| {
@@ -814,6 +817,31 @@ mod tests {
         let ghidra = out["result"]["engines"].as_array().unwrap().iter().find(|v| v["id"] == "ghidra").unwrap();
         assert_eq!(ghidra["found"].as_str(), Some(launcher.display().to_string().as_str()));
         assert_eq!(out["result"]["deep_mode"]["ghidra"], ghidra["found"]);
+    }
+
+    /// `engines_install` keeps a Ghidra folder set in Settings that already holds this release:
+    /// nothing is downloaded and the folder stays selected, instead of the same release landing in
+    /// the store and the setting being cleared (#2524).
+    #[test]
+    fn engines_install_keeps_a_settings_folder_that_already_holds_ghidra() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" };
+        let launcher = dir.path().join("ghidra_12.2_PUBLIC").join("support").join(exe);
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, b"x").unwrap();
+        let java = dir.path().join("jdk-25");
+        std::fs::create_dir_all(java.join("bin")).unwrap();
+        std::fs::write(java.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), b"x").unwrap();
+        std::fs::write(java.join("release"), "JAVA_VERSION=\"25.0\"\n").unwrap();
+        let mut s = crate::testing::session();
+        s.settings.engines.ghidra.install_dir = Some(dir.path().to_path_buf());
+        s.settings.engines.ghidra.java_home = Some(java);
+        let store = s.settings.engine_store_dir();
+        let e = Engine::new(s);
+        let out = e.call("engines_install", json!({"engine": "ghidra"}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        assert_eq!(out["result"]["path"].as_str(), Some(launcher.display().to_string().as_str()));
+        assert_eq!(e.session().settings.engines.ghidra.install_dir.as_deref(), Some(dir.path()), "the folder stays selected");
+        assert!(!store.join("ghidra").exists(), "nothing was downloaded into the store");
     }
 
     #[test]

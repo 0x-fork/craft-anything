@@ -92,3 +92,13 @@ Each request is billed to the key's account.
 Runs on a server you control; no account is billed.
 Uses whatever the app is signed in with: a plan or a key. Check it to find out which.
 Account: {account}
+Extracted by
+No separate AI
+The builder takes what it needs itself.
+After the study, this AI takes the game's own files out for the builder. For everything you make, like Extracts in Settings → AI.
+unknown version
+the folder set in Settings → Engines
+the engine store
+a standard install folder
+an unpacked copy
+Ghidra {version}: {path}, from {source}.
