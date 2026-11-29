@@ -83,7 +83,7 @@ pub(super) fn read(dir: &Path, id: &str) -> Result<Option<Receipt>, ToolError> {
         Err(error) => return Err(unreadable(ToolError::io(path.display(), error))),
     };
     if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(unreadable(ToolError::new(ErrorCode::FileError, "This question's delivery record isn't a regular file.")));
+        return Err(unreadable(ToolError::invalid("This question's delivery record isn't a regular file.")));
     }
     let bytes = craft_anything_platform::fs::read_file_capped(&path, MAX_RECEIPT_BYTES).map_err(unreadable)?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)
@@ -130,8 +130,9 @@ pub(super) fn stage(dir: &Path, receipt: &Receipt) -> Result<(), ToolError> {
     sync_directory(dir).map_err(unreadable)
 }
 
-/// The caller has verified the answer while holding the request lock. Failed confirmation
-/// leaves the answer and request in place as proof rather than silently dropping the reply.
+/// The caller has verified publication while holding the request lock. This is retained
+/// publication evidence, not acknowledgement that an agent received the answer. Failed
+/// confirmation leaves the answer and request in place so a later wait can complete.
 pub(super) fn confirm(dir: &Path, mut receipt: Receipt) -> Result<(), ToolError> {
     if receipt.state != State::Delivered {
         receipt.state = State::Delivered;

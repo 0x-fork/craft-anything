@@ -286,6 +286,63 @@ fn engine_choices(app: &mut CraftApp, ui: &mut Ui) {
         ui.add_space(theme::space::LG);
         let on = app.state.make.generate_assets;
         crate::engine_ui::assets_toggle(app, ui, on);
+        extracted_by(app, ui);
+    }
+}
+
+/// "Extracted by": the AI that takes a game's own files out after the study, before the build
+/// (`Role::Extractor`). Shown only where a run uses it: an original game on this computer, in Deep
+/// mode. The choices are the AIs reached over their API that are on and can start: a hosted one
+/// needs its key (`missing_key`, read with the backends off the UI thread), a local server needs
+/// none, and coding agents can't take this job. While one is chosen the row stays, so it can be
+/// cleared even when nothing else qualifies. It's the app's one setting, as "Extract with this" in
+/// Settings → AI is, and says so.
+fn extracted_by(app: &mut CraftApp, ui: &mut Ui) {
+    let choices: Vec<String> = app
+        .backends
+        .iter()
+        .filter(|b| b.enabled && b.kind != craft_anything_ai::BackendKind::AgentCli && !app.missing_key.contains(&b.name))
+        .map(|b| b.name.clone())
+        .collect();
+    if !app.settings.deep_mode || !matches!(app.state.make.target, TargetRef::Local { .. }) || (choices.is_empty() && app.extractor.is_none()) {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let none = tr("No separate AI");
+    let mut pick = None;
+    ui.add_space(theme::space::LG);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tr("Extracted by")).size(theme::BODY).color(t.text_dim));
+        let shown = app.extractor.clone().unwrap_or_else(|| none.clone());
+        // As wide as its longest choice, and never past the row (`widgets::combo` bounds it).
+        let spacing = ui.spacing();
+        let chrome = 2.0 * spacing.button_padding.x + spacing.icon_width + spacing.icon_spacing;
+        let widest = std::iter::once(&none)
+            .chain(&choices)
+            .chain(app.extractor.as_ref())
+            .map(|s| widgets::label_galley(ui, s, widgets::CONTROL_TEXT, t.text).size().x)
+            .fold(0.0_f32, f32::max);
+        let width = (widest + chrome).ceil();
+        let r = widgets::combo(ui, widgets::dropdown("extracted-by"), width, shown, |ui| {
+            if widgets::menu_item(ui, app.extractor.is_none(), none.clone()).on_hover_text(tr("The builder takes what it needs itself.")).clicked() {
+                pick = Some(None);
+            }
+            for name in &choices {
+                if widgets::menu_item(ui, app.extractor.as_ref() == Some(name), name).clicked() {
+                    pick = Some(Some(name.clone()));
+                }
+            }
+        });
+        widgets::named(r.response, "Extracted by");
+    });
+    ui.add_space(theme::space::XS);
+    ui.label(
+        RichText::new(tr("After the study, this AI takes the game's own files out for the builder. For everything you make, like Extracts in Settings → AI."))
+            .size(theme::SMALL)
+            .color(t.text_faint),
+    );
+    if let Some(p) = pick {
+        app.set_role(craft_anything_ai::Role::Extractor, p);
     }
 }
 
