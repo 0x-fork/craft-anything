@@ -3885,6 +3885,8 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-filesystem-page-visits-20261110
 - [x] Read JFFS2 node, inode and directory integers in the filesystem byte order, including images with erased leading space, and disclose mixed byte orders.
       — claimed: Afloat16, branch feature/r3.12-jffs2-big-endian-20261110
+- [x] Resynchronise the JFFS2 node scan past unrecognised bytes instead of stopping at the first non-magic, non-padding byte, so a damaged erase block no longer hides later blocks; report the damage and mark recovery incomplete.
+      — claimed: Chr0mium24, branch bugfix/r3.12-jffs2-node-scan-stops-at-the-first-unrecognis
 - [x] Read ROMFS names at the configured name-length limit.
       — claimed: Plastic-time, branch rrfz/bugfix-r3.12-romfs-name-20261110
 - [x] Read regular ext4 inline files up to the 60-byte inode payload while preserving byte budgets; unsupported inline continuations and directory layouts remain explicitly unrecovered.
