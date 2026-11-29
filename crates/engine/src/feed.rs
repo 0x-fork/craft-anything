@@ -254,7 +254,7 @@ pub fn load(ws: &Workspace) -> Vec<FeedItem> {
 /// Read a conversation for display on a worker. Saved staged replies stay in writer data,
 /// but only matching publication evidence lets a card say the answer was delivered.
 pub fn for_display(ws: &Workspace) -> Vec<FeedItem> {
-    for_display_with(ws, DeliveryNotice::english)
+    for_display_with(ws, |notice| notice.english())
 }
 
 /// Read the same delivery projection with client-specific display wording. CLI and MCP use
@@ -286,7 +286,7 @@ impl DeliveryNotice<'_> {
 /// Project delivery evidence onto a fresh clone of writer data. This performs filesystem I/O;
 /// live UI callers run it on a worker, never while drawing or holding their feed mutex.
 pub fn project_deliveries(root: &Path, items: &mut Vec<FeedItem>) {
-    project_deliveries_with(root, items, DeliveryNotice::english);
+    project_deliveries_with(root, items, |notice| notice.english());
 }
 
 /// Delivery projection with translated display-only notices, using the same publication
