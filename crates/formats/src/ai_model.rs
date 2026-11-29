@@ -462,7 +462,7 @@ fn ggml_tensor_bytes(t: u32, shape: &[u64], parameters: u64) -> Result<Option<u6
 }
 
 fn is_plain_numeric(name: &str) -> bool {
-    matches!(name, "F32" | "F16" | "F64" | "BF16" | "F8_E4M3" | "I8" | "I16" | "I32" | "I64" | "U8" | "U16" | "U32" | "U64" | "BOOL")
+    matches!(name, "F32" | "F16" | "F64" | "BF16" | "I8" | "I16" | "I32" | "I64" | "U8" | "U16" | "U32" | "U64" | "BOOL")
 }
 
 /// `general.file_type`, for the values whose meaning has stayed fixed.
@@ -651,7 +651,9 @@ fn parse_gguf(prefix: &[u8], file_size: u64) -> Result<ModelReport, FormatError>
         r.warnings.truncate(MAX_WARNINGS);
     }
     r.file_type = file_type.map(|n| gguf_file_type(n).map_or_else(|| format!("type {n}"), str::to_string));
-    r.quantization = dominant_quantization(&r.parameters_by_type);
+    // GGUF stores E4M3 as individual floating-point weights. Keep this format-specific
+    // classification separate from safetensors' existing FP8 quantization labels.
+    r.quantization = dominant_quantization(&r.parameters_by_type).filter(|ty| ty != "F8_E4M3");
     Ok(r)
 }
 

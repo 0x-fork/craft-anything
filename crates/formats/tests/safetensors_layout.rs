@@ -44,12 +44,14 @@ fn checks_fp8_and_packed_four_and_six_bit_tensor_sizes() {
 }
 
 #[test]
-fn fp8_e4m3_keeps_a_floating_point_summary() {
-    let r = report(json!({"t": tensor("F8_E4M3", 6, 0, 6)}), 6);
-    assert_eq!(r.tensors[0].dtype, "F8_E4M3");
-    assert_eq!(r.tensors[0].data_bytes, Some(6));
-    assert!(r.quantization.is_none());
-    assert!(r.warnings.is_empty());
+fn safetensors_fp8_types_keep_their_quantization_labels() {
+    for dtype in ["F8_E4M3", "F8_E5M2"] {
+        let r = report(json!({"t": tensor(dtype, 6, 0, 6)}), 6);
+        assert_eq!(r.tensors[0].dtype, dtype);
+        assert_eq!(r.tensors[0].data_bytes, Some(6));
+        assert_eq!(r.quantization.as_deref(), Some(dtype));
+        assert!(r.warnings.is_empty());
+    }
 }
 
 #[test]
