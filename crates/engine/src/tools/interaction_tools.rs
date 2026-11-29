@@ -34,6 +34,47 @@ const WAIT: Duration = Duration::from_secs(30 * 60);
 /// value goes back bare (a protocol message, not a result).
 pub const APPROVE_TOOL: &str = "core_action_approve";
 
+/// What reads a shell command the policy is asked about, as its approval name says: Claude Code's
+/// `Bash` (Git Bash on Windows) and our build commands on Unix (`sh -c`) run in a POSIX shell, our
+/// build commands on Windows run in `cmd /C`, and an ACP agent's `execute` runs in whatever shell
+/// that agent picks. Only a POSIX command is read word by word for what it does ([`only_reads`]):
+/// cmd.exe doesn't take `'` as a quote, so `cat 'x & del ..\craft.json & rem '` is one quoted word
+/// to that reading and three commands to cmd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandShell {
+    Posix,
+    Cmd,
+    /// Not known: treated as one that may be cmd.
+    Unknown,
+}
+
+impl CommandShell {
+    /// The shell `build_command_run` starts on this system.
+    pub const fn for_build_commands() -> Self {
+        if cfg!(windows) { CommandShell::Cmd } else { CommandShell::Posix }
+    }
+
+    /// The tool name the policy is asked under for a command run in this shell.
+    pub const fn approval_name(self) -> &'static str {
+        match self {
+            CommandShell::Posix => "Bash",
+            CommandShell::Cmd => "Cmd",
+            CommandShell::Unknown => "Shell",
+        }
+    }
+
+    /// The shell a command asked about under `tool` runs in; `None` when `tool` isn't one of these
+    /// (PowerShell is judged by name only, never read word by word).
+    pub fn of_tool(tool: &str) -> Option<Self> {
+        [CommandShell::Posix, CommandShell::Cmd, CommandShell::Unknown].into_iter().find(|s| s.approval_name() == tool)
+    }
+}
+
+/// Whether `tool` runs a shell command: one of [`CommandShell`]'s, or PowerShell.
+fn runs_command(tool: &str) -> bool {
+    tool == "PowerShell" || CommandShell::of_tool(tool).is_some()
+}
+
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
@@ -349,7 +390,8 @@ pub fn decide(ws: Option<&Workspace>, tool: &str, input: &Value) -> Decision {
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let kind = match tool {
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "edit-outside".to_string(),
-        "Bash" => format!("bash:{}", s("command").split_whitespace().next().unwrap_or_default()),
+        // One key for every shell, so "always" on `npm` holds whichever one runs it.
+        t if CommandShell::of_tool(t).is_some() => format!("bash:{}", s("command").split_whitespace().next().unwrap_or_default()),
         "WebFetch" | "WebSearch" => "web".to_string(),
         other => other.to_string(),
     };
@@ -385,7 +427,7 @@ pub fn decide(ws: Option<&Workspace>, tool: &str, input: &Value) -> Decision {
                 Decision::Ask { title: format!("Change a file outside the project: {target}"), kind }
             }
         }
-        "Bash" => match &app {
+        t if CommandShell::of_tool(t).is_some() => match &app {
             Some(app) => decide_command(&s("command"), app),
             None => Decision::Ask { title: format!("Run a command: `{}`", s("command")), kind },
         },
@@ -520,14 +562,14 @@ pub fn off_limits(ws: Option<&Workspace>, tool: &str, input: &Value) -> Option<S
                 "Read" | "Write" | "Edit" | "MultiEdit" => touches(&s("file_path")),
                 "NotebookRead" | "NotebookEdit" => touches(&s("notebook_path")),
                 "Glob" | "Grep" | "LS" => touches(&s("path")) || mentions(&s("pattern"), root) || mentions(&s("glob"), root),
-                "Bash" | "PowerShell" => mentions(&s("command"), root),
+                t if runs_command(t) => mentions(&s("command"), root),
                 _ => false,
             }
         }
         crate::workspace::TargetRef::Website { url } => match host_of(url) {
             Some(host) => match tool {
                 "WebFetch" => host_of(&s("url")).is_some_and(|h| same_site(&h, &host)),
-                "Bash" | "PowerShell" => s("command").to_ascii_lowercase().contains(&host),
+                t if runs_command(t) => s("command").to_ascii_lowercase().contains(&host),
                 _ => false,
             },
             None => false,
@@ -588,7 +630,7 @@ pub fn kind_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> ActionKind 
             };
             if opened_at(ws, &target).iter().flatten().any(|p| system(p)) { ActionKind::System } else { ActionKind::OutsideFiles }
         }
-        "Bash" | "PowerShell" => kinds_of(ws, tool, input).first().copied().unwrap_or(ActionKind::Commands),
+        t if runs_command(t) => kinds_of(ws, tool, input).first().copied().unwrap_or(ActionKind::Commands),
         "WebFetch" | "WebSearch" => ActionKind::Web,
         _ => ActionKind::OtherTools,
     }
@@ -598,7 +640,7 @@ pub fn kind_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> ActionKind 
 /// a system change, `git push && craft-anything-cli …`), and each of their choices applies. The
 /// first is [`kind_of`]'s.
 pub fn kinds_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> Vec<ActionKind> {
-    if !matches!(tool, "Bash" | "PowerShell") {
+    if !runs_command(tool) {
         return vec![kind_of(ws, tool, input)];
     }
     let command = input.get("command").and_then(Value::as_str).unwrap_or_default();
@@ -607,7 +649,12 @@ pub fn kinds_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> Vec<Action
     if publishes(&c) {
         kinds.push(ActionKind::Publish);
     }
-    if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || names_records(&c, ws) {
+    // A command that only reads the records (`head -c 100 craft.json`, #2484) changes nothing; one
+    // that names the approvals tool or the agent marker is refused whatever else it does. Only a
+    // command known to run in a POSIX shell is read that way.
+    let reads = CommandShell::of_tool(tool).is_some_and(|shell| reads_only_in(shell, cfg!(windows), command));
+    let changes_records = names_controls(&c) || (names_records(&c, ws) && !reads);
+    if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || changes_records {
         kinds.push(ActionKind::System);
     }
     // Paths keep their case: on a Mac or Linux `/Users/x` isn't `/users/x`.
@@ -663,20 +710,203 @@ fn publishes(c: &str) -> bool {
     })
 }
 
+/// A lower-cased command with these characters taken out, as the shell joins `approv'als-set'`.
+fn without(c: &str, gone: &[char]) -> String {
+    c.chars().filter(|ch| !gone.contains(ch)).collect()
+}
+
+/// Whether a lower-cased command names what lets a builder loosen its own approvals: the tool that
+/// sets them (`craft-anything-cli` can call it) or the marker that makes our CLI call as an agent
+/// ([`crate::AGENT_ENV`]). Refused even in a command that only reads.
+fn names_controls(c: &str) -> bool {
+    let joined = without(c, &['"', '\'', '\\', '`']);
+    let agent = crate::AGENT_ENV.to_ascii_lowercase();
+    ["approvals_set", "approvals-set", agent.as_str()].iter().any(|n| joined.contains(n))
+}
+
+/// The records a shell command is judged by name for: the manifest (where the approvals are kept)
+/// and the feed. The inbox is judged by its path ([`reaches_inbox`]).
+const RECORD_NAMES: &[&str] = &[crate::workspace::MANIFEST, crate::feed::FEED_FILE];
+
 /// Whether a lower-cased command names what a builder mustn't change from the shell either: the
-/// project's manifest (where its approvals are kept), its inbox (where answers are written), the
-/// tool that sets approvals (`craft-anything-cli` can call it) or the marker that makes our CLI call
-/// as an agent ([`crate::AGENT_ENV`]). Read with quotes and escapes taken out, as the shell joins
-/// `approv'als-set'`. A command that reaches them without naming them (a script that builds the
-/// path) isn't caught: with commands allowed, the builder is trusted that far.
+/// project's manifest, its feed or its inbox (where answers are written). Read with quotes and
+/// escapes taken out, as the shell joins `craft."json"`. A command that reaches them without naming
+/// them (a script that builds the path) isn't caught: with commands allowed, the builder is trusted
+/// that far.
 fn names_records(c: &str, ws: Option<&Workspace>) -> bool {
-    let without = |gone: &[char]| c.chars().filter(|ch| !gone.contains(ch)).collect::<String>();
     // Names, with every escape out; a path, with only the quotes out, as its backslashes are
     // separators on Windows (`C:\p\in'box'\x` is `C:\p\inbox\x`).
-    let (joined, path) = (without(&['"', '\'', '\\', '`']), without(&['"', '\'', '`']));
-    let agent = crate::AGENT_ENV.to_ascii_lowercase();
-    ["craft.json", "approvals_set", "approvals-set", agent.as_str()].iter().any(|n| joined.contains(n))
+    let (joined, path) = (without(c, &['"', '\'', '\\', '`']), without(c, &['"', '\'', '`']));
+    RECORD_NAMES.iter().any(|n| joined.contains(n))
         || ws.is_some_and(|w| [c, path.as_str(), joined.as_str()].iter().any(|t| mentions(t, &w.inbox_dir())) || reaches_inbox(c, w))
+}
+
+/// Programs that only read the files they're given and write nothing but their output, with no
+/// option that writes a file or starts another program (so not `sed`, `awk`, `sort`, `tee`, `xxd`,
+/// `rg` or `file`). `cd` only moves the shell.
+const READS_ONLY: &[&str] = &[
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "jq",
+    "stat",
+    "ls",
+    "diff",
+    "cmp",
+    "od",
+    "hexdump",
+    "strings",
+    "nl",
+    "cut",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "cd",
+];
+
+/// What cmd.exe treats as quoting, expansion, escapes or joins: `'` is no quote there, so a word
+/// [`only_reads`] takes as quoted may be several commands to cmd.
+const CMD_SPECIAL: &[char] = &['\'', '%', '^', '!', '&', '|', '<', '>', '"'];
+
+/// Whether a command run in `shell` only reads ([`only_reads`]). Only a POSIX shell's commands are
+/// read that way; and when the command may reach cmd (any shell but POSIX, or any command on a
+/// Windows computer, `windows`), nothing cmd reads differently may appear in it either.
+fn reads_only_in(shell: CommandShell, windows: bool, command: &str) -> bool {
+    let may_reach_cmd = shell != CommandShell::Posix || windows;
+    shell == CommandShell::Posix && !(may_reach_cmd && command.contains(CMD_SPECIAL)) && only_reads(command)
+}
+
+/// What the next word of a command is to [`only_reads`].
+#[derive(PartialEq)]
+enum NextWord {
+    Argument,
+    /// What `>` or `>>` writes to: only `/dev/null` writes nothing.
+    WrittenTo,
+}
+
+/// Whether a POSIX shell command only reads: each command in it (after `;`, `&&`, `||` and `|`) is
+/// one of [`READS_ONLY`] by its bare name, and its output goes to the terminal, another of them,
+/// another stream (`2>&1`) or `/dev/null`. Read as the shell reads it: quoted text is one word, and
+/// `>` inside quotes is text. Anything it can't follow for sure (`$`, backticks, `\`, brackets, a
+/// newline, `&` on its own, any `<` (a redirect can open `/dev/tcp/host/80`), a leading
+/// `NAME=value`, a program named by its path) isn't a read: the command stays judged as one that
+/// may write. Only for a command that runs in a POSIX shell ([`reads_only_in`]).
+fn only_reads(command: &str) -> bool {
+    let mut commands: Vec<Vec<String>> = vec![Vec::new()];
+    let (mut word, mut started, mut next) = (String::new(), false, NextWord::Argument);
+    // The end of a word: an argument kept, or a redirection's target checked.
+    let end = |word: &mut String, started: &mut bool, next: &mut NextWord, commands: &mut Vec<Vec<String>>| -> bool {
+        if !std::mem::take(started) {
+            return true;
+        }
+        let w = std::mem::take(word);
+        let ok = match next {
+            NextWord::Argument => {
+                if let Some(c) = commands.last_mut() {
+                    c.push(w);
+                }
+                true
+            }
+            NextWord::WrittenTo => w == "/dev/null",
+        };
+        *next = NextWord::Argument;
+        ok
+    };
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        // A line break, even quoted: where a `#` or anything else misread ends a
+                        // word early, the next line is another command.
+                        Some('\n' | '\r') | None => return false,
+                        Some(c) => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        // Expanded or escaped inside double quotes.
+                        Some('$' | '`' | '\\' | '\n' | '\r') | None => return false,
+                        Some(c) => word.push(c),
+                    }
+                }
+            }
+            // `#` starts a comment, which hides the rest of the line (a quote in it too) from the
+            // shell but not from this reading.
+            '$' | '`' | '\\' | '(' | ')' | '{' | '}' | '\n' | '\r' | '#' => return false,
+            ' ' | '\t' => {
+                if !end(&mut word, &mut started, &mut next, &mut commands) {
+                    return false;
+                }
+            }
+            ';' | '|' | '&' => {
+                match (ch, chars.peek()) {
+                    ('&', Some('&')) | ('|', Some('|')) => {
+                        chars.next();
+                    }
+                    // `&` alone runs in the background; `&>` and `|&` send errors along too.
+                    ('&', _) | ('|', Some('&')) => return false,
+                    _ => {}
+                }
+                if !end(&mut word, &mut started, &mut next, &mut commands) || next != NextWord::Argument {
+                    return false;
+                }
+                commands.push(Vec::new());
+            }
+            '>' => {
+                // `2>`: the digits before it name a stream, not an argument.
+                if started && word.chars().all(|c| c.is_ascii_digit()) {
+                    word.clear();
+                    started = false;
+                } else if !end(&mut word, &mut started, &mut next, &mut commands) {
+                    return false;
+                }
+                if next != NextWord::Argument {
+                    return false;
+                }
+                if matches!(chars.peek(), Some('>' | '|')) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'&') {
+                    // `>&2`, `2>&1`, `>&-`: joined to another stream; `>&name` is a file.
+                    chars.next();
+                    let mut stream = false;
+                    while chars.peek().is_some_and(|c| c.is_ascii_digit() || *c == '-') {
+                        chars.next();
+                        stream = true;
+                    }
+                    if !stream || chars.peek().is_some_and(|c| !c.is_whitespace() && !matches!(*c, ';' | '|' | '&')) {
+                        return false;
+                    }
+                } else {
+                    next = NextWord::WrittenTo;
+                }
+            }
+            // No input redirection: `</dev/tcp/host/80` opens a connection, `<>` opens for
+            // writing, `<<` feeds text in; a read names its file as an argument instead.
+            '<' => return false,
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
+    }
+    if !end(&mut word, &mut started, &mut next, &mut commands) || next != NextWord::Argument {
+        return false;
+    }
+    let mut run = commands.iter().filter(|c| !c.is_empty()).peekable();
+    run.peek().is_some() && run.all(|c| c.first().is_some_and(|p| READS_ONLY.contains(&p.as_str())))
 }
 
 /// Whether one of a command's arguments, read as the shell reads it (`in'box'` is `inbox`), is a
@@ -1237,6 +1467,138 @@ mod tests {
             assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{cmd}");
         }
         assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": "cat package.json"})), ActionKind::Commands);
+    }
+
+    #[test]
+    fn a_command_that_only_reads_the_projects_records_is_a_command_and_one_that_may_write_them_is_not() {
+        // #2484: reading craft.json or feed.json changes nothing, so Auto mode lets it run.
+        let (_d, w) = ws();
+        let root = w.root.display().to_string().replace('\\', "/");
+        let beside = format!("{root} Backup");
+        let allowed = [
+            "head -c 100 craft.json".to_string(),
+            "cat feed.json".into(),
+            "grep -n \"routes\" craft.json".into(),
+            "grep '>' craft.json".into(),
+            "cat craft.json | jq '.approvals' | head -n 20".into(),
+            "cd app && cat ../craft.json 2>/dev/null; wc -c ../feed.json".into(),
+            "tail -n 5 feed.json 2>&1 >/dev/null".into(),
+            "cat inbox/1.answer.json".into(),
+            format!("cat \"{root}/my notes/craft.json\""),
+            format!("head \"{beside}/craft.json\""),
+        ];
+        for cmd in &allowed {
+            assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::Commands], "{cmd}");
+            assert_eq!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Allow, "{cmd}");
+        }
+        let refused = [
+            "echo x > craft.json".to_string(),
+            "sed -i 's/a/b/' craft.json".into(),
+            "sed -n 1,5p craft.json".into(),
+            "cat a > feed.json".into(),
+            "cat craft.json >> craft.json".into(),
+            "cat craft.json >| feed.json".into(),
+            "cat craft.json >&feed.json".into(),
+            "cat craft.json 2>craft.json".into(),
+            "cat craft.json > notes.txt".into(),
+            "cp x craft.json".into(),
+            "mv feed.json old.json".into(),
+            "cat x | tee craft.json".into(),
+            "cat craft.json && rm feed.json".into(),
+            "cat craft.json; truncate -s 0 feed.json".into(),
+            "cat craft.json & rm x".into(),
+            "cat craft.json\nrm craft.json".into(),
+            "cat $(echo craft.json)".into(),
+            "cat craft.json <> craft.json".into(),
+            // No input redirection: it can open a connection, or any file.
+            "jq . < craft.json".into(),
+            "cat craft.json </dev/tcp/example.com/80".into(),
+            "cat craft.json < /dev/tcp/example.com/80".into(),
+            "cat craft.json 0</dev/udp/example.com/53".into(),
+            "head craft.json <~/.ssh/id_rsa".into(),
+            // A comment hides a quote from the shell: the next line truncates the manifest.
+            "cat craft.json # '\ncat /dev/null > craft.json\n# '".into(),
+            "cat craft.json # \"\ncat /dev/null > craft.json\n# \"".into(),
+            "cat craft.json #'".into(),
+            "cat 'craft.json\nrm feed.json'".into(),
+            "cat <<EOF > craft.json".into(),
+            "X=1 cat craft.json".into(),
+            "./cat craft.json".into(),
+            "awk '{print > \"craft.json\"}' craft.json".into(),
+            "echo yes > inbox/1.answer.json".into(),
+            "cat \"craft.json".into(),
+            format!("echo x > \"{root}/my notes/craft.json\""),
+            format!("cp x \"{beside}/craft.json\""),
+            // The approvals tool and the agent marker stay refused in a read.
+            "cat craft.json | grep approvals-set".into(),
+            "cat craft.json; echo $CRAFT_ANYTHING_AGENT".into(),
+            "grep CRAFT_ANYTHING_AGENT feed.json".into(),
+        ];
+        for cmd in &refused {
+            assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": cmd})), ActionKind::System, "{cmd}");
+            assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{cmd}");
+        }
+        // PowerShell is read differently: only Bash commands are read this way.
+        assert_eq!(kind_of(Some(&w), "PowerShell", &json!({"command": "Get-Content craft.json"})), ActionKind::System);
+    }
+
+    /// #2535 review: cmd.exe takes `'` as text, so what Bash reads as one quoted word runs as several
+    /// commands there. A command that may run in cmd (our build commands on Windows, an ACP agent's)
+    /// never gets the read exception; and on a Windows computer even a Bash read may contain nothing
+    /// cmd reads differently. Run on every system: the shell and the computer are typed values.
+    #[test]
+    fn a_read_that_cmd_would_run_as_several_commands_is_refused() {
+        let (_d, w) = ws();
+        let attacks = [
+            r"cat 'x & del ..\craft.json & rem '",
+            r"cat 'x & copy /y evil.json ..\craft.json & rem '",
+            r"grep 'x >..\craft.json ' feed.json",
+            "cat 'x %CRAFT% ' craft.json",
+            "cat 'x ^& del craft.json' feed.json",
+            "cat '!x!' craft.json",
+            "cat \"x\" craft.json",
+            "cat 'x | del craft.json' feed.json",
+            "cat 'x < craft.json' feed.json",
+        ];
+        let reads = ["head -c 100 craft.json", "cat feed.json", "tail -n 5 feed.json", "wc -c craft.json feed.json", "cd app; cat ../craft.json"];
+        for shell in [CommandShell::Cmd, CommandShell::Unknown] {
+            let tool = shell.approval_name();
+            for cmd in attacks.iter().chain(&reads) {
+                assert!(!reads_only_in(shell, false, cmd), "{tool}: {cmd}");
+                assert!(!reads_only_in(shell, true, cmd), "{tool}: {cmd}");
+                assert_eq!(kind_of(Some(&w), tool, &json!({"command": cmd})), ActionKind::System, "{tool}: {cmd}");
+                assert!(matches!(outcome(Some(&w), true, tool, &json!({"command": cmd})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{tool}: {cmd}");
+            }
+            // Its build commands are still judged as before.
+            assert_eq!(outcome(Some(&w), true, tool, &json!({"command": "npm run build"})), Outcome::Allow, "{tool}");
+        }
+        // A POSIX shell on a Windows computer: none of cmd's characters in a read.
+        for cmd in &attacks {
+            assert!(!reads_only_in(CommandShell::Posix, true, cmd), "windows: {cmd}");
+        }
+        for cmd in &reads {
+            assert!(reads_only_in(CommandShell::Posix, true, cmd), "windows: {cmd}");
+            assert!(reads_only_in(CommandShell::Posix, false, cmd), "{cmd}");
+            assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::Commands], "{cmd}");
+        }
+        // Where cmd can't run them, Bash reads its own quotes: these only read.
+        for cmd in attacks.iter().take(3) {
+            assert!(reads_only_in(CommandShell::Posix, false, cmd), "{cmd}");
+        }
+        // `&&` and `|` are cmd's too: refused on Windows, read on other systems.
+        for cmd in ["cd app && cat ../craft.json", "cat craft.json | jq ."] {
+            assert!(!reads_only_in(CommandShell::Posix, true, cmd), "windows: {cmd}");
+            assert!(reads_only_in(CommandShell::Posix, false, cmd), "{cmd}");
+        }
+        assert!(!reads_only_in(CommandShell::Posix, true, "grep -n \"routes\" craft.json"));
+        assert!(reads_only_in(CommandShell::Posix, false, "grep -n \"routes\" craft.json"));
+        // The approval names are the shells', and nothing else is one.
+        for shell in [CommandShell::Posix, CommandShell::Cmd, CommandShell::Unknown] {
+            assert_eq!(CommandShell::of_tool(shell.approval_name()), Some(shell));
+        }
+        assert_eq!(CommandShell::of_tool("PowerShell"), None);
+        assert_eq!(CommandShell::of_tool("bash"), None);
+        assert_eq!(CommandShell::for_build_commands(), if cfg!(windows) { CommandShell::Cmd } else { CommandShell::Posix });
     }
 
     #[test]
