@@ -1,11 +1,18 @@
 use super::check::build_check;
 use super::*;
 
+#[path = "website_language_tests.rs"]
+mod website_language;
+
 #[path = "note_progress_tests.rs"]
 mod note_progress;
 
 #[path = "stall_tests.rs"]
 mod stall;
+
+#[cfg(unix)]
+#[path = "empty_turn_tests.rs"]
+mod empty_turn;
 
 // Helpers that take a built-in kind's id, so each test reads as one line.
 fn kind(id: &str) -> Arc<dyn TargetKind> {
@@ -527,6 +534,10 @@ fn the_assets_note_reads_prices_from_the_asset_table() {
     assert_eq!(assets_note(&ws, Some("no-such-model")), before, "an unknown model quotes the default's prices");
     let schnell = assets_note(&ws, Some("flux-schnell"));
     assert!(schnell.contains("(about $0.50 each)") && schnell.contains("a picture (under $0.01)"), "{schnell}");
+    let comfy = assets_note(&ws, Some("comfyui"));
+    assert!(comfy.starts_with("Realistic assets: pictures come from the person's own ComfyUI server at no cost;"), "{comfy}");
+    assert!(comfy.contains("a picture on that server (free)") && comfy.contains("ComfyUI for pictures, fal.ai for 3D models."), "{comfy}");
+    assert!(!comfy.contains("as made with fal.ai"), "{comfy}");
 }
 
 #[test]
@@ -548,13 +559,14 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
     };
-    assert!(w.added(&mut ws, true, true).is_none(), "nothing added, nothing to say");
+    assert!(w.added(&mut ws, true, true).unwrap().is_none(), "nothing added, nothing to say");
     use craft_anything_engine::questions::{self, AskedQuestion};
     let asked = AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src.".into(), true, "Stand-in".into(), None, 0) };
     questions::add(&ws, asked.clone()).unwrap();
@@ -570,14 +582,14 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
     notes.lock().unwrap().push(note(9, "Older"));
     std::thread::sleep(Duration::from_millis(5));
     craft_anything_engine::tools::deep::stop_for(&ws.root).unwrap();
-    w.added(&mut ws, true, true).unwrap();
+    w.added(&mut ws, true, true).unwrap().unwrap();
     assert!(craft_anything_engine::tools::deep::stopped(&ws.root), "a note from before the stop doesn't undo it");
     let _ = rx.try_iter().count();
     std::thread::sleep(Duration::from_millis(5));
     let mut first = note(1, "Make it faster");
     first.questions = vec![asked];
     notes.lock().unwrap().extend([first, note(2, "A blue sky")]);
-    let (p, more) = w.added(&mut ws, true, true).unwrap();
+    let (p, more) = w.added(&mut ws, true, true).unwrap().unwrap();
     assert!(!craft_anything_engine::tools::deep::stopped(&ws.root), "a note is a new request, so Ghidra may run again");
     assert!(p.contains("where is the score kept") && p.contains("- Make it faster (pictures: a.png)\n- A blue sky"), "{p}");
     assert_eq!(more.len(), 1, "the question is marked told after the turn");
@@ -695,6 +707,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         feed: run.feed.clone(),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -716,7 +729,7 @@ fn a_note_left_before_a_stop_keeps_it_across_a_restart() {
         assert_eq!(left.len(), 1, "the note was left for the next run");
         let run = bare_run(ws);
         run.restore_left(left);
-        notes_worker(ws, &run).added(ws, true, true).expect("the left note is read");
+        notes_worker(ws, &run).added(ws, true, true).unwrap().expect("the left note is read");
         assert!(run.waiting().is_empty(), "the builder took it");
         deep::stopped(&ws.root)
     }
@@ -957,6 +970,47 @@ mod typed_retries {
         }
     }
 
+    #[test]
+    fn transient_retry_feed_shows_each_wait_and_explains_when_retries_run_out() {
+        for (retry_after_secs, expected_waits) in [(None, [30, 60, 90]), (Some(2), [3; 3]), (Some(900), [900; 3])] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+            let mut worker = check_worker(&ws, false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            worker.tx = tx;
+            let failure = TurnFailure { kind: FailureKind::Transient, retry_after_secs };
+            let mut agent = FailingConversation::new([Some(failure); 5], false);
+            agent.message = "Gemini answered 503: high demand";
+            let mut waits = Vec::new();
+            let error = worker
+                .turn_with_wait(&mut ws, &mut agent, "Build it", true, None, |_, seconds| {
+                    waits.push(seconds);
+                    let events: Vec<_> = rx.try_iter().collect();
+                    assert!(
+                        events.iter().any(|ev| matches!(ev, RunEvent::Agent(AgentEvent::Error { message, .. }) if message.contains("Gemini answered 503")))
+                    );
+                    let retry = waits.len();
+                    assert!(
+                        events.iter().any(|ev| matches!(ev, RunEvent::Step { step: Step::Build, text }
+                        if text.contains(&format!("{seconds} seconds")) && text.contains(&format!("retry {retry} of 3")))),
+                        "{events:?}"
+                    );
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(waits, expected_waits);
+            assert_eq!(agent.sent.len(), 4);
+            assert!(error.message.contains("Gemini answered 503"));
+            assert!(error.for_people().contains("Your progress is saved"));
+            let events: Vec<_> = rx.try_iter().collect();
+            assert!(
+                events.iter().any(|ev| matches!(ev, RunEvent::Agent(AgentEvent::Error { message, remediation: Some(fix), .. })
+                if message.contains("Gemini answered 503") && fix.contains("3 retries") && fix.contains("Your progress is saved"))),
+                "{events:?}"
+            );
+        }
+    }
+
     /// Retries stop at the cap, and a cancelled wait sends no further turn.
     #[test]
     fn retries_are_bounded_and_cancelled_waits_send_nothing_more() {
@@ -986,6 +1040,80 @@ mod typed_retries {
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Cancelled);
         assert_eq!(agent.sent.len(), 1);
+    }
+
+    /// #2379: a rate limit is waited out past the three tries, with capped waits, and a failure
+    /// after it still gets its own three.
+    #[test]
+    fn a_rate_limit_is_retried_until_it_lifts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+        let mut worker = check_worker(&ws, false);
+        let limited = Some(TurnFailure::new(FailureKind::RateLimited));
+        let busy = Some(TurnFailure::new(FailureKind::Transient));
+        let mut agent = FailingConversation::new([limited; 12].into_iter().chain([busy, busy, None]), false);
+        let mut waits = Vec::new();
+        let result = worker.turn_with_wait(&mut ws, &mut agent, "Build it", true, None, |_, seconds| {
+            waits.push(seconds);
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), "Done");
+        assert_eq!(agent.sent.len(), 15, "every rate limit and both busy answers were tried again");
+        assert!(waits[..12].windows(2).all(|w| w[0] <= w[1]) && waits[0] < waits[11] && waits[10] == waits[11], "waits grow, then stop growing: {waits:?}");
+    }
+
+    /// #2379: a limit that never lifts ends the run with its reason, for a coding agent's saved
+    /// session (whose tries can cost money) as for an API, and short waits from the service don't
+    /// use the tries up at once.
+    #[test]
+    fn a_rate_limit_that_never_lifts_stops_the_build() {
+        for saved in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+            let mut worker = check_worker(&ws, false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            worker.tx = tx;
+            let failure = TurnFailure { kind: FailureKind::RateLimited, retry_after_secs: Some(1) };
+            let mut agent = FailingConversation::new([Some(failure); 100], saved);
+            let mut waits = Vec::new();
+            let error = worker
+                .turn_with_wait(&mut ws, &mut agent, "Build it", true, None, |_, seconds| {
+                    waits.push(seconds);
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ProgramFailed);
+            assert!(error.message.contains("rate limit") && error.message.contains("provider response"), "{error:?}");
+            assert!(agent.sent.len() < 100 && agent.sent.len() == waits.len() + 1, "the last try isn't waited after");
+            assert!(waits[0] < waits[waits.len() - 1], "{waits:?}");
+            let said: Vec<String> = rx.try_iter().filter_map(|e| if let RunEvent::Step { text, .. } = e { Some(text) } else { None }).collect();
+            assert_eq!(said.len(), waits.len());
+            for (text, wait) in said.iter().zip(&waits) {
+                assert!(text.contains("rate limit") && text.contains(&format!("in {wait} s")) && text.contains(&format!("of {}", waits.len())), "{text}");
+            }
+        }
+    }
+
+    /// #2379: Pause pressed during a rate limit's wait ends the run there.
+    #[test]
+    fn a_pause_ends_the_wait_for_a_rate_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+        let mut worker = check_worker(&ws, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        worker.tx = tx;
+        let stop = worker.stop.clone();
+        let pause = std::thread::spawn(move || {
+            // The step is said right before the wait starts.
+            while !matches!(rx.recv().unwrap(), RunEvent::Step { text, .. } if text.contains("rate limit")) {}
+            std::thread::sleep(Duration::from_millis(100));
+            stop.cancel();
+        });
+        let mut agent = FailingConversation::new([Some(TurnFailure::new(FailureKind::RateLimited))], false);
+        let error = worker.turn(&mut ws, &mut agent, "Build it", true, None).unwrap_err();
+        pause.join().unwrap();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert_eq!(agent.sent.len(), 1, "nothing is sent after a pause");
     }
 
     #[test]
@@ -1606,6 +1734,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -1668,7 +1797,7 @@ fn other_pages_of_the_same_site_are_picked_from_its_links() {
     assert_eq!(kinds::WebsiteKind.brief_sections(&cx(&ws)), [kinds::website::HOW_TO_RUN]);
     std::fs::create_dir_all(ws.capture_dir()).unwrap();
     std::fs::write(ws.capture_dir().join(ROUTES_FILE), serde_json::to_vec(&r).unwrap()).unwrap();
-    assert_eq!(routes(&ws).len(), 4);
+    assert_eq!(routes(&ws).unwrap().len(), 4);
     let s = kinds::WebsiteKind.brief_sections(&cx(&ws)).join(" ");
     assert!(s.contains("/pricing (capture/routes/pricing/)"), "{s}");
 
@@ -1816,6 +1945,7 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -2123,6 +2253,92 @@ mod picking_up_a_build {
         ws
     }
 
+    #[test]
+    fn a_direct_start_recovers_the_queued_request_without_duplicating_waiting_notes() {
+        let b = bench();
+        let ws = worked_on(&b);
+        let picture = ws.root.join("attachments/search.png");
+        let words = "Add a search box and keep the current layout";
+        let left = notes::Left { text: "Add a search box".into(), shown: "Add search".into(), pictures: vec![picture.clone()], added: None };
+        // The UI already carries these old waiting notes in the queued message. Recovery must
+        // not feed them a second time from inbox/notes, or send the old brief instead.
+        notes::hand_over(&notes::notes_dir(&ws.inbox_dir()), 7, "Add a search box", Some(&left)).unwrap();
+        queued_request::save(
+            &ws,
+            &RunOptions {
+                message: Some(words.into()),
+                shown: Some("Add search".into()),
+                shown_pictures: vec![picture.clone()],
+                carried_notes: vec![notes::Carried { id: 7, note: left }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (ok, feed) = try_it(&b, &ws);
+        assert!(ok);
+        assert!(!studied(&feed), "the restored follow-up keeps the finished study");
+        let prompts = std::fs::read_to_string(&b.prompts).unwrap();
+        assert_eq!(prompts.matches("Add a search box").count(), 1, "{prompts}");
+        assert!(prompts.contains(words), "{prompts}");
+        assert!(feed.iter().any(|item| matches!(item, feed::FeedItem::User(user) if user.text() == "Add search" && user.pictures() == [picture.clone()])));
+        assert!(queued_request::restore(&ws, &mut RunOptions::default()).unwrap().is_none(), "a started request is no longer queued");
+        assert!(notes::take_left(&notes::notes_dir(&ws.inbox_dir()), true).is_empty());
+    }
+
+    #[test]
+    fn a_restored_queued_request_keeps_separate_waiting_notes() {
+        for version in [1, 2, 3] {
+            let b = bench();
+            let ws = worked_on(&b);
+            let picture = ws.root.join("attachments/colors.png");
+            let left = notes::Left { text: "Make the header blue".into(), shown: "Use this blue".into(), pictures: vec![picture.clone()], added: None };
+            notes::hand_over(&notes::notes_dir(&ws.inbox_dir()), 7, &left.text, Some(&left)).unwrap();
+            if version == 1 {
+                std::fs::write(ws.inbox_dir().join("queued-request.json"), r#"{"version":1,"message":"Add a search box","shown":null,"shown_pictures":[]}"#)
+                    .unwrap();
+            } else if version == 2 {
+                std::fs::write(
+                    ws.inbox_dir().join("queued-request.json"),
+                    r#"{"version":2,"message":"Add a search box","shown":null,"shown_pictures":[],"carried_notes":[]}"#,
+                )
+                .unwrap();
+            } else {
+                queued_request::save(&ws, &RunOptions { message: Some("Add a search box".into()), ..Default::default() }).unwrap();
+            }
+            // A fresh start, as after reopening the app: no request or note lives in memory.
+            let (ok, feed) = try_it(&b, &Workspace::open(&ws.root).unwrap());
+            assert!(ok);
+            let prompts = std::fs::read_to_string(&b.prompts).unwrap();
+            assert_eq!(prompts.matches("Add a search box").count(), 1, "{prompts}");
+            assert_eq!(prompts.matches(&left.text).count(), 1, "the independent waiting note must reach the builder: {prompts}");
+            assert!(feed.iter().any(|item| matches!(item, feed::FeedItem::User(user) if user.text() == left.shown && user.pictures() == [picture.clone()])));
+            assert!(queued_request::restore(&ws, &mut RunOptions::default()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_restored_follow_up_keeps_a_ghidra_stop_made_after_it_was_queued() {
+        use craft_anything_engine::tools::deep;
+        let b = bench();
+        let ws = worked_on(&b);
+        let asked = std::time::UNIX_EPOCH + Duration::from_nanos(1_234_567_890);
+        queued_request::save(&ws, &RunOptions { message: Some("Keep the earlier request".into()), asked, ..Default::default() }).unwrap();
+        let root = ws.root.clone();
+        drop(ws);
+        deep::stop_for(&root).unwrap();
+        let marker = std::fs::read(root.join(deep::STOPPED)).unwrap();
+        let reopened = Workspace::open(&root).unwrap();
+        let opts = RunOptions { asked: std::time::SystemTime::now() + Duration::from_secs(1), ..Default::default() };
+
+        let (ok, _) = try_with(&b, &reopened, opts);
+
+        assert!(ok);
+        assert!(deep::stopped(&root), "the real worker must not mistake a restored request for one made after the stop");
+        assert_eq!(std::fs::read(root.join(deep::STOPPED)).unwrap(), marker);
+        assert!(std::fs::read_to_string(&b.prompts).unwrap().contains("Keep the earlier request"));
+        assert!(queued_request::restore(&reopened, &mut RunOptions::default()).unwrap().is_none());
+    }
+
     /// #91: with the helper missing, the build stops before studying or asking the agent, and
     /// says why.
     #[test]
@@ -2162,6 +2378,43 @@ mod picking_up_a_build {
         assert!(finished.1.contains("craft-anything-cli"), "{finished:?}");
         assert_eq!(prompts_given(&b), 0, "the agent was asked anyway");
         assert!(!studied(&feed::load(&Workspace::open(&ws.root).unwrap())), "it studied first");
+    }
+
+    /// #2431: a follow-up whose builder turns both end at once with 0 tokens in and out is sent
+    /// twice, then ends with a problem in the feed. The untouched build isn't checked, as if the
+    /// request had been carried out.
+    #[test]
+    fn a_follow_up_the_builder_never_received_ends_with_a_problem_in_the_feed() {
+        struct ClaudeLike;
+        impl crate::cli_agents::AgentAdapter for ClaudeLike {
+            fn ids(&self) -> &'static [&'static str] {
+                &["stand-in"]
+            }
+            fn args(&self, cx: &crate::cli_agents::ArgsCx) -> Vec<String> {
+                vec![cx.prompt.to_string()]
+            }
+            fn parse(&self, p: &mut crate::cli_agents::StreamParser, v: &Value) -> Vec<AgentEvent> {
+                crate::cli_agents::AgentAdapter::parse(&crate::cli_agents::adapters::ClaudeCode::default(), p, v)
+            }
+        }
+        let b = bench();
+        let ws = worked_on(&b);
+        let empty = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"s1","usage":{"input_tokens":0,"output_tokens":0}}"#;
+        let agent = b.prompts.parent().unwrap().join("agent.sh");
+        std::fs::write(
+            &agent,
+            format!("#!/bin/sh\nfor last; do :; done\nprintf '%s\\n===\\n' \"$last\" >> '{}'\nprintf '%s\\n' '{empty}'\n", b.prompts.display()),
+        )
+        .unwrap();
+        let mut adapters = crate::cli_agents::AgentAdapters::built_in();
+        adapters.register(Arc::new(ClaudeLike));
+        let (ok, feed) = try_with(&b, &ws, RunOptions { adapters, message: Some("Make the buttons blue".into()), ..RunOptions::default() });
+        assert!(!ok, "{feed:?}");
+        assert_eq!(prompts_given(&b), 2, "sent once more, and only once");
+        assert!(feed.iter().any(|i| matches!(i, feed::FeedItem::Error { message, .. } if message.contains(EMPTY_TURN))), "{feed:?}");
+        let ws = Workspace::open(&ws.root).unwrap();
+        assert!(ws.manifest.checks.is_empty(), "an untouched build isn't checked: {:?}", ws.manifest.checks);
+        assert_eq!(ws.manifest.status, Status::NeedsYou);
     }
 
     #[test]
@@ -3190,6 +3443,28 @@ fn a_build_attach_closes_a_target_opened_in_another_project() {
     assert!(session.active_id().is_none(), "and nothing is selected");
 }
 
+/// The person's own ComfyUI server makes pictures with no key, so a run with only that set up
+/// offers assets in its brief; an address with another picture model, or no checkpoint, doesn't.
+#[test]
+fn a_comfyui_server_alone_gives_a_run_its_assets() {
+    if std::env::var_os("FAL_KEY").is_some() {
+        return; // a real key in the environment answers yes on its own
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "x", "Make a game", TargetRef::None).unwrap();
+    let mut worker = check_worker(&ws, false);
+    let store = crate::KeyStore::file_only(dir.path().join("keys.toml"));
+    worker.engine.session().settings.assets.comfyui.address = "http://192.168.1.20:8188".into();
+    worker.load_asset_keys(&store);
+    assert!(!worker.assets, "an address alone, with another picture model");
+    worker.engine.session().settings.assets.image_model = Some(craft_anything_engines::assets::comfyui::ID.into());
+    worker.load_asset_keys(&store);
+    assert!(!worker.assets, "no checkpoint, so the asset tools would refuse every picture");
+    worker.engine.session().settings.assets.comfyui.checkpoint = "sd_xl_base_1.0.safetensors".into();
+    worker.load_asset_keys(&store);
+    assert!(worker.assets, "ComfyUI picked, with its address and checkpoint, and no key anywhere");
+}
+
 /// A worker over a test session and the workspace's feed, for check tests.
 pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
     let mut s = craft_anything_engine::testing::session();
@@ -3213,6 +3488,7 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         taken_in_turn: Vec::new(),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
     }
 }
 
@@ -3257,7 +3533,7 @@ fn a_check_that_worked_stands_while_nothing_it_looks_at_changes() {
     let runs = Cell::new(0);
     let worked = Cell::new(true);
     let check = |ws: &Workspace, round| {
-        w.checks_unless_unchanged(ws, &SheetKind, round, || {
+        w.checks_unless_unchanged(ws, &SheetKind, round, |_| {
             runs.set(runs.get() + 1);
             Ok(vec![CheckResult::new(CheckResult::BUILD, round, worked.get(), "built")])
         })
@@ -3282,7 +3558,7 @@ fn a_check_that_worked_stands_while_nothing_it_looks_at_changes() {
     assert_eq!(runs.get(), 3);
     let deep = check_worker(&ws, true);
     *deep.kept_checks.lock().unwrap_or_else(PoisonError::into_inner) = std::mem::take(&mut *w.kept_checks.lock().unwrap_or_else(PoisonError::into_inner));
-    deep.checks_unless_unchanged(&ws, &SheetKind, 5, || {
+    deep.checks_unless_unchanged(&ws, &SheetKind, 5, |_| {
         runs.set(runs.get() + 1);
         Ok(vec![CheckResult::new(CheckResult::BUILD, 5, true, "built")])
     })
@@ -3305,7 +3581,7 @@ fn a_check_that_worked_stands_while_nothing_it_looks_at_changes() {
     let progress = BuildProgress { checked: saved.clone(), ..BuildProgress::default() };
     let next_run = check_worker(&ws, false);
     *next_run.kept_checks.lock().unwrap_or_else(PoisonError::into_inner) = kept_check::KeptChecks::from_saved(&progress, &ws);
-    let again = next_run.checks_unless_unchanged(&ws, &SheetKind, 9, || panic!("an unchanged build isn't checked again")).unwrap();
+    let again = next_run.checks_unless_unchanged(&ws, &SheetKind, 9, |_| panic!("an unchanged build isn't checked again")).unwrap();
     assert_eq!((again[0].round, again[0].note.as_str()), (9, "built"));
     // A copy of the project, with the same files, checks its own build.
     let other = tempfile::tempdir().unwrap();
@@ -3316,7 +3592,7 @@ fn a_check_that_worked_stands_while_nothing_it_looks_at_changes() {
     std::fs::copy(ws.reference_dir().join("look.png"), copy.reference_dir().join("look.png")).unwrap();
     let copied = Cell::new(false);
     next_run
-        .checks_unless_unchanged(&copy, &SheetKind, 10, || {
+        .checks_unless_unchanged(&copy, &SheetKind, 10, |_| {
             copied.set(true);
             Ok(Vec::new())
         })
@@ -3743,8 +4019,8 @@ fn menus_are_studied_on_a_phone_too() {
         std::fs::write(states.join("states.json"), serde_json::to_vec(&list).unwrap()).unwrap();
     }
     std::fs::create_dir_all(ws.capture_dir().join("states-old")).unwrap();
-    assert_eq!(state_dirs(&ws.capture_dir()), ["states", "states-390"]);
-    assert_eq!(pictured_states(&ws), ["states/state-1.png (Products, menu, 1440 px)", "states-390/state-1.png (Menu, menu, 390 px)"]);
+    assert_eq!(state_dirs(&ws.capture_dir()).unwrap(), ["states", "states-390"]);
+    assert_eq!(pictured_states(&ws).unwrap(), ["states/state-1.png (Products, menu, 1440 px)", "states-390/state-1.png (Menu, menu, 390 px)"]);
 }
 
 /// A builder whose turn lasts until its own check (asked like `rebuild_check` from another process)
@@ -3809,6 +4085,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -3853,6 +4130,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -3893,6 +4171,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4053,6 +4332,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -4119,6 +4399,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -4369,6 +4650,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -4383,14 +4665,14 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
     assert_eq!(notes::claim(&dir), ["make the header blue"]);
     std::fs::rename(dir.join("2.wait"), dir.join("2.json")).unwrap();
     craft_anything_engine::tools::deep::stop_for(&ws.root).unwrap();
-    w.relay_read_notes(&ws);
+    w.relay_read_notes(&mut ws).unwrap();
     assert!(!craft_anything_engine::tools::deep::stopped(&ws.root), "a note the hook took is a new request too");
     assert!(questions::untold(&ws, false).is_empty(), "the answers in a read note are told");
     let shown: Vec<String> = rx.try_iter().filter_map(|e| if let RunEvent::Note { shown, .. } = e { Some(shown) } else { None }).collect();
     assert_eq!(shown, ["make the header blue"], "it joins the feed as soon as the builder took it");
     assert!(!notes::was_read(&dir, 1), "its files are gone");
     // After the turn, only the note nobody took is sent, and no hook can hand it over again.
-    let (follow, _) = w.added(&mut ws, true, true).unwrap();
+    let (follow, _) = w.added(&mut ws, true, true).unwrap().unwrap();
     assert!(follow.contains("add a footer") && !follow.contains("make the header blue"), "{follow}");
     assert!(notes::claim(&dir).is_empty());
 }
@@ -4544,8 +4826,15 @@ fn a_persons_own_project_is_judged_by_its_own_build_and_tests_whatever_its_kind(
     let (_d, ws) = own_folder("index.html", Edit);
     let r = check_worker(&ws, false).run_checks(&ws, &GameKind, 1).unwrap();
     assert_eq!(r.iter().map(|c| c.check.as_str()).collect::<Vec<_>>(), [CheckResult::BUILD, kinds::own::OwnTestsCheck::ID]);
-    assert!(r.iter().all(|c| c.passed), "{r:?}");
+    assert!(r.iter().all(|c| c.good(90.0)), "{r:?}");
+    assert!(!r[0].skipped && r[1].skipped, "{r:?}");
     assert!(r[1].note.starts_with("No tests ran"), "says what wasn't run: {}", r[1].note);
+    let summary = self_check::summary(&r, 90.0);
+    assert!(summary.contains("static site"), "{summary}");
+    assert!(summary.contains("no tests ran"), "{summary}");
+    assert!(!summary.contains("all 2 checks pass"), "{summary}");
+    let report = self_check::report(&r, 90.0, &[], |_| false);
+    assert!(report.contains("own-tests: not run"), "{report}");
 }
 
 /// A round of the builder's own checks has a time limit and looks at Pause before each check. A
@@ -4820,6 +5109,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -4877,6 +5167,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -4945,6 +5236,7 @@ fn the_builders_conversation_travels_with_the_project() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -5024,6 +5316,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        long_step: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -5119,6 +5412,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
             keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
             kept_checks: Mutex::default(),
+            long_step: Default::default(),
             assets: false,
             usage: None,
             self_check: None,
@@ -5201,4 +5495,147 @@ fn a_busy_stop_lock_never_fails_a_request() {
 fn the_stop_files_are_the_projects_own() {
     use craft_anything_engine::workspace::OWN_NAMES;
     assert!(OWN_NAMES.contains(&craft_anything_engine::tools::deep::STOPPED) && OWN_NAMES.contains(&craft_anything_engine::tools::deep::STOP_LOCK));
+}
+
+/// #2341: after a `for_a_run` build leaves its workspace investigation attached in the app's
+/// shared session (and even while that build is still running in its own engine), starting a
+/// "Just look inside" API or CLI chat on the app detaches the app's session before journaling or
+/// creating a shared investigation, without interrupting the run engine or affecting explicit
+/// non-detached chats targeting a project.
+#[test]
+fn build_detach_and_api_chat_keep_build_investigations_isolated() {
+    use crate::agent::tests::{Scripted, turn};
+    use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+    use crate::model::{Block, StopReason};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("app-cfg");
+    let app = Engine::shared(craft_anything_engine::Session::isolated(&cfg_dir), Vec::new());
+    let ws_a = Workspace::create(dir.path(), "ProjectA", "Build A", TargetRef::None).unwrap();
+    let ws_b = Workspace::create(dir.path(), "ProjectB", "Build B", TargetRef::None).unwrap();
+
+    let journal_text = |root: &std::path::Path| {
+        let dir = root.join("journal");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return String::new() };
+        entries.flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).collect::<Vec<_>>().join("\n")
+    };
+    let run_turn = |engine: &Arc<Engine>, detach: bool, msg: &str| {
+        let seen = Arc::default();
+        let mut script = Scripted { turns: std::collections::VecDeque::new(), seen: Arc::clone(&seen) };
+        script.turns.push_back(turn(vec![Block::Text { text: "Looked inside.".into() }], StopReason::EndTurn));
+        let slot = ModelSlot {
+            name: "Scripted".into(),
+            model: Box::new(script),
+            local: false,
+            effort: None,
+            max_turns: 4,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let host = Arc::new(EngineHost(engine.clone()));
+        let mut conv = ApiConversation::start(host, vec![slot], LoopConfig { detach_workspace_investigation: detach, ..LoopConfig::default() }).unwrap();
+        conv.send(msg);
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            for event in conv.poll() {
+                let err = matches!(event, AgentEvent::Error { .. });
+                let done = matches!(event, AgentEvent::TurnDone { .. });
+                events.push(event);
+                assert!(!err, "agent turn returned an unexpected error: {events:?}");
+                if done {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("agent turn timed out without TurnDone: {events:?}");
+    };
+
+    // 1. A `for_a_run` build attaches A to both its own run engine and the app's shared session.
+    //    Even while the build is running, starting an API "Just look inside" chat on the app
+    //    (`detach_workspace_investigation: true`) detaches A from the app session before
+    //    journaling user_message, while the run engine keeps writing into A uninterrupted.
+    {
+        let mut worker_a = check_worker(&ws_a, false);
+        worker_a.engine = app.for_a_run(craft_anything_engine::testing::session);
+        worker_a.attach(&ws_a).unwrap();
+        assert_eq!(app.session().project.as_ref().map(|p| p.root.clone()), Some(ws_a.investigation_dir()));
+
+        run_turn(&app, true, "Question during build A");
+        assert!(app.session().project.is_none(), "Just look inside API chat detached A from the app session");
+        assert!(
+            !journal_text(&ws_a.investigation_dir()).contains("Question during build A"),
+            "Just look inside user_message must not leak into build A's journal"
+        );
+        assert_eq!(
+            worker_a.engine.session().project.as_ref().map(|p| p.root.clone()),
+            Some(ws_a.investigation_dir()),
+            "run engine keeps build A's investigation attached"
+        );
+        run_turn(&worker_a.engine, false, "Build A step continues");
+        assert!(
+            journal_text(&ws_a.investigation_dir()).contains("Build A step continues"),
+            "run engine keeps writing into build A's journal after app chat detached"
+        );
+    }
+
+    // 2. After a `for_a_run` build ends (its run engine is dropped) leaving A attached in the
+    //    app's shared session, starting an API or AgentCli "Just look inside" chat on the app
+    //    detaches A instead of writing into A's investigation.
+    {
+        let mut worker_a = check_worker(&ws_a, false);
+        worker_a.engine = app.for_a_run(craft_anything_engine::testing::session);
+        worker_a.attach(&ws_a).unwrap();
+    }
+    assert_eq!(app.session().project.as_ref().map(|p| p.root.clone()), Some(ws_a.investigation_dir()));
+    run_turn(&app, true, "Unrelated Just look inside question");
+    assert!(app.session().project.is_none(), "post-build API Just look inside chat detached A");
+    assert!(
+        !journal_text(&ws_a.investigation_dir()).contains("Unrelated Just look inside question"),
+        "post-build Just look inside user_message must not leak into build A's journal"
+    );
+
+    // Re-attach A via a finished `for_a_run` build and verify `AiHub::start_detached` creates a
+    // fresh `investigations/session-*.cany` store for an AgentCli chat.
+    {
+        let mut worker_a = check_worker(&ws_a, false);
+        worker_a.engine = app.for_a_run(craft_anything_engine::testing::session);
+        worker_a.attach(&ws_a).unwrap();
+    }
+    let hub = crate::AiHub::with_stores(app.clone(), cfg_dir.join("config.toml"), crate::KeyStore::file_only(cfg_dir.join("keys.toml")));
+    hub.add_backend(
+        crate::BackendConfig { name: "MissingCli".into(), kind: BackendKind::AgentCli, model: "copilot".into(), base_url: None, ssh_host: None, enabled: true },
+        None,
+    )
+    .unwrap();
+    hub.set_command("MissingCli", Some("definitely-missing-copilot-for-detach-test")).unwrap();
+    let mut detached_conv = hub.start_detached(Some("MissingCli"), false).unwrap();
+    detached_conv.send("Look inside something else");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if detached_conv.poll().iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let current = app.session().project.as_ref().map(|p| p.root.clone());
+    assert_ne!(current, Some(ws_a.investigation_dir()), "AiHub::start_detached must not keep ws_a attached");
+    assert!(
+        current.as_ref().is_some_and(|p| p.starts_with(cfg_dir.join("investigations"))),
+        "AiHub::start_detached created a fresh session investigation: {current:?}"
+    );
+
+    // 3. An explicit non-detached API chat (`detach_workspace_investigation: false`, as used by
+    //    `craft-anything-cli --project <B>/investigation.cany chat`) keeps B attached and writes
+    //    its journal entry into B.
+    let project_b = Project::open(&ws_b.investigation_dir()).or_else(|_| Project::create(&ws_b.investigation_dir(), "ProjectB", Purpose::default())).unwrap();
+    app.session().open_project(project_b).unwrap();
+    run_turn(&app, false, "Keep in project B");
+    assert_eq!(
+        app.session().project.as_ref().map(|p| p.root.clone()),
+        Some(ws_b.investigation_dir()),
+        "chat targeting project B keeps B's investigation attached"
+    );
+    assert!(journal_text(&ws_b.investigation_dir()).contains("Keep in project B"), "project B chat writes into B's journal");
 }

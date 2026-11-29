@@ -81,6 +81,10 @@ enum N {
     Extension {
         module: Box<N>,
         ty: Box<N>,
+        /// Optional `where` clause from a constrained generic signature popped by `E`.
+        constraints: Vec<String>,
+        /// Whether the generic parameters derived from the type are listed before `where`.
+        list_params: bool,
     },
     Bound {
         base: Box<N>,
@@ -106,6 +110,8 @@ enum N {
     },
     /// The type of `Self` in a class method that returns it. The type it was built from is not printed.
     DynamicSelf,
+    /// The constrained existential `Self` root of an associated-type path (`s`). Renders as `Self`.
+    ConstrainedExistentialSelf,
     /// A type with a word before it: `weak `, `@thick `, `@autoclosure `, `@convention(c) `.
     /// `wrapped` says whether an optional of it needs parentheses, `(weak A)?`.
     Attributed {
@@ -131,14 +137,24 @@ enum N {
         index: u64,
     },
     Builtin(String),
+    /// A pack element type `/* level: L */ each X`.
+    PackElement {
+        level: u64,
+        inner: Box<N>,
+    },
     EmptyList,
     FirstMarker,
+    /// Marker pushed by the `HP`/`Hp` conformance reference operator; denotes a
+    /// conformance reference without a retroactive module operand.
+    HpRef,
     Throws,
     Async,
     FnMarker(FnMarker),
     Requirement(String),
     Sig {
         reqs: Vec<String>,
+        /// Whether the generic parameter names (`A`, `B`, ...) are printed before `where`.
+        list_params: bool,
     },
     Generic {
         sig: Box<N>,
@@ -191,6 +207,7 @@ struct D<'a> {
     subs: Vec<N>,
     words: Vec<String>,
     max_param: Option<u64>,
+    constrained_sig: bool,
     /// Nodes we may still copy into or out of substitutions (guards against expansion).
     budget: usize,
 }
@@ -203,7 +220,7 @@ fn is_lower(c: u8) -> bool {
 
 impl<'a> D<'a> {
     fn new(s: &'a [u8]) -> Self {
-        D { s, pos: 0, stack: Vec::new(), subs: Vec::new(), words: Vec::new(), max_param: None, budget: 200_000 }
+        D { s, pos: 0, stack: Vec::new(), subs: Vec::new(), words: Vec::new(), max_param: None, constrained_sig: false, budget: 200_000 }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -283,6 +300,7 @@ impl<'a> D<'a> {
             | N::Operator(_)
             | N::EmptyList
             | N::FirstMarker
+            | N::HpRef
             | N::Throws
             | N::Async
             | N::FnMarker(_)
@@ -299,6 +317,14 @@ impl<'a> D<'a> {
             n @ (N::Module(_) | N::Nominal { .. } | N::Extension { .. } | N::Entity { .. } | N::Bound { .. }) => Ok(n),
             _ => Err("expected a context".into()),
         }
+    }
+
+    /// Is a context a class type, so that `fD` reads as `__deallocating_deinit`?
+    /// Value types, protocols, metatypes and (extension) non-class bases read `deinit`.
+    fn is_class_context(n: &N) -> bool {
+        // Swift 6.1 accepts only an immediate Class nominal context; extension-wrapped,
+        // bound/generic and nested-entity contexts render `deinit`.
+        matches!(n, N::Nominal { kind: 'C', .. })
     }
 
     fn pop_name(&mut self) -> R<String> {
@@ -661,6 +687,7 @@ impl<'a> D<'a> {
             N::Ident(_)
             | N::Private(_)
             | N::Operator(_)
+            | N::HpRef
             | N::FirstMarker
             | N::Throws
             | N::Async
@@ -814,7 +841,7 @@ impl<'a> D<'a> {
     fn shape_ok(&self, top_func: bool, need_name: bool) -> bool {
         let st = &self.stack;
         let at = |i: usize| i.checked_sub(1).and_then(|j| st.get(j));
-        let typeish = |n: Option<&N>| matches!(n, Some(n) if !matches!(n, N::Ident(_) | N::Private(_) | N::Operator(_) | N::FirstMarker | N::Throws | N::Async | N::FnMarker(_) | N::Requirement(_) | N::Sig { .. } | N::Module(_)));
+        let typeish = |n: Option<&N>| matches!(n, Some(n) if !matches!(n, N::Ident(_) | N::Private(_) | N::Operator(_) | N::FirstMarker | N::HpRef | N::Throws | N::Async | N::FnMarker(_) | N::Requirement(_) | N::Sig { .. } | N::Module(_)));
         let mut i = st.len();
         if matches!(at(i), Some(N::Sig { .. })) {
             i -= 1;
@@ -1023,7 +1050,7 @@ impl<'a> D<'a> {
     /// A whole type as the operand of a witness accessor. A module, a name, a member or another
     /// global (a metadata or witness symbol) before it is not one.
     fn witness_type(&mut self) -> R<N> {
-        if matches!(self.stack.last(), Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. })) {
+        if matches!(self.stack.last(), Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. } | N::OpaqueDecl(_))) {
             return Err("witness operand is not a type".into());
         }
         self.pop_type()
@@ -1075,6 +1102,20 @@ impl<'a> D<'a> {
     /// private name, then the `_` that ends it. Only the name is printed; the context is read and
     /// dropped, as `swift-demangle` prints it. A bare name, a type or module in place of the name,
     /// or any other context is rejected.
+    /// `Tb`: a type and the protocol it conforms to. `swift-demangle` prints "base conformance
+    /// descriptor for <type>: <protocol>". The type is a full type; the protocol is read with
+    /// `pop_protocol`, so a context plus a name with no `P` kind letter, or a standard
+    /// protocol such as `SH`, both work.
+    fn base_conformance_descriptor(&mut self) -> R<()> {
+        let proto = self.pop_protocol()?;
+        if !matches!(proto, N::Nominal { kind: 'P', .. }) {
+            return Err("base conformance descriptor protocol is not a protocol".into());
+        }
+        let ty = self.witness_type()?;
+        let text = format!("base conformance descriptor for {}: {}", render(&ty, 0), render(&proto, 0));
+        self.push(N::Global { prefix: text, inner: Box::new(N::EmptyList), suffix: String::new() })
+    }
+
     fn one_time_init(&mut self, what: &str) -> R<()> {
         if !matches!(self.pop()?, N::FirstMarker) {
             return Err("one-time initialization without a name marker".into());
@@ -1088,6 +1129,78 @@ impl<'a> D<'a> {
             _ => return Err("expected a context".into()),
         }
         self.push(N::Global { prefix: what.into(), inner: Box::new(name), suffix: String::new() })
+    }
+
+    /// `GENERIC-PARAM-INDEX`: `z` (depth 0, idx 0), a simple `INDEX` (depth 0, idx n + 1),
+    /// `d INDEX INDEX` (depth m + 1, idx n), or `s` (self). Returns `(depth, idx)`, where `idx` is
+    /// already scaled the way `N::Param` stores it.
+    fn generic_param_index(&mut self) -> R<(u64, u64)> {
+        if self.next_if(b'd') {
+            let depth = self.index()?.checked_add(1).ok_or("overflow")?;
+            let idx = self.index()?;
+            return Ok((depth, idx));
+        }
+        if self.next_if(b'z') {
+            return Ok((0, 0));
+        }
+        if self.next_if(b's') {
+            return Ok((0, 0));
+        }
+        let n = self.index()?;
+        Ok((0, n.checked_add(1).ok_or("overflow")?))
+    }
+
+    /// `Ts<n>`: a generic pre-specialization of an entity for a list of generic arguments that
+    /// precede this operator on the stack, separated by `FirstMarker`s. The trailing single digit is a
+    /// specialization id and is not printed.
+    fn generic_pre_specialization(&mut self) -> R<()> {
+        if self.stack.len() < 2 {
+            return Err("generic pre-specialization without arguments".into());
+        }
+        let mut args = Vec::new();
+        let mut saw_boundary = false;
+        while self.stack.len() > 1 {
+            let n = self.pop()?;
+            if matches!(n, N::FirstMarker) {
+                saw_boundary = true;
+                continue;
+            }
+            if matches!(
+                n,
+                N::Ident(_)
+                    | N::Private(_)
+                    | N::Operator(_)
+                    | N::EmptyList
+                    | N::Throws
+                    | N::Async
+                    | N::FnMarker(_)
+                    | N::Requirement(_)
+                    | N::Sig { .. }
+                    | N::Module(_)
+            ) {
+                return Err("expected a type argument".into());
+            }
+            args.push(n);
+        }
+        if !saw_boundary {
+            return Err("generic pre-specialization without a boundary".into());
+        }
+        if args.is_empty() {
+            return Err("generic pre-specialization without arguments".into());
+        }
+        args.reverse();
+        let entity = self.pop_type()?;
+        // A node's weight leaves out the text a `Global` carries in its prefix, so a repeated
+        // substitution copies an earlier pre-specialization for almost nothing. Charge the text
+        // each argument renders to before joining it, or every stage multiplies the output.
+        let mut texts = Vec::with_capacity(args.len());
+        for n in &args {
+            let text = render(n, 0);
+            self.budget = self.budget.checked_sub(text.len()).ok_or("symbol expands too much")?;
+            texts.push(text);
+        }
+        let prefix = format!("generic pre-specialization <{}> of", texts.join(", "));
+        self.push(N::Global { prefix, inner: Box::new(entity), suffix: String::new() })
     }
 
     /// `TL`: the protocol requirements base descriptor of a protocol, the descriptor the runtime
@@ -1244,6 +1357,22 @@ impl<'a> D<'a> {
         self.max_param = Some(self.max_param.map_or(idx, |m| m.max(idx)));
     }
 
+    /// Whether an associated type name is on top of the stack: an identifier, optionally with the
+    /// protocol that declares it above it.
+    fn assoc_name_on_top(&self) -> bool {
+        matches!(self.stack.as_slice(), [.., N::Ident(_)] | [.., N::Ident(_), N::Nominal { kind: 'P', .. }])
+    }
+
+    /// An associated type name, written `Swift.Sequence.Element` when its protocol qualifies it.
+    fn pop_assoc_name(&mut self) -> R<String> {
+        let proto = self.pop_if(|n| matches!(n, N::Nominal { kind: 'P', .. }));
+        let name = self.pop_name()?;
+        Ok(match proto {
+            Some(p) => format!("{}.{name}", path(&p, 0)),
+            None => name,
+        })
+    }
+
     /// The name of a declaration: an identifier, an operator, or a private name built by `LL`.
     fn pop_decl_name(&mut self) -> R<String> {
         match self.pop()? {
@@ -1259,7 +1388,7 @@ impl<'a> D<'a> {
         let discriminator = self.pop_name()?;
         let name = match self.pop()? {
             N::Ident(i) | N::Operator(i) => i,
-            _ => return Err("expected a name".into()),
+            _ => return Err("expected a name (priv)".into()),
         };
         self.push(N::Private(format!("({name} in {discriminator})")))
     }
@@ -1374,11 +1503,15 @@ impl<'a> D<'a> {
                 self.push(t)
             }
             b'E' => {
-                let _sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
+                let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
+                let (constraints, list_params) = match sig {
+                    Some(N::Sig { reqs, list_params }) => (reqs, list_params),
+                    _ => (Vec::new(), true),
+                };
                 let module = self.pop_context()?;
                 let ty = self.pop_type()?;
                 // Extensions take no substitution slot.
-                self.push(N::Extension { module: Box::new(module), ty: Box::new(ty) })
+                self.push(N::Extension { module: Box::new(module), ty: Box::new(ty), constraints, list_params })
             }
             b'F' => {
                 let ty = self.pop_entity_type(true)?;
@@ -1412,9 +1545,110 @@ impl<'a> D<'a> {
                 self.add_sub(&n)?;
                 self.push(n)
             }
+            b'H' => {
+                let k = self.next()?;
+                match k {
+                    b'C' => {
+                        // concrete-protocol-conformance: ..., then any-protocol-conformance-list,
+                        // then the protocol-conformance-ref, then the type, then `HC`.
+                        let mut nodes: Vec<N> = Vec::new();
+                        loop {
+                            if let Some(N::EmptyList) = self.stack.last() {
+                                let _ = self.stack.pop();
+                                break;
+                            }
+                            if matches!(self.stack.last(), Some(N::FirstMarker)) {
+                                let _ = self.stack.pop();
+                                let node = self.pop()?;
+                                if !matches!(node, N::Conformance { .. } | N::HpRef) {
+                                    return Err("expected a conformance".into());
+                                }
+                                nodes.push(node);
+                                break;
+                            }
+                            let node = self.pop()?;
+                            if !matches!(node, N::Conformance { .. } | N::HpRef) {
+                                return Err("expected a conformance".into());
+                            }
+                            nodes.push(node);
+                        }
+                        // The module comes first (on top) for a retroactive conformance.
+                        let module = match self.stack.last() {
+                            Some(N::HpRef) => {
+                                let _ = self.stack.pop();
+                                N::Module(String::new())
+                            }
+                            Some(N::Module(_) | N::Ident(_) | N::Extension { .. }) => self.pop()?,
+                            _ => return Err("expected a module or marker".into()),
+                        };
+                        // protocol-conformance-ref: a protocol, optionally already carrying its module
+                        // (retroactive), or a protocol followed by an `HP`/`Hp` operator which leaves
+                        // the protocol in place.
+                        let proto = self.pop()?;
+                        let proto_node = match proto {
+                            n @ N::Nominal { kind: 'P', .. } => n,
+                            N::Ident(name) | N::Private(name) | N::Operator(name) => {
+                                let ctx = self.pop_context()?;
+                                N::Nominal { kind: 'P', ctx: Box::new(ctx), name }
+                            }
+                            _ => return Err("expected a protocol".into()),
+                        };
+                        // The conforming type is any whole type beneath.
+                        let ty = self.pop_type()?;
+                        let conf = N::Conformance { ty: Box::new(ty), proto: Box::new(proto_node), module: Box::new(module) };
+                        self.push(conf)
+                    }
+                    b'P' | b'p' => self.push(N::HpRef),
+                    b'D' => {
+                        let i = self.index()?;
+                        let _ = i;
+                        Err("unsupported dependent conformance".into())
+                    }
+                    b'I' => {
+                        let i = self.index()?;
+                        let _ = i;
+                        Err("unsupported dependent conformance".into())
+                    }
+                    b'A' => {
+                        let i = self.index()?;
+                        let _ = i;
+                        Err("unsupported dependent conformance".into())
+                    }
+                    // An opaque-type conformance takes a dependent conformance, and a pack
+                    // conformance builds a node the renderer has no form for yet.
+                    b'O' => Err("unsupported dependent conformance".into()),
+                    b'X' => Err("unsupported pack conformance".into()),
+                    b'r' | b'n' | b'c' | b'F' => {
+                        // runtime-record metadata operators are not rendered yet
+                        Err("unsupported runtime record".into())
+                    }
+                    _ => Err(format!("unsupported operator 'H{}'", char::from(k))),
+                }
+            }
             b'K' => self.push(N::Throws),
             b'L' => match self.next()? {
                 b'L' => self.private_name(),
+                // Related declaration: `L` + a related discriminator [a-jA-J],
+                // as in `related decl 'e' for …`.
+                k if matches!(k, b'a'..=b'j' | b'A'..=b'J') => {
+                    let disc = char::from(k);
+                    let name = self.pop_decl_name()?;
+                    self.push(N::Ident(format!("related decl '{disc}' for {name}")))
+                }
+                // Anonymous file-discriminated declaration: `Ll`, as in `main.(in foo)`.
+                b'l' => {
+                    let name = self.pop_decl_name()?;
+                    self.push(N::Ident(format!("(in {name})")))
+                }
+                // Locally-discriminated declaration: `L` + an INDEX, as in
+                // `foo #1 … in …`.
+                k if k == b'_' || k.is_ascii_digit() => {
+                    self.pos -= 1; // back to the start of the INDEX
+                    let idx = self.index()?;
+                    let name = self.pop_decl_name()?;
+                    let n = idx.checked_add(1).ok_or("index overflow")?;
+                    self.push(N::Ident(format!("{name}\u{0}#{n}")))
+                }
                 k => Err(format!("unsupported operator 'L{}'", char::from(k))),
             },
             b'M' => {
@@ -1426,6 +1660,7 @@ impl<'a> D<'a> {
                     b'm' => "metaclass for",
                     b'f' => "full type metadata for",
                     b'p' => "protocol descriptor for",
+                    b'S' => "protocol self-conformance descriptor for",
                     b'o' => "class metadata base offset for",
                     b'l' => "type metadata singleton initialization cache for",
                     b'L' => "lazy cache variable for type metadata for",
@@ -1467,7 +1702,7 @@ impl<'a> D<'a> {
                 {
                     return Err("metadata cache of a marker".into());
                 }
-                if p.starts_with("protocol descriptor")
+                if (p.starts_with("protocol descriptor") || p.starts_with("protocol self-conformance descriptor"))
                     && let Some(N::Ident(_) | N::Private(_) | N::Operator(_)) = self.stack.last()
                 {
                     let name = self.pop_decl_name()?;
@@ -1476,7 +1711,9 @@ impl<'a> D<'a> {
                     return self.push(N::Global { prefix: p.into(), inner: Box::new(proto), suffix: String::new() });
                 }
                 if p.starts_with("protocol conformance") || kind == b'A' {
+                    let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
                     let conf = self.conformance()?;
+                    let prefix = if let Some(s) = sig.as_ref() { format!("{} {}", p, sig_text(s, self.max_param.unwrap_or(0))) } else { p.to_string() };
                     if kind == b'A'
                         && let N::Conformance { ty, module, .. } = &conf
                         && (!matches!(**module, N::Module(_))
@@ -1484,7 +1721,10 @@ impl<'a> D<'a> {
                     {
                         return Err("associated type descriptor of a non-type or outside a module".into());
                     }
-                    return self.push(N::Global { prefix: p.into(), inner: Box::new(conf), suffix: String::new() });
+                    return self.push(N::Global { prefix, inner: Box::new(conf), suffix: String::new() });
+                }
+                if p.starts_with("protocol self-conformance descriptor") && !matches!(self.stack.last(), Some(N::Nominal { kind: 'P', .. })) {
+                    return Err("protocol self-conformance descriptor of a non-protocol".into());
                 }
                 self.global(p)
             }
@@ -1546,17 +1786,224 @@ impl<'a> D<'a> {
                         _ => Err("opaque type without its declaration".into()),
                     }
                 }
+                b'Z' => {
+                    // `QZ`: an associated type path (one or more names) rooted at the first
+                    // generic parameter (`A`). Shortcut for `QYz`.
+                    self.note_param(0);
+                    let mut parts = Vec::new();
+                    let mut closed = false;
+                    while !closed {
+                        let mut node = self.pop()?;
+                        if matches!(node, N::FirstMarker) {
+                            closed = true;
+                            node = self.pop()?;
+                        }
+                        // A component may carry an optional protocol qualifier before its identifier.
+                        let name = if let N::Nominal { kind: 'P', .. } = &node {
+                            let proto = node;
+                            let ident = match self.pop()? {
+                                N::Ident(n) => n,
+                                _ => return Err("expected an associated type name".into()),
+                            };
+                            format!("{}.{}", path(&proto, 0), ident)
+                        } else {
+                            match node {
+                                N::Ident(n) => n,
+                                _ => return Err("expected an associated type name".into()),
+                            }
+                        };
+                        parts.push(name);
+                    }
+                    parts.reverse();
+                    if parts.is_empty() {
+                        return Err("empty associated type path".into());
+                    }
+                    let mut n = N::Param(0, 0);
+                    for name in parts {
+                        n = N::Member { base: Box::new(n), name };
+                    }
+                    self.add_sub(&n)?;
+                    self.push(n)
+                }
+                b'Y' => {
+                    // `QY`: an associated type path (one or more names) rooted at a generic
+                    // parameter numbered like `Qy`, possibly at a nested depth. `s` roots the
+                    // path at the constrained existential `Self` instead of parameter zero.
+                    let root = if self.pos < self.s.len() && self.s[self.pos] == b's' {
+                        self.pos += 1;
+                        self.note_param(0);
+                        N::ConstrainedExistentialSelf
+                    } else {
+                        let (depth, i) = self.generic_param_index()?;
+                        self.note_param(i);
+                        N::Param(depth, i)
+                    };
+                    let mut parts = Vec::new();
+                    let mut closed = false;
+                    while !closed {
+                        let mut node = self.pop()?;
+                        if matches!(node, N::FirstMarker) {
+                            closed = true;
+                            node = self.pop()?;
+                        }
+                        // A component may carry an optional protocol qualifier before its identifier.
+                        let name = if let N::Nominal { kind: 'P', .. } = &node {
+                            let proto = node;
+                            let ident = match self.pop()? {
+                                N::Ident(n) => n,
+                                _ => return Err("expected an associated type name".into()),
+                            };
+                            format!("{}.{}", path(&proto, 0), ident)
+                        } else {
+                            match node {
+                                N::Ident(n) => n,
+                                _ => return Err("expected an associated type name".into()),
+                            }
+                        };
+                        parts.push(name);
+                    }
+                    parts.reverse();
+                    if parts.is_empty() {
+                        return Err("empty associated type path".into());
+                    }
+                    let mut n = root;
+                    for name in parts {
+                        n = N::Member { base: Box::new(n), name };
+                    }
+                    self.add_sub(&n)?;
+                    self.push(n)
+                }
+                b'x' => {
+                    // `Qx`: an associated type named on a base type.
+                    // optional protocol qualifier above the identifier on the stack
+                    let (qual, name) = if matches!(self.stack.last(), Some(N::Nominal { kind: 'P', .. })) {
+                        let q = self.pop()?;
+                        let n = self.pop_name()?;
+                        (Some(q), n)
+                    } else {
+                        let n = self.pop_name()?;
+                        (None, n)
+                    };
+                    let base = self.witness_type()?;
+                    let full_name = match qual {
+                        Some(proto) => format!("{}.{}", path(&proto, 0), name),
+                        None => name,
+                    };
+                    let n = N::Member { base: Box::new(base), name: full_name };
+                    self.add_sub(&n)?;
+                    self.push(n)
+                }
+                b'X' => {
+                    // `QX`: an associated type path named on a base type.
+                    let mut parts = Vec::new();
+                    let mut closed = false;
+                    while !closed {
+                        let mut node = self.pop()?;
+                        if matches!(node, N::FirstMarker) {
+                            closed = true;
+                            node = self.pop()?;
+                        }
+                        // A component may carry an optional protocol qualifier before its identifier.
+                        let name = if let N::Nominal { kind: 'P', .. } = &node {
+                            let proto = node;
+                            let ident = match self.pop()? {
+                                N::Ident(n) => n,
+                                _ => return Err("expected an associated type name".into()),
+                            };
+                            format!("{}.{}", path(&proto, 0), ident)
+                        } else {
+                            match node {
+                                N::Ident(n) => n,
+                                _ => return Err("expected an associated type name".into()),
+                            }
+                        };
+                        parts.push(name);
+                    }
+                    parts.reverse();
+                    if parts.is_empty() {
+                        return Err("empty associated type path".into());
+                    }
+                    let base = self.witness_type()?;
+                    let mut n = base;
+                    for name in parts {
+                        n = N::Member { base: Box::new(n), name };
+                    }
+                    self.add_sub(&n)?;
+                    self.push(n)
+                }
+                b'a' => {
+                    // `Qa`: an associated type declaration reference.
+                    let name = self.pop_name()?;
+                    let base = self.pop_type()?;
+                    let n = N::Member { base: Box::new(base), name };
+                    self.add_sub(&n)?;
+                    self.push(n)
+                }
+                b'p' => {
+                    // Pack expansion type: `type type 'Qp'`. Pattern then count (postfix: count
+                    // was pushed last). The count is checked but not printed.
+                    let _count = self.pop_type()?;
+                    let pattern = self.pop_type()?;
+                    self.push(N::Attributed { text: "repeat ", inner: Box::new(pattern), wrapped: false })
+                }
+                b'P' => {
+                    // Pack type: `pack-element-list 'QP'`. Consume the whole list: an empty
+                    // list, or types collected until the first-element marker, then reversed.
+                    let mut elems = Vec::new();
+                    if self.pop_if(|n| matches!(n, N::EmptyList)).is_none() {
+                        loop {
+                            if elems.len() > 64 {
+                                return Err("too many pack elements".into());
+                            }
+                            let first = self.pop_if(|n| matches!(n, N::FirstMarker)).is_some();
+                            elems.push(self.pop_type()?);
+                            if first {
+                                break;
+                            }
+                        }
+                        elems.reverse();
+                    }
+                    let inner = elems.iter().map(|n| render(n, 0)).collect::<Vec<_>>().join(", ");
+                    if inner.len() + 7 > self.budget {
+                        return Err("symbol expands too much".into());
+                    }
+                    let n = N::Builtin(format!("Pack{{{inner}}}"));
+                    self.budget = self.budget.checked_sub(weight(&n, 0)).ok_or("symbol expands too much")?;
+                    self.push(n)
+                }
+                b'e' => {
+                    let level = self.index()?;
+                    let ty = self.pop_type()?;
+                    self.push(N::PackElement { level, inner: Box::new(ty) })
+                }
                 _ => Err("unsupported associated type".into()),
             },
             b'R' => {
-                let (param, idx) = match self.next()? {
-                    b'z' => ("A".to_string(), 0),
-                    b'_' => ("B".into(), 1),
+                let kind = self.next()?;
+                // `RS` is a same-type requirement whose left operand is
+                // supplied on the stack, not a following parameter marker.
+                if kind == b'S' {
+                    let left = self.pop_type()?;
+                    let right = self.pop_type()?;
+                    if matches!(left, N::Global { .. }) || matches!(right, N::Global { .. }) {
+                        return Err("expected a type".into());
+                    }
+                    let text = format!("{} == {}", render(&left, 0), render(&right, 0));
+                    return self.push(N::Requirement(text));
+                }
+                // A leading `s`/`t`/`T` turns `R` into a same-type
+                // requirement (`A == B` / `A.X == B`); the next byte is then
+                // the parameter marker, as for a conformance requirement.
+                let same_type = matches!(kind, b's' | b't' | b'T');
+                let param_marker = if same_type { self.next()? } else { kind };
+                let (param, depth, idx) = match param_marker {
+                    b'z' => ("A".to_string(), 0, 0),
+                    b'_' => ("B".into(), 0, 1),
                     b'd' => {
                         // Generic type parameter at depth > 0 (`qd…`), as in `Rd…`.
                         let depth = self.index()?.checked_add(1).ok_or("overflow")?;
                         let pidx = self.index()?;
-                        (param_name(depth, pidx), 0)
+                        (param_name(depth, pidx), depth, pidx)
                     }
                     d if d.is_ascii_digit() => {
                         self.pos -= 1;
@@ -1565,13 +2012,56 @@ impl<'a> D<'a> {
                             return Err("requirement index".into());
                         }
                         let i = n.checked_add(2).ok_or("overflow")?;
-                        (param_name(0, i), i)
+                        (param_name(0, i), 0, i)
                     }
                     _ => return Err("unsupported requirement kind".into()),
                 };
-                self.note_param(idx);
+                // Only a depth-0 parameter is one of the signature's own listed parameters.
+                self.note_param(if depth == 0 { idx } else { 0 });
+                let members = if same_type {
+                    let mut ms = Vec::new();
+                    match kind {
+                        b't' => {
+                            if !self.assoc_name_on_top() {
+                                return Err("associated type name for Rt".into());
+                            }
+                            ms.push(self.pop_assoc_name()?);
+                        }
+                        b'T' => {
+                            while self.assoc_name_on_top() || matches!(self.stack.last(), Some(N::FirstMarker)) {
+                                if matches!(self.stack.last(), Some(N::FirstMarker)) {
+                                    let _ = self.stack.pop();
+                                    if !self.assoc_name_on_top() {
+                                        return Err("associated type name for RT".into());
+                                    }
+                                }
+                                ms.push(self.pop_assoc_name()?);
+                            }
+                        }
+                        _ => {}
+                    }
+                    ms.reverse();
+                    if matches!(kind, b't' | b'T') && !ms.is_empty() {
+                        let mut left = N::Param(depth, idx);
+                        for m in &ms {
+                            left = N::Member { base: Box::new(left), name: m.clone() };
+                        }
+                        self.add_sub(&left)?;
+                    }
+                    ms
+                } else {
+                    Vec::new()
+                };
                 let proto = self.pop_type()?;
-                let text = format!("{param}: {}", render(&proto, 0));
+                let text = if same_type {
+                    if members.is_empty() {
+                        format!("{param} == {}", render(&proto, 0))
+                    } else {
+                        format!("{param}.{} == {}", members.join("."), render(&proto, 0))
+                    }
+                } else {
+                    format!("{param}: {}", render(&proto, 0))
+                };
                 self.push(N::Requirement(text))
             }
             b'S' => self.standard(),
@@ -1583,6 +2073,7 @@ impl<'a> D<'a> {
                     b'O' => "@nonobjc",
                     b'q' => "method descriptor for",
                     b'j' => "dispatch thunk of",
+                    b'S' => "protocol self-conformance witness for",
                     b'E' => {
                         if !matches!(self.stack.last(), Some(N::Entity { .. } | N::Global { .. })) {
                             return Err("distributed thunk of a non-function".into());
@@ -1599,6 +2090,7 @@ impl<'a> D<'a> {
                     b'd' => "direct method reference to",
                     b'A' => "partial apply forwarder for",
                     b'm' => "merged",
+                    b'b' => return self.base_conformance_descriptor(),
                     b'W' => {
                         let entity = self.pop()?;
                         let conf = self.conformance()?;
@@ -1624,6 +2116,13 @@ impl<'a> D<'a> {
                     b'l' => return self.associated_type_descriptor(),
                     b'n' => return self.associated_conformance_descriptor(),
                     b'v' => return self.outlined_variable(),
+                    b's' => {
+                        let c = self.next()?;
+                        if !c.is_ascii_digit() {
+                            return Err("specialization id".into());
+                        }
+                        return self.generic_pre_specialization();
+                    }
                     b'L' => return self.protocol_requirements_base_descriptor(),
                     b'g' => return self.generic_specialization(),
                     b'x' => "dynamically replaceable key for",
@@ -1631,6 +2130,27 @@ impl<'a> D<'a> {
                     b'I' => "dynamically replaceable thunk for",
                     _ => return Err("unsupported thunk or specialization".into()),
                 };
+                if k == b'S'
+                    && matches!(
+                        self.stack.last(),
+                        Some(
+                            N::EmptyList
+                                | N::FirstMarker
+                                | N::Throws
+                                | N::Async
+                                | N::FnMarker(_)
+                                | N::Requirement(_)
+                                | N::Sig { .. }
+                                | N::Ident(_)
+                                | N::Private(_)
+                                | N::Operator(_)
+                                | N::Module(_)
+                                | N::Global { .. }
+                        )
+                    )
+                {
+                    return Err("protocol self-conformance witness of a non-entity".into());
+                }
                 if matches!(k, b'x' | b'X' | b'I') {
                     if matches!(self.stack.last(), Some(N::FirstMarker)) {
                         return Err("dynamically replaceable operand is a parser marker".into());
@@ -1646,6 +2166,26 @@ impl<'a> D<'a> {
                 match k {
                     b'Z' => self.one_time_init("one-time initialization function for"),
                     b'z' => self.one_time_init("one-time initialization token for"),
+                    b'S' => {
+                        if let Some(N::Ident(_) | N::Private(_) | N::Operator(_)) = self.stack.last() {
+                            let name = self.pop_decl_name()?;
+                            let ctx = self.pop_context()?;
+                            let proto = N::Nominal { kind: 'P', ctx: Box::new(ctx), name };
+                            return self.push(N::Global {
+                                prefix: "protocol self-conformance witness table for".into(),
+                                inner: Box::new(proto),
+                                suffix: String::new(),
+                            });
+                        }
+                        if matches!(self.stack.last(), Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. })) {
+                            return Err("witness operand is not a type".into());
+                        }
+                        let ty = self.pop_type()?;
+                        if !matches!(ty, N::Nominal { kind: 'P', .. }) {
+                            return Err("protocol self-conformance witness table for a non-protocol".into());
+                        }
+                        self.push(N::Global { prefix: "protocol self-conformance witness table for".into(), inner: Box::new(ty), suffix: String::new() })
+                    }
                     b'P' | b'p' | b'a' | b'G' => {
                         let conf = self.conformance()?;
                         let p = match k {
@@ -1742,7 +2282,7 @@ impl<'a> D<'a> {
             }
             b'f' => {
                 let k = self.next()?;
-                let kind = match k {
+                let mut kind = match k {
                     b'C' => EKind::AllocInit,
                     b'c' => EKind::Init,
                     b'D' => EKind::DeallocDeinit,
@@ -1807,6 +2347,9 @@ impl<'a> D<'a> {
                             },
                             _ => self.pop_context()?,
                         };
+                        if matches!(kind, EKind::DeallocDeinit) && !Self::is_class_context(&ctx) {
+                            kind = EKind::Deinit;
+                        }
                         self.push(N::Entity { kind, ctx: Box::new(ctx), name: None, labels: Vec::new(), ty: None, accessor: None, is_static: false })
                     }
                 }
@@ -1824,8 +2367,10 @@ impl<'a> D<'a> {
                     reqs.push(r);
                 }
                 reqs.reverse();
+                let list_params = !self.constrained_sig;
+                self.constrained_sig = false;
                 self.note_param(0);
-                self.push(N::Sig { reqs })
+                self.push(N::Sig { reqs, list_params })
             }
             b'm' => {
                 let t = self.pop_type()?;
@@ -1856,6 +2401,20 @@ impl<'a> D<'a> {
                     self.note_param(i);
                     self.push(N::Param(0, i))
                 }
+            }
+            b'r' => {
+                if !matches!(self.stack.last(), Some(N::Requirement(_))) {
+                    return Err("constrained extension without a requirement".into());
+                }
+                if self.constrained_sig {
+                    return Err("duplicate constrained signature operator".into());
+                }
+                // Only the `rl` form, with no parameter counts between, is supported.
+                if self.peek() != Some(b'l') {
+                    return Err("constrained signature without its terminator".into());
+                }
+                self.constrained_sig = true;
+                Ok(())
             }
             b's' => self.push(N::Module("Swift".into())),
             b't' => {
@@ -1890,6 +2449,7 @@ impl<'a> D<'a> {
             }
             b'v' => {
                 let ty = self.pop_type()?;
+                let _labels = self.pop_if(|n| matches!(n, N::EmptyList));
                 let name = self.pop_decl_name()?;
                 let ctx = self.pop_context()?;
                 let accessor = self.accessor()?;
@@ -1909,6 +2469,16 @@ impl<'a> D<'a> {
                 self.push(N::Param(0, 0))
             }
             b'y' => self.push(N::EmptyList),
+            b'g' => {
+                let i = self.index()?;
+                if i >= 1 << 31 {
+                    return Err("retroactive index too large".into());
+                }
+                if !matches!(self.stack.last(), Some(N::Conformance { .. })) {
+                    return Err("expected a conformance".into());
+                }
+                Ok(())
+            }
             b'h' => {
                 let t = self.pop_type()?;
                 if matches!(t, N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. }) {
@@ -1931,7 +2501,7 @@ fn type_arg_allowed(n: &N) -> bool {
     match n {
         N::Global { .. } | N::Entity { .. } | N::Conformance { .. } => false,
         N::Nominal { ctx, .. } => type_arg_allowed(ctx),
-        N::Extension { module, ty } => type_arg_allowed(module) && type_arg_allowed(ty),
+        N::Extension { module, ty, .. } => type_arg_allowed(module) && type_arg_allowed(ty),
         N::Bound { base, args } => type_arg_allowed(base) && args.iter().all(type_arg_allowed),
         N::Tuple(elems) => elems.iter().all(|(_, x)| type_arg_allowed(x)),
         N::Func { params, result, attrs } => {
@@ -1963,7 +2533,9 @@ fn weight(n: &N, depth: usize) -> usize {
     let d = depth + 1;
     let kids: usize = match n {
         N::Nominal { ctx, .. } => weight(ctx, d),
-        N::Extension { module, ty } => weight(module, d).saturating_add(weight(ty, d)),
+        N::Extension { module, ty, constraints, .. } => {
+            constraints.iter().fold(weight(module, d).saturating_add(weight(ty, d)), |a, c| a.saturating_add(c.len()))
+        }
         N::Bound { base, args } => args.iter().fold(weight(base, d), |a, x| a.saturating_add(weight(x, d))),
         N::Tuple(t) => t.iter().fold(0usize, |a, (_, x)| a.saturating_add(weight(x, d))),
         N::Func { params, result, attrs } => {
@@ -1974,13 +2546,16 @@ fn weight(n: &N, depth: usize) -> usize {
         N::Metatype(x) | N::ExistentialMetatype(x) | N::ReprMetatype(x) | N::Inout(x) | N::Variadic(x) | N::OpaqueDecl(x) => weight(x, d),
         N::OpaqueRef { decl, .. } => weight(decl, d),
         N::Attributed { inner, .. } => weight(inner, d),
+        N::PackElement { inner, .. } => weight(inner, d).saturating_add(1),
         N::ClassBound { class, protos } => protos.iter().fold(weight(class, d), |a, x| a.saturating_add(weight(x, d))),
-        N::Member { base, .. } => weight(base, d),
+        // A qualified name carries rendered protocol text, which substitutions copy.
+        N::Member { base, name } => weight(base, d).saturating_add(name.len()),
         N::Existential(v) => v.iter().fold(0usize, |a, x| a.saturating_add(weight(x, d))),
         N::Generic { sig, ty } => weight(sig, d).saturating_add(weight(ty, d)),
         N::Entity { ctx, ty, .. } => weight(ctx, d).saturating_add(ty.as_ref().map_or(0, |t| weight(t, d))),
         N::Conformance { ty, proto, module } => weight(ty, d).saturating_add(weight(proto, d)).saturating_add(weight(module, d)),
-        N::Global { inner, .. } => weight(inner, d),
+        N::Global { inner, prefix, suffix } => weight(inner, d).saturating_add(prefix.len()).saturating_add(suffix.len()),
+        N::Builtin(t) => t.len(),
         _ => 0,
     };
     kids.saturating_add(1)
@@ -2019,12 +2594,56 @@ fn path(n: &N, depth: usize) -> String {
     }
     match n {
         N::Module(m) | N::Ident(m) => m.clone(),
-        N::Nominal { ctx, name, .. } => format!("{}.{name}", path(ctx, depth + 1)),
+        N::Nominal { ctx, name, .. } => {
+            if name.contains('\u{0}') {
+                format!("{} in {}", name.replace('\u{0}', " "), path(ctx, depth + 1))
+            } else if let Some((Some(inner), local)) = split_local(n, depth) {
+                format!("{inner} in {local}")
+            } else {
+                format!("{}.{name}", path(ctx, depth + 1))
+            }
+        }
         // An extension is printed with its declaring module in parentheses before the extended
         // type, as in `(extension in Foundation):Swift.String.Encoding`.
-        N::Extension { module, ty } => format!("(extension in {}):{}", path(module, depth + 1), path(ty, depth + 1)),
+        N::Extension { module, ty, constraints, list_params } => {
+            let base = format!("(extension in {}):{}", path(module, depth + 1), path(ty, depth + 1));
+            if constraints.is_empty() {
+                base
+            } else if *list_params {
+                let mp = max_param(ty, depth + 1);
+                let params: Vec<String> = (0..=mp.min(1023)).map(|i| param_name(0, i)).collect();
+                // Compact rare empties (should not happen for normal extension constraints).
+                if params.is_empty() {
+                    format!("{base}< where {}>", constraints.join(", "))
+                } else {
+                    format!("{base}<{} where {}>", params.join(", "), constraints.join(", "))
+                }
+            } else {
+                format!("{base}< where {}>", constraints.join(", "))
+            }
+        }
         other => render(other, depth + 1),
     }
+}
+
+/// Splits a context that lies inside a local declaration into the part written before ` in ` and
+/// the local declaration written after it, as in `T.U in S #1 in main.outer() -> ()`. The local
+/// declaration itself has nothing before it. `None` when no local declaration is in the chain.
+fn split_local(n: &N, depth: usize) -> Option<(Option<String>, String)> {
+    if depth > MAX_RENDER_DEPTH {
+        return None;
+    }
+    let local = match n {
+        N::Nominal { name, .. } | N::Ident(name) | N::Private(name) | N::Operator(name) => name.contains('\u{0}'),
+        N::Entity { name, .. } => name.as_deref().unwrap_or_default().contains('\u{0}'),
+        _ => false,
+    };
+    if local {
+        return Some((None, path(n, depth + 1)));
+    }
+    let N::Nominal { ctx, name, .. } = n else { return None };
+    let (inner, local) = split_local(ctx, depth + 1)?;
+    Some((Some(inner.map_or_else(|| name.clone(), |i| format!("{i}.{name}"))), local))
 }
 
 /// The argument list of a function type, with `labels`, an entity's argument labels, one per
@@ -2052,9 +2671,15 @@ fn params_text(p: &N, labels: &[Option<String>], depth: usize) -> String {
 }
 
 fn sig_text(sig: &N, max_param: u64) -> String {
-    let N::Sig { reqs } = sig else { return String::new() };
-    let params: Vec<String> = (0..=max_param.min(1023)).map(|i| param_name(0, i)).collect();
-    if reqs.is_empty() { format!("<{}>", params.join(", ")) } else { format!("<{} where {}>", params.join(", "), reqs.join(", ")) }
+    let N::Sig { reqs, list_params } = sig else { return String::new() };
+    let params: Vec<String> = if *list_params { (0..=max_param.min(1023)).map(|i| param_name(0, i)).collect() } else { Vec::new() };
+    if reqs.is_empty() {
+        if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) }
+    } else if params.is_empty() {
+        format!("< where {}>", reqs.join(", "))
+    } else {
+        format!("<{} where {}>", params.join(", "), reqs.join(", "))
+    }
 }
 
 fn max_param(n: &N, depth: usize) -> u64 {
@@ -2146,8 +2771,13 @@ fn render(n: &N, depth: usize) -> String {
     let d = depth + 1;
     match n {
         N::Ident(s) | N::Private(s) | N::Operator(s) | N::Module(s) | N::Builtin(s) => s.clone(),
+        N::PackElement { level, inner } => format!("/* level: {} */ each {}", level, render(inner, d)),
         N::Nominal { .. } | N::Extension { .. } => path(n, d),
         N::Bound { base, args } => {
+            let mut args: Vec<N> = args.clone();
+            while matches!(args.last(), Some(N::Conformance { .. })) {
+                args.pop();
+            }
             let b = path(base, d);
             match (b.as_str(), args.as_slice()) {
                 ("Swift.Array", [t]) => format!("[{}]", render(t, d)),
@@ -2177,6 +2807,7 @@ fn render(n: &N, depth: usize) -> String {
             format!("{} & {}", render(class, d), rest.join(" & "))
         }
         N::DynamicSelf => "Self".into(),
+        N::ConstrainedExistentialSelf => "Self".into(),
         N::Attributed { text, inner, .. } => format!("{text}{}", render(inner, d)),
         N::Existential(ps) => {
             if ps.is_empty() {
@@ -2192,7 +2823,7 @@ fn render(n: &N, depth: usize) -> String {
         N::Opaque => "some".into(),
         N::OpaqueDecl(decl) => format!("<<opaque return type of {}>>", render(decl, d)),
         N::OpaqueRef { decl, index } => format!("<<opaque return type of {}>>.{index}", render(decl, d)),
-        N::EmptyList | N::FirstMarker | N::Throws | N::Async | N::FnMarker(_) => String::new(),
+        N::EmptyList | N::FirstMarker | N::HpRef | N::Throws | N::Async | N::FnMarker(_) => String::new(),
         N::Requirement(r) => r.clone(),
         N::Sig { .. } => sig_text(n, 0),
         N::Conformance { ty, proto, module } => format!("{} : {} in {}", render(ty, d), path(proto, d), path(module, d)),
@@ -2203,31 +2834,55 @@ fn render(n: &N, depth: usize) -> String {
             s
         }
         N::Entity { kind, ctx, name, labels, ty, accessor, is_static } => {
-            let c = path(ctx, d);
+            let raw_name = name.clone().unwrap_or_default();
+            // Locally-discriminated declarations (`L…`) mangle with a hidden
+            // marker inserted by the decoder: the name carries one or more `\0`
+            // followed by `#N`. Render them as `prefix name #N … in containing`,
+            // where the containing (type or module) moves after `in `. Repeated
+            // discriminators (`L_` operands) are all decoded, so no NUL leaks.
+            // Kinds that write their context after `of` or `in` keep it whole there.
+            let ctx_follows = matches!(
+                kind,
+                EKind::Closure(..) | EKind::DefaultArg(_) | EKind::VarInit | EKind::PropertyWrapperBackingInitializer | EKind::PropertyWrapperInitFromProjected
+            );
+            let discriminated = raw_name.contains('\u{0}');
+            // Each branch renders the context once. Rendering it a second time at every level
+            // doubles the work for each local declaration nested in another.
+            let (name_str, c, local_containing) = if discriminated {
+                (raw_name.replace('\u{0}', " "), String::new(), Some(path(ctx, d)))
+            } else if ctx_follows {
+                (raw_name, path(ctx, d), None)
+            } else if let Some((inner, local)) = split_local(ctx, d) {
+                (raw_name, inner.unwrap_or_default(), Some(local))
+            } else {
+                (raw_name, path(ctx, d), None)
+            };
+            let sep = if c.is_empty() { "" } else { "." };
+            let sp = if discriminated { " " } else { "" };
             let st = if *is_static { "static " } else { "" };
             let ty_text = |t: &Option<Box<N>>| t.as_ref().map(|t| func_text(t, labels, d)).unwrap_or_default();
             let body = match kind {
-                EKind::Func => format!("{c}.{}{}", name.clone().unwrap_or_default(), ty_text(ty)),
+                EKind::Func => format!("{c}{sep}{}{}{}", name_str, sp, ty_text(ty)),
                 // The allocating name is kept for a class's own initialisers only. In a struct, an
                 // enum, a protocol or any extension, even of a class, it reads `init`.
-                EKind::AllocInit if matches!(ctx.as_ref(), N::Nominal { kind: 'C', .. }) => format!("{c}.__allocating_init{}", ty_text(ty)),
-                EKind::AllocInit | EKind::Init => format!("{c}.init{}", ty_text(ty)),
-                EKind::Deinit => format!("{c}.deinit"),
-                EKind::DeallocDeinit => format!("{c}.__deallocating_deinit"),
-                EKind::IvarDestroyer => format!("{c}.__ivar_destroyer"),
-                EKind::IvarInitializer => format!("{c}.__ivar_initializer"),
+                EKind::AllocInit if matches!(ctx.as_ref(), N::Nominal { kind: 'C', .. }) => format!("{c}{sep}__allocating_init{}{}", sp, ty_text(ty)),
+                EKind::AllocInit | EKind::Init => format!("{c}{sep}init{}{}", sp, ty_text(ty)),
+                EKind::Deinit => format!("{c}{sep}deinit"),
+                EKind::DeallocDeinit => format!("{c}{sep}__deallocating_deinit"),
+                EKind::IvarDestroyer => format!("{c}{sep}__ivar_destroyer"),
+                EKind::IvarInitializer => format!("{c}{sep}__ivar_initializer"),
                 EKind::PropertyWrapperBackingInitializer => format!("property wrapper backing initializer of {c}"),
                 EKind::PropertyWrapperInitFromProjected => format!("property wrapper init from projected value of {c}"),
                 EKind::Var => {
                     let acc = accessor.filter(|a| !a.is_empty()).map(|a| format!(".{a}")).unwrap_or_default();
-                    format!("{c}.{}{acc} : {}", name.clone().unwrap_or_default(), ty.as_ref().map(|t| render(t, d)).unwrap_or_default())
+                    format!("{c}{sep}{}{acc} : {}", name_str, ty.as_ref().map(|t| render(t, d)).unwrap_or_default())
                 }
                 // With an accessor the accessor comes right after `subscript` and the type follows
                 // a colon, as for a variable: `X.subscript.getter : (Swift.Int) -> A`. Without one
                 // (a property descriptor) the type is written straight after: `X.subscript(Swift.Int) -> A`.
                 EKind::Subscript => match accessor.filter(|a| !a.is_empty()) {
-                    Some(a) => format!("{c}.subscript.{a} : {}", ty_text(ty)),
-                    None => format!("{c}.subscript{}", ty_text(ty)),
+                    Some(a) => format!("{c}{sep}subscript.{a} : {}", ty_text(ty)),
+                    None => format!("{c}{sep}subscript{}", ty_text(ty)),
                 },
                 EKind::Closure(i, explicit) => {
                     format!(
@@ -2240,7 +2895,11 @@ fn render(n: &N, depth: usize) -> String {
                 EKind::DefaultArg(i) => format!("default argument {i} of {c}"),
                 EKind::VarInit => format!("variable initialization expression of {c}"),
             };
-            format!("{st}{body}")
+            let out = format!("{st}{body}");
+            match local_containing {
+                Some(cont) => format!("{out} in {cont}"),
+                None => out,
+            }
         }
     }
 }
