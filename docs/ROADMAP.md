@@ -4118,6 +4118,9 @@ Owner: open · Status: in progress
 - [x] A Swift mangling ending `Ts<n>` decodes as `generic pre-specialization <...> of ...` instead of `unsupported thunk or specialization`, collecting the generic arguments from the stack (for example `_$sSa12_endMutationyyFyXl_Ts5`).
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-pre-spec
 
+
+- [x] Swift parameter pack and value pack types decode: `Qp` becomes `repeat …`, a pack-element list becomes `Pack{…}` (including `Pack{}`), and pack element types pass through. Before, all of these were rejected as “unsupported associated type”.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-packs
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.
