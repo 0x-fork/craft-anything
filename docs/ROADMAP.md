@@ -1908,6 +1908,12 @@ Gaps found while using the app for real projects.
       its original read failed. Bound saved-feed reads and show where the unchanged original
       was kept. First part split from PR #2183; background display reads remain a follow-up
       — claimed: Afloat16, branch bugfix/r2.9-damaged-feed-preservation-20261128
+- [x] Save a reply before publishing it, bind saved words to an exact delivery receipt, and
+      keep failed delivery visibly pending. Coordinate competing submissions and waiter
+      cancellation through the request file's OS lock; serialize receipt-bound feed saves.
+      Read receipt projections and send answers on UI workers. Second part split from PR
+      #2183; project create/copy/delete coordination remains the separate third part
+      — claimed: Afloat16, branch bugfix/r2.9-inbox-delivery-receipts-20261129
 - [x] The headless app the UI tests use builds its engine with `Session::new` (`ui-egui`'s
       `demo::engine`), not the isolated test session, so a UI test that reaches a tool which
       saves, or looks for an installed program, touches the real config folder and finds what
