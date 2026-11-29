@@ -363,35 +363,40 @@ pub fn java_home(launcher: Option<&Path>, java_home: Option<&Path>, store: &Path
     java_home.filter(|p| p.is_dir()).map(Path::to_path_buf).or_else(|| managed_java(store, floor))
 }
 
-/// The managed Java with the highest major version that is at least `min`: the guided install
+/// The managed Java with the highest version that is at least `min`: the guided install
 /// unpacks one, and an older one beside it (left by an earlier Ghidra) must never be picked
-/// over it — 12.2 on Java 21 fails hours after it starts, or before it does.
+/// over it — 12.2 on Java 21 fails hours after it starts, or before it does. Two on the same
+/// major compare by the version in their `release` files, not by their folder names (macOS
+/// keeps the home under `Contents/Home`, which names no version), so the newer patch wins.
 fn managed_java(store: &Path, min: u32) -> Option<PathBuf> {
     let jdk = store.join(JAVA_FOLDER);
-    let mut homes: Vec<(u32, PathBuf)> =
-        std::fs::read_dir(&jdk).ok()?.flatten().map(|e| e.path()).filter_map(|d| java::home_in(&d)).filter_map(|h| java::major(&h).map(|m| (m, h))).collect();
-    homes.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| {
-            version_parse(&a.1.file_name().unwrap_or_default().to_string_lossy()).cmp(&version_parse(&b.1.file_name().unwrap_or_default().to_string_lossy()))
-        })
-    });
-    homes.into_iter().find(|(m, _)| *m >= min).map(|(_, h)| h)
+    let mut homes: Vec<(u32, Option<Version>, PathBuf)> = std::fs::read_dir(&jdk)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter_map(|d| java::home_in(&d))
+        .filter_map(|h| java::major(&h).map(|m| (m, java::version(&h), h)))
+        .collect();
+    homes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    homes.into_iter().find(|(m, _, _)| *m >= min).map(|(_, _, h)| h)
 }
 
 /// Download, check and unpack Java (unless one new enough is already managed) and Ghidra (unless
-/// one this new or newer is already managed or outside the store), then point Ghidra at that
-/// Java. `explicit_java` is the Java folder set for Ghidra in Settings: an outside copy that would
-/// run on a too-old Java isn't reused, because only a store install can be pointed at the Java the
-/// setup brings. `progress` gets (what, bytes so far, total); a step with no bytes (0, `None`) is
-/// setting up. Returns the headless launcher. Only ever writes inside `store`.
-pub fn install(store: &Path, explicit_java: Option<&Path>, cancel: Option<Cancel>, progress: &dyn Fn(&str, u64, Option<u64>)) -> Result<PathBuf, ToolError> {
-    // Ghidra this new or newer is already on this computer, outside our store (PATH, a system
-    // package, Homebrew, an unzipped copy in Downloads…): use it rather than download the same
-    // release again (#740). An older copy is not reused (the person asked for this release), and
-    // neither is one whose Java is known to be too old or missing: writing a Java override into
-    // another program's folder isn't ours to do, so the store copy is set up instead.
+/// the folder set in Settings or a copy outside the store already holds this release), then point
+/// Ghidra at that Java. `install_dir` is the Ghidra folder set in Settings and `explicit_java` the
+/// Java folder set for it there: an outside copy that would run on a too-old Java isn't reused,
+/// because only a store install can be pointed at the Java the setup brings. `progress` gets
+/// (what, bytes so far, total); a step with no bytes (0, `None`) is setting up. Returns the
+/// headless launcher. Only ever writes inside `store`.
+pub fn install(
+    store: &Path,
+    install_dir: Option<&Path>,
+    explicit_java: Option<&Path>,
+    cancel: Option<Cancel>,
+    progress: &dyn Fn(&str, u64, Option<u64>),
+) -> Result<PathBuf, ToolError> {
     let inherited = std::env::var_os("JAVA_HOME").map(PathBuf::from);
-    if let Some(found) = locate_install(None, store).filter(|i| reusable_outside(i, store, explicit_java, inherited.as_deref())) {
+    if let Some(found) = install_to_reuse(install_dir, store, explicit_java, inherited.as_deref(), true) {
         return Ok(found.launcher);
     }
     let (Some(_), Some(_)) = (pin(ID), pin("java")) else {
@@ -404,6 +409,27 @@ pub fn install(store: &Path, explicit_java: Option<&Path>, cancel: Option<Cancel
         point_at_java(&support.join("launch.properties"), &java)?;
     }
     Ok(exe)
+}
+
+/// An install already on this computer that "Get Ghidra" uses as it is rather than download the
+/// same release again (#740): the folder set in Settings first — a person who pointed at a copy
+/// that already holds this release keeps it, and the setting that selects it — then anything
+/// outside the store (PATH, a system package, Homebrew, an unzipped copy in Downloads…). An older
+/// copy is not reused (the person asked for this release), and neither is one whose Java is known
+/// to be too old or missing: writing a Java override into another program's folder isn't ours to
+/// do, so the store copy is set up instead. An older copy in the Settings folder doesn't end the
+/// search: the release asked for may be elsewhere. `look_around = false` keeps to the settings and
+/// the store, as a test session does.
+fn install_to_reuse(
+    install_dir: Option<&Path>,
+    store: &Path,
+    explicit_java: Option<&Path>,
+    inherited: Option<&Path>,
+    look_around: bool,
+) -> Option<GhidraInstall> {
+    let reusable = |found: Option<GhidraInstall>| found.filter(|i| reusable_outside(i, store, explicit_java, inherited));
+    reusable(install_dir.and_then(|dir| locate_install_limited(Some(dir), store, look_around)))
+        .or_else(|| reusable(locate_install_limited(None, store, look_around)))
 }
 
 /// Whether an install outside our store can be used as it is: a folder that names this release or
@@ -1091,6 +1117,20 @@ mod tests {
         let _ = twenty_five;
     }
 
+    /// Two managed JDKs on the same major compare by the version in their `release` files, not
+    /// by their folder names (macOS keeps the home under `Contents/Home`, which names no
+    /// version): the newer patch wins (#2526).
+    #[test]
+    fn the_newest_patch_of_a_major_is_picked() {
+        let store = tempfile::tempdir().unwrap();
+        let older = jdk(&store.path().join("jdk").join("jdk-25.0.1+1"), "25.0.1");
+        assert_eq!(managed_java(store.path(), 25), Some(older));
+        let newer = jdk(&store.path().join("jdk").join("jdk-25.0.5.1+2"), "25.0.5");
+        assert_eq!(managed_java(store.path(), 25), Some(newer), "the newer patch of Java 25 wins");
+        let mac = jdk(&store.path().join("jdk").join("jdk-25.0.9").join("Contents").join("Home"), "25.0.9");
+        assert_eq!(managed_java(store.path(), 25), Some(mac), "a home under Contents/Home names no version");
+    }
+
     /// A kept 12.1.4 falls back to the managed Java it needs, not the one 12.2 wants: with only a
     /// managed Java 21 in the store, that is the Java handed to it, and the status says so.
     #[test]
@@ -1296,6 +1336,33 @@ mod tests {
         // it: resolved for this candidate, not for whichever Ghidra Settings selects.
         jdk(&store.join(JAVA_FOLDER).join("jdk-25.0.5.1+2"), "25.0.1");
         assert!(reusable_outside(&outside, &store, None, None), "the managed Java it needs is enough");
+    }
+
+    /// The folder set in Settings is the first place "Get Ghidra" looks: a copy there that
+    /// already holds this release and can run is used as it is, so the person's choice and the
+    /// setting that selects it stay (#2524). One on a too-old Java, or an older release, isn't:
+    /// the store copy is set up instead.
+    #[test]
+    fn the_settings_folder_is_the_first_install_the_setup_reuses() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("store");
+        let good = jdk(&d.path().join("jdk-25"), "25.0");
+        let old = jdk(&d.path().join("jdk-21"), "21.0");
+        let mine = d.path().join("mine");
+        let current = ghidra_folder(&mine.join("ghidra_12.2_PUBLIC"));
+        let launcher = |found: Option<GhidraInstall>| found.map(|i| i.launcher);
+        assert_eq!(launcher(install_to_reuse(Some(&mine), &store, Some(&good), None, false)), Some(current.clone()));
+        assert_eq!(launcher(install_to_reuse(Some(&mine), &store, Some(&old), None, false)), None, "a too-old Java is not ours to change outside the store");
+        // Nothing set for its Java: a managed JDK new enough for it is enough, as for any outside copy.
+        jdk(&store.join(JAVA_FOLDER).join("jdk-25.0.5.1+2"), "25.0.1");
+        assert_eq!(launcher(install_to_reuse(Some(&mine), &store, None, None, false)), Some(current.clone()));
+        let legacy = d.path().join("legacy");
+        ghidra_folder(&legacy.join("ghidra_12.1.4_PUBLIC"));
+        assert_eq!(launcher(install_to_reuse(Some(&legacy), &store, Some(&good), None, false)), None, "an older release is not what the person asked for");
+        // End to end nothing is downloaded: the setting's own launcher is what comes back.
+        let progress = |_: &str, _: u64, _: Option<u64>| {};
+        assert_eq!(install(&store, Some(&mine), Some(&good), None, &progress).unwrap(), current);
+        assert!(!store.join(ID).exists(), "the store stays empty");
     }
 
     /// A copy with no Java at all can't be reused: nothing could start it, so "Get Ghidra" sets up

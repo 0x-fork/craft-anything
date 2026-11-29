@@ -541,6 +541,11 @@ impl AgentLoop {
                 self.emit(AgentEvent::Status { text: "Stopped.".into() });
                 break;
             }
+            if turns >= max_turns && self.cfg.lean_for_local {
+                // A builder still at work isn't failing: the build's checks say what is left (#2251).
+                self.emit(AgentEvent::Status { text: format!("The builder used its {max_turns} steps for this turn. Checking what it has built so far…") });
+                break;
+            }
             if turns >= max_turns {
                 self.emit(AgentEvent::Error {
                     message: format!("Stopped after {max_turns} steps without a final answer."),
@@ -1469,6 +1474,31 @@ pub(crate) mod tests {
         let text = text.unwrap_or_default();
         assert!(text.contains(&"y".repeat(300)), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    /// #2251: a builder that uses all its steps ends its turn, so the build goes on to its checks;
+    /// a chat that does the same still says it stopped without an answer.
+    #[test]
+    fn a_builder_out_of_steps_ends_its_turn_and_a_chat_fails() {
+        for builder in [true, false] {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let looks = (0..3).map(|i| turn(vec![Block::ToolUse { id: format!("{i}"), name: "look".into(), input: json!({}) }], StopReason::ToolUse));
+            let script = Scripted { turns: looks.collect(), seen: Arc::default() };
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: false,
+                effort: None,
+                max_turns: 2,
+                context_tokens: 0,
+                tools: Default::default(),
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { lean_for_local: builder, ..Default::default() }).unwrap();
+            c.send("Build it");
+            let events = drain_until_done(&mut c, |_, _| {});
+            assert!(matches!(events.last(), Some(AgentEvent::TurnDone { .. })), "{events:?}");
+            assert_eq!(events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), !builder, "{events:?}");
+        }
     }
 
     /// #399: a model that never gets its code to compile kept going for 400 steps and 9.4M tokens.

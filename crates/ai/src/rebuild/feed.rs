@@ -160,12 +160,37 @@ impl FeedLog {
     }
 
     pub(super) fn persist_submission(&mut self, request: &craft_anything_engine::inbox::Request, shown: &str, submission: &str) -> Result<(), ToolError> {
+        self.persist_submission_using(request, shown, submission, save)
+    }
+
+    fn persist_submission_using(
+        &mut self,
+        request: &craft_anything_engine::inbox::Request,
+        shown: &str,
+        submission: &str,
+        persist: impl FnOnce(&std::path::Path, &mut LoadedFeed) -> Result<(), ToolError>,
+    ) -> Result<(), ToolError> {
         let mut candidate = self.feed.clone();
         if !candidate.iter().any(|item| matches!(item, FeedItem::Ask { request: current, .. } if current.id == request.id)) {
             candidate.push(FeedItem::Ask { request: request.clone(), answer: None, submission: None });
         }
         submitted(&mut candidate, &request.id, shown, submission);
-        save(&self.root, &mut candidate)?;
+        if let Err(error) = persist(&self.root, &mut candidate) {
+            // Replacement can succeed before its directory sync fails. Refresh only replies
+            // actually present on disk, preserving this run's unsaved events and read guard.
+            // A pre-write failure must not turn the attempted reply into saved history.
+            if let Ok(ws) = Workspace::open(&self.root) {
+                for saved in load(&ws) {
+                    let FeedItem::Ask { request, submission: Some(_), .. } = &saved else { continue };
+                    if let Some(local) = self.feed.iter_mut().find(|item| matches!(item, FeedItem::Ask { request: local, .. } if local.id == request.id)) {
+                        *local = saved;
+                    } else {
+                        self.feed.push(saved);
+                    }
+                }
+            }
+            return Err(error);
+        }
         self.feed = candidate;
         self.saved_at = Some(std::time::Instant::now());
         Ok(())
@@ -251,6 +276,39 @@ mod tests {
         let mut displayed = log.items().to_vec();
         project_deliveries(&ws.root, &mut displayed);
         assert!(!displayed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("is saved"))));
+    }
+
+    #[test]
+    fn a_reply_replaced_before_a_sync_error_stays_visible_but_unconfirmed() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep my reply", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let id = inbox.post(craft_anything_engine::inbox::RequestKind::Question, "Which colour?", "", vec![], true, None).unwrap();
+        let mut log = FeedLog::open(&ws);
+        let event = RunEvent::Agent(AgentEvent::TextDelta { text: "Still building.".into() });
+        apply(&mut log.feed, &event);
+        let answer = Answer { text: Some("Blue".into()), ..Default::default() };
+        let result = inbox.answer_with(&id, &answer, "Blue", |request, submission| {
+            log.persist_submission_using(request, "Blue", submission, |root, candidate| {
+                save(root, candidate)?;
+                Err(ToolError::new(ErrorCode::FileError, "Sync after replacement failed."))
+            })
+        });
+        assert_eq!(result.unwrap_err().message, "Sync after replacement failed.");
+        let saved_reply = load(&ws).into_iter().find(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == id)).unwrap();
+        assert!(log.items().contains(&saved_reply), "a completed replacement stays visible after its sync error");
+        assert!(matches!(&saved_reply, FeedItem::Ask { answer: Some(shown), submission: Some(_), .. } if shown == "Blue"));
+        assert!(log.items().iter().any(|item| matches!(item, FeedItem::Agent { text, streaming: true } if text == "Still building.")));
+        assert!(!ws.inbox_dir().join(format!("{id}.answer.json")).exists(), "the failed save still prevents publication");
+        let mut displayed = log.items().to_vec();
+        project_deliveries(&ws.root, &mut displayed);
+        assert!(displayed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id)));
+        assert!(displayed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("Blue") && message.contains("is saved"))));
+
+        let submission = inbox.answer_with(&id, &answer, "Blue", |request, submission| log.persist_submission(request, "Blue", submission)).unwrap();
+        assert!(for_display(&ws).iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(shown), submission: Some(saved) }
+            if request.id == id && shown == "Blue" && saved == &submission)));
+        assert_eq!(log.items().iter().filter(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == id)).count(), 1);
     }
 
     #[test]
