@@ -466,6 +466,7 @@ fn key_field(app: &mut CraftApp, ui: &mut Ui, provider: &dyn AssetProvider, save
                 .password(true)
                 .hint_text(trf("Paste your {name} key", &[("name", provider.name())]))
                 .desired_width(width)
+                .min_size(Vec2::new(0.0, widgets::primary_height(ui, save)))
                 .frame(frame),
         );
         widgets::named(r, &trf("{name} key", &[("name", provider.name())]));

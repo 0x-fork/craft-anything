@@ -743,7 +743,7 @@ fn pictures_of_the_original_go_with_the_draft_then_into_the_project() {
 
     let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
     h.run_steps(3);
-    // "Nothing — start fresh" is picked: the request box offers pictures (not for websites).
+    // "Start fresh" is picked: the request box offers pictures (not for websites).
     h.get_by_label("Add pictures of the original (optional: screenshots help it look right)");
     h.state_mut().add_pictures(vec![pic.clone(), notes, pic.clone()]);
     // Their sizes are checked on a worker first (#720).
@@ -1169,7 +1169,7 @@ fn website_choice_stays_picked_while_the_address_is_empty() {
         // A website is looked at as a visitor sees it, or read in Deep mode: asked.
         h.get_by_label("How closely may Craft Anything look at it?");
     }
-    h.get_by_label("Nothing — start fresh").click();
+    h.get_by_label("Start fresh").click();
     h.run_steps(3);
     assert!(!h.state().state.make.editing_url);
     // Nothing to look at: the choice stays in view, dimmed, and says when it applies.
@@ -1250,7 +1250,7 @@ fn a_website_is_signed_in_to_from_make() {
     h.state_mut().state.make.url.clear();
     h.run_steps(2);
     h.get_by_label("Stop waiting");
-    h.get_by_label("Nothing — start fresh").click();
+    h.get_by_label("Start fresh").click();
     h.run_steps(2);
     h.get_by_label("Stop waiting");
     assert!(h.query_by_label("Sign in to this site").is_none());
@@ -2755,7 +2755,7 @@ fn a_check_shows_the_claims_that_dont_hold_and_the_rest_on_request() {
     });
     h.run_steps(3);
     h.get_by_label("2 of 3 requirements met");
-    h.get_by_label("/about doesn't scroll sideways at 390 px — it's 412 px wide");
+    h.get_by_label("/about doesn't scroll sideways at 390 px: it's 412 px wide");
     assert!(h.query_by_label("The start page loads every file it asks for").is_none(), "the ones that hold wait behind a click");
     h.get_by_label("Show the ones that are met").click();
     h.run_steps(3);
@@ -4670,10 +4670,10 @@ fn a_long_status_note_in_the_work_rows_stays_in_the_window() {
 fn the_switches_under_the_prompt_box_never_overlap() {
     let d = tempfile::tempdir().unwrap();
     let ws = craft_anything_engine::workspace::Workspace::create(d.path(), "Notes", "A notes app", craft_anything_engine::workspace::TargetRef::None).unwrap();
-    for width in [1600.0, 1000.0, 700.0, 560.0] {
+    for (mode, width) in [(Mode::Experienced, 1600.0), (Mode::Beginner, 1600.0), (Mode::Beginner, 1000.0), (Mode::Beginner, 700.0), (Mode::Beginner, 560.0)] {
         let ws = ws.clone();
         let mut h = harness_sized(egui::vec2(width, 800.0), move || {
-            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            let mut a = demo::app(demo::engine(mode, true));
             a.workspace = Some(ws);
             a.state.screen = Screen::Project;
             a
@@ -4681,9 +4681,15 @@ fn the_switches_under_the_prompt_box_never_overlap() {
         h.run_steps(3);
         let sending = h.get_by_label("Just ask").rect();
         let (asking, title) = (h.get_by_label("Ask me").rect(), h.get_by_label("Builder's questions:").rect());
-        let hint = h.get_by_label("or start with /btw to just ask").rect();
         assert!(!sending.intersects(title) && !sending.intersects(asking), "at {width}: {sending:?}, {title:?}, {asking:?}");
-        assert!(!hint.intersects(title) && !hint.intersects(asking), "at {width}: {hint:?}, {title:?}, {asking:?}");
+        // The /btw hint is always shown whole, never cut to "or start with /b…": beside the
+        // switches when it fits, else on a line of its own, where it may wrap but loses nothing.
+        let hint = h.get_by_label("or start with /btw to just ask").rect();
+        let font = egui::FontId::proportional(craft_anything_ui_egui::theme::SMALL);
+        let one_line = h.ctx.fonts_mut(|f| f.layout_no_wrap("or start with /btw to just ask".into(), font, egui::Color32::WHITE)).size();
+        assert!(hint.width() >= one_line.x - 0.5 || hint.height() >= 1.5 * one_line.y, "at {width} the hint is cut short: {hint:?}, whole {one_line:?}");
+        assert!(!hint.intersects(title) && !hint.intersects(asking) && !hint.intersects(sending), "at {width}: {hint:?}, {title:?}, {asking:?}");
+        assert!(hint.right() <= width, "at {width} the hint stays in the window: {hint:?}");
         assert!(title.left() >= 0.0 && asking.right() <= width, "at {width} they stay in the window: {title:?}, {asking:?}");
     }
 }
@@ -4725,6 +4731,25 @@ fn an_ais_status_chip_is_level_with_the_header_button() {
     let chip = h.get_by_label("Chat AI").rect();
     let remove = h.get_by_label("Remove Claude").rect();
     assert!((chip.center().y - remove.center().y).abs() < 0.5, "chip {chip:?} vs button {remove:?}");
+}
+
+/// A key field and the Save on its row: other key fields have a Save of their own.
+fn key_field_and_save(h: &Harness<'static, CraftApp>, label: &str) -> (egui::Rect, egui::Rect) {
+    let field = h.get_by_label(label).rect();
+    let dy = |r: &egui::Rect| (r.center().y - field.center().y).abs();
+    let save = h.get_all_by_label("Save").map(|n| n.rect()).min_by(|a, b| dy(a).total_cmp(&dy(b))).expect("a Save button");
+    (field, save)
+}
+
+/// Remove sits on an AI's header row, above its buttons, so it never wraps onto a line of its own;
+/// the fal.ai key field is as tall as its Save button.
+#[test]
+fn remove_sits_by_the_name_and_the_key_field_matches_save() {
+    let h = ai_settings();
+    let (remove, first) = (h.get_by_label("Remove Claude").rect(), h.get_all_by_label("Build with this").next().expect("a button").rect());
+    assert!(remove.bottom() <= first.top(), "Remove {remove:?} is above the buttons {first:?}");
+    let (field, save) = key_field_and_save(&h, "fal.ai key");
+    assert!((field.top() - save.top()).abs() < 0.5 && (field.bottom() - save.bottom()).abs() < 0.5, "field {field:?} vs Save {save:?}");
 }
 
 /// The row says what kind of AI it is in words.
@@ -4815,6 +4840,24 @@ fn an_unnamed_server_in_the_custom_form_can_be_tested() {
     h.get_all_by_label("Test").last().expect("the form Test button").click_accesskit();
     h.run_steps(2);
     assert!(h.state().server_form.test.is_some(), "a test started with no name");
+}
+
+/// First run's key card: the key field starts under the AI's name, not centred in the card, and
+/// ends where Connect does.
+#[test]
+fn first_run_key_field_lines_up_with_its_card() {
+    let mut h = harness_sized(egui::vec2(1100.0, 780.0), || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, false));
+        a.state.first_run = FirstRunStep::Brain;
+        a.detected = Some(demo::detected());
+        a.state.backend = Some("Claude Code".into());
+        a.backends.clear();
+        a
+    });
+    h.run_steps(3);
+    let (field, name, connect) = (h.get_by_label("OpenRouter key").rect(), h.get_by_label("OpenRouter").rect(), h.get_by_label("Connect").rect());
+    assert!((field.left() - name.left()).abs() < 1.0, "the field {field:?} starts under the name {name:?}");
+    assert!((field.right() - connect.right()).abs() < 1.0, "the field {field:?} ends where Connect {connect:?} does");
 }
 
 /// A key card lists the models its key offers once a key is pasted, and Connect uses the one chosen.
