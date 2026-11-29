@@ -17,7 +17,6 @@ Built by	Construit par
 Whatever Settings → AI builds with.	Celui utilisé dans Réglages → IA pour construire.
 found on this computer; set up when you start	trouvé sur cet ordinateur ; configuré au démarrage
 Set up a builder	Configurer un constructeur
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	Pour construire, il faut un agent de code sur cet ordinateur (Claude Code, Codex ou Gemini CLI : installez-en un et connectez-vous-y une fois dans sa propre fenêtre), ou une IA avec une clé d'API. Craft Anything ne voit jamais votre compte.
 Looking on this computer…	Recherche sur cet ordinateur…
 No coding agent was found on this computer yet.	Aucun agent de code n'a encore été trouvé sur cet ordinateur.
 Found on this computer	Trouvé sur cet ordinateur
@@ -231,7 +230,6 @@ Start with Simple mode; you can set up AI later in Settings.	Commencer en mode S
 Who builds what you make	Qui construit ce que vous créez
 A coding agent such as Claude Code builds it, and an AI answers your questions in plain words. Change this any time in Settings → AI.	Un agent de code comme Claude Code le construit, et une IA répond à vos questions en mots simples. Modifiable à tout moment dans Réglages → IA.
 {name} builds what you make.	{name} construit ce que vous créez.
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	Rien ne peut encore construire : installez Claude Code (et connectez-vous-y une fois), ou ajoutez ci-dessous une IA avec une clé d'API.
 Looking for AI on this computer…	Recherche d'IA sur cet ordinateur…
 We didn't find an AI on this computer yet	Nous n'avons pas encore trouvé d'IA sur cet ordinateur
 No AI for now	Pas d'IA pour l'instant
@@ -850,7 +848,6 @@ Hide the console	Masquer la console
 No jobs yet. Long tasks show their progress here, and you can cancel them.	Aucune tâche pour l'instant. Les longues tâches affichent ici leur progression, et vous pouvez les annuler.
 Clear finished	Effacer les terminées
 Providers	Fournisseurs
-Harnesses	Agents
 Nothing of this kind was found.	Rien de ce type n'a été trouvé.
 Another model	Autre modèle
 Fold a project's plan	Replier le plan d'un projet
@@ -1492,7 +1489,6 @@ OpenAI API	API OpenAI
 OpenRouter	OpenRouter
 Gemini API	API Gemini
 Coding agent	Agent de code
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Rien trouvé pour l'instant. Nous cherchons les clés d'API, les serveurs de modèles locaux (llama.cpp, LM Studio) et les applications d'agent que vous avez déjà. Un serveur sur un autre port ou un autre ordinateur peut être ajouté dans l'onglet Point d'accès personnalisé.
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	Vous pourrez ajouter plus tard dans Réglages → IA une clé Claude, ChatGPT ou OpenRouter, un modèle local (llama.cpp, LM Studio) ou un agent que vous utilisez déjà. Un serveur par son adresse va dans l'onglet Point d'accès personnalisé.
 Checkpoint	Checkpoint
 Workflow	Workflow

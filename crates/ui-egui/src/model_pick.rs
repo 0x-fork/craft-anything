@@ -6,6 +6,7 @@
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
 use crate::{CraftApp, Done, widgets};
+use craft_anything_ai::openai::ListedModel;
 use craft_anything_ai::{BackendKind, TestReport};
 use craft_anything_engine::evidence::ToolError;
 use craft_anything_engines::assets::comfyui::{self, ComfyStatus};
@@ -83,7 +84,14 @@ pub struct ModelChoice {
     pub typed_model: String,
     /// The service's own default, preselected when it is listed.
     pub default_model: String,
+    /// What the list said about some of its models (OpenRouter: free, no tool calls, context),
+    /// by id. Only entries that said something.
+    pub notes: BTreeMap<String, ListedModel>,
 }
+
+/// Below this many tokens a model's context window is called small: the builder's tools and
+/// a project's files take a large part of it.
+pub const SMALL_CONTEXT: u64 = 32_768;
 
 impl ModelChoice {
     pub fn loading(&self) -> bool {
@@ -101,9 +109,42 @@ impl ModelChoice {
         self.asked = None;
         self.awaiting = None;
         self.models.clear();
+        self.notes.clear();
         self.error = None;
         self.picked.clear();
         self.custom = false;
+    }
+
+    /// How many listed models are free.
+    pub fn free_count(&self) -> usize {
+        self.models.iter().filter(|m| self.notes.get(*m).is_some_and(|n| n.free)).count()
+    }
+
+    /// What to know about the model that would be added, from what the list said; `None` when
+    /// it said nothing worth saying.
+    pub fn chosen_note(&self) -> Option<String> {
+        let n = self.notes.get(self.chosen())?;
+        let mut parts = Vec::new();
+        if n.free {
+            parts.push(tr("Free models have their own daily request limits and can be busy."));
+        }
+        if n.tools == Some(false) {
+            parts.push(tr("This model can't call tools, so builds ask it in plain text, which works less well."));
+        }
+        if let Some(window) = n.context_length.filter(|w| *w < SMALL_CONTEXT) {
+            parts.push(trf("Its context window is only {tokens} tokens, so long builds may not fit.", &[("tokens", &window.to_string())]));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+
+    /// A listing with details came back: the ids as [`ModelChoice::apply`] takes them, and what
+    /// was said about each kept beside them.
+    pub fn apply_listed(&mut self, result: Result<Vec<ListedModel>, ToolError>) {
+        let listed = result.as_ref().map(|l| l.iter().map(|m| m.id.clone()).collect()).map_err(Clone::clone);
+        self.apply(listed);
+        if let Ok(list) = result {
+            self.notes = list.into_iter().filter(|m| m.free || m.tools == Some(false) || m.context_length.is_some()).map(|m| (m.id.clone(), m)).collect();
+        }
     }
 
     /// Debounce: the inputs of this frame, `None` when they can't be asked about yet.
@@ -122,6 +163,7 @@ impl ModelChoice {
                 self.asked = None;
                 self.awaiting = None;
                 self.models.clear();
+                self.notes.clear();
                 self.error = None;
                 self.picked.clear();
             }
@@ -141,6 +183,7 @@ impl ModelChoice {
     /// A listing came back for the current request.
     pub fn apply(&mut self, result: Result<Vec<String>, ToolError>) {
         self.awaiting = None;
+        self.notes.clear();
         match result {
             Ok(models) if !models.is_empty() => {
                 self.error = None;
@@ -172,10 +215,10 @@ impl ModelChoice {
 }
 
 /// A listing finished: kept only when it answers the request still being waited for.
-pub(crate) fn listed(app: &mut CraftApp, slot: &Slot, seq: u64, result: Result<Vec<String>, ToolError>) {
+pub(crate) fn listed(app: &mut CraftApp, slot: &Slot, seq: u64, result: Result<Vec<ListedModel>, ToolError>) {
     let choice = choice_mut(app, slot);
     if choice.awaiting == Some(seq) {
-        choice.apply(result);
+        choice.apply_listed(result);
     }
 }
 
@@ -232,7 +275,7 @@ pub(crate) fn model_picker(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt
             pick = Some(String::new());
         }
         for m in &choice.models {
-            if widgets::menu_item_truncated(ui, !choice.custom && *m == choice.picked, m.as_str()).on_hover_text(m).clicked() {
+            if widgets::menu_item_truncated(ui, !choice.custom && *m == choice.picked, row_label(m, choice.notes.get(m))).on_hover_text(m).clicked() {
                 pick = Some(m.clone());
             }
         }
@@ -252,6 +295,22 @@ pub(crate) fn model_picker(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt
         field(ui, &mut choice.typed_model, "Custom model", "model name", combo_w);
     }
     rect
+}
+
+/// A model's row in the list: its id, then what the list said that matters when choosing it, as
+/// words rather than colour.
+pub fn row_label(id: &str, note: Option<&ListedModel>) -> String {
+    let mut label = id.to_string();
+    // OpenRouter's own `:free` suffix already says it.
+    if note.is_some_and(|n| n.free) && !id.ends_with(":free") {
+        label.push_str(" · ");
+        label.push_str(&tr("free"));
+    }
+    if note.is_some_and(|n| n.tools == Some(false)) {
+        label.push_str(" · ");
+        label.push_str(&tr("no tools"));
+    }
+    label
 }
 
 /// One line that always keeps its height: the models being looked for, how many were found, or
@@ -287,6 +346,11 @@ pub(crate) fn status_line_w(ui: &mut Ui, choice: &ModelChoice, test: Option<&Tes
         None => {
             if let Some(e) = &choice.error {
                 line.add(small(e.clone(), t.danger)).on_hover_text(e);
+            } else if let Some(note) = choice.chosen_note() {
+                line.add(small(note.clone(), t.text_faint)).on_hover_text(note);
+            } else if !checkpoints && choice.models.len() > 1 && choice.free_count() > 0 {
+                let words = trf("{n} models found, {free} free", &[("n", &choice.models.len().to_string()), ("free", &choice.free_count().to_string())]);
+                line.add(small(words, t.text_faint));
             } else if choice.models.len() == 1 {
                 line.add(small(tr(if checkpoints { "1 checkpoint found" } else { "1 model found" }), t.text_faint));
             } else if !choice.models.is_empty() {
@@ -357,7 +421,7 @@ impl CraftApp {
         let hub = self.hub.clone();
         self.jobs.spawn(tr("List an AI's models"), false, move |_| {
             let key = Some(ask.key.clone()).filter(|k| !k.trim().is_empty());
-            let result = hub.list_models_at(ask.kind, ask.base_url.as_deref(), key);
+            let result = hub.list_model_details_at(ask.kind, ask.base_url.as_deref(), key);
             Ok(Done::ModelsListed { slot, seq, result })
         });
     }
@@ -563,6 +627,44 @@ mod tests {
 
     /// A failed listing leaves the typing field, and what was typed is the model.
     #[test]
+    fn what_the_list_says_about_a_model_is_shown_and_dropped_with_its_list() {
+        let listed = |id: &str, free: bool, tools: Option<bool>, context_length: Option<u64>| ListedModel { id: id.into(), free, tools, context_length };
+        let mut c = ModelChoice::default();
+        c.step(0.0, Some(ask("a")));
+        c.step(1.0, Some(ask("a")));
+        c.apply_listed(Ok(vec![
+            listed("vendor/paid", false, Some(true), Some(200_000)),
+            listed("vendor/small:free", true, Some(false), Some(8192)),
+            listed("vendor/zero", true, Some(true), None),
+        ]));
+        assert_eq!(c.models, ["vendor/paid", "vendor/small:free", "vendor/zero"]);
+        assert_eq!(c.free_count(), 2);
+        assert_eq!(c.chosen(), "vendor/paid");
+        assert_eq!(c.chosen_note(), None, "a paid model with tools and a large window needs no note");
+
+        c.picked = "vendor/small:free".into();
+        let note = c.chosen_note().unwrap();
+        assert!(note.contains("daily request limits") && note.contains("can't call tools") && note.contains("8192"), "{note}");
+        c.picked = "vendor/zero".into();
+        let note = c.chosen_note().unwrap();
+        assert!(note.contains("daily request limits") && !note.contains("tools") && !note.contains("context"), "{note}");
+        c.custom = true;
+        c.typed_model = "vendor/typed".into();
+        assert_eq!(c.chosen_note(), None, "an id typed by hand has no listing to speak for it");
+
+        assert_eq!(row_label("vendor/zero", c.notes.get("vendor/zero")), "vendor/zero · free");
+        assert_eq!(row_label("vendor/small:free", c.notes.get("vendor/small:free")), "vendor/small:free · no tools", "the suffix already says free");
+        assert_eq!(row_label("vendor/paid", c.notes.get("vendor/paid")), "vendor/paid");
+
+        // Other inputs, or a plain list, leave no note behind for a model that's no longer listed.
+        c.step(2.0, Some(ask("b")));
+        assert!(c.notes.is_empty() && c.free_count() == 0);
+        c.apply_listed(Ok(vec![listed("vendor/zero", true, None, None)]));
+        c.apply(models(&["vendor/zero"]));
+        assert!(c.notes.is_empty());
+    }
+
+    #[test]
     fn a_failed_listing_falls_back_to_typing() {
         let mut c = ModelChoice::default();
         c.apply(Err(ToolError::invalid("nothing is listening")));
@@ -591,6 +693,8 @@ mod tests {
             version_only: false,
             program: None,
             saved_program_replaced: None,
+            billing: None,
+            account: None,
         };
         let words = row_test_words(&r);
         assert!(words.starts_with("Answered in 1.2 s: ") || words.starts_with("Answered in 1.3 s: "), "{words}");

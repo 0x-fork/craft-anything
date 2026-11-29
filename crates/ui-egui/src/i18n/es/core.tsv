@@ -200,7 +200,6 @@ Build with {name} instead	Construir con {name} en su lugar
 Build without it	Construir sin ello
 Builder's questions:	Preguntas del constructor:
 Building	Construyendo
-Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.	Construir necesita un agente de programación en esta computadora (Claude Code, Codex o Gemini CLI: instala uno e inicia sesión en él una vez en su propia ventana), o una IA con clave de API. Craft Anything nunca ve tu cuenta.
 Building needs a coding agent such as Claude Code, or an AI with an API key.	Construir necesita un agente de programación como Claude Code, o una IA con clave de API.
 Builds	Construcciones
 Builds and answers may use it again.	Las construcciones y las respuestas pueden volver a usarla.
@@ -742,7 +741,6 @@ Not compared yet: {what}	Aún sin comparar: {what}
 Not installed	No instalado
 Not now	Ahora no
 Nothing allowed yet.	Aún no hay nada permitido.
-Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below.	Todavía no se puede construir: instala Claude Code (e inicia sesión en él una vez), o agrega una IA con clave de API abajo.
 Nothing found	No se encontró nada
 Nothing inside it is read.	No se lee nada de su interior.
 Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	No se lee nada de su interior; Craft Anything trabaja con lo que puedes ver. Tu versión tiene su propio arte.
@@ -1416,7 +1414,6 @@ your files there are the app, edited in place	tus archivos de ahí son la app, e
 ← Back	← Atrás
 ↑↓ to move · Enter to run · Esc to close	↑↓ para moverte · Enter para ejecutar · Esc para cerrar
 Providers	Proveedores
-Harnesses	Arneses
 Nothing of this kind was found.	No se encontró nada de este tipo.
 Another model	Otro modelo
 Fold a project's plan	Plegar el plan de un proyecto
@@ -1507,7 +1504,6 @@ Installed: {reply}	Instalado: {reply}
 It lists no models yet.	Todavía no lista ningún modelo.
 Looking for models…	Buscando modelos…
 Name	Nombre
-Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	Aún no se encontró nada. Buscamos claves de API, servidores de modelos locales (llama.cpp, LM Studio) y apps de agentes que ya tengas. Una en otro puerto u otra computadora se puede agregar en la pestaña Endpoint propio.
 OpenAI API	API de OpenAI
 OpenRouter	OpenRouter
 Service	Servicio

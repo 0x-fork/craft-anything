@@ -179,7 +179,9 @@ pub enum Done {
     },
     /// What a scan found, and why an expected coding agent may be missing.
     Detected(Vec<Detected>, Vec<craft_anything_ai::detect::DetectHint>),
-    AgentConnection(String, Result<String, String>),
+    /// A local agent's check: its status or error, and how it's billed and the account its own
+    /// status names, when the check found out (#170).
+    AgentConnection(String, Result<String, String>, Option<(craft_anything_ai::Billing, Option<String>)>),
     /// The configured backends, selected roles, options, replaced programs, and the ones that need
     /// a key and have none (see [`backends`]).
     Backends(BackendSnapshot),
@@ -188,7 +190,7 @@ pub enum Done {
     ModelsListed {
         slot: model_pick::Slot,
         seq: u64,
-        result: Result<Vec<String>, ToolError>,
+        result: Result<Vec<craft_anything_ai::openai::ListedModel>, ToolError>,
     },
     /// The endpoint in the form answered a tiny request (or didn't).
     EndpointTested {
@@ -568,6 +570,12 @@ pub struct CraftApp {
     pub detecting: bool,
     /// Local agent checks: None while the worker runs, then a credential-free status or error.
     pub agent_connections: std::collections::BTreeMap<String, Option<Result<String, String>>>,
+    /// What each agent's last check said about its billing and account (#170); gone when a
+    /// check fails, so a signed-out agent doesn't keep naming an account.
+    pub agent_sign_ins: std::collections::BTreeMap<String, (craft_anything_ai::Billing, Option<String>)>,
+    /// Agents whose program or folder changed while their check ran: that check's account is
+    /// the old setup's, so it isn't kept.
+    pub(crate) stale_agent_checks: std::collections::BTreeSet<String>,
     /// Which agent owns each pending check, including failures before the worker body starts.
     pub(crate) agent_connection_jobs: std::collections::BTreeMap<u64, String>,
     /// Counts AI choices, so an add that finishes later doesn't undo one made meanwhile.
@@ -767,6 +775,8 @@ impl CraftApp {
             detect_hints: Vec::new(),
             detecting: false,
             agent_connections: Default::default(),
+            agent_sign_ins: Default::default(),
+            stale_agent_checks: Default::default(),
             agent_connection_jobs: Default::default(),
             backend_choices: 0,
             log: Vec::new(),
@@ -1682,8 +1692,10 @@ impl CraftApp {
         let hub = self.hub.clone();
         let agent = name.clone();
         let job = self.jobs.spawn("Check", true, move |_| {
-            let status = hub.test_backend(&agent).map(|report| report.reply).map_err(|error| error.for_people());
-            Ok(Done::AgentConnection(agent, status))
+            let report = hub.test_backend(&agent);
+            let sign_in = report.as_ref().ok().and_then(|r| r.billing.map(|billing| (billing, r.account.clone())));
+            let status = report.map(|report| report.reply).map_err(|error| error.for_people());
+            Ok(Done::AgentConnection(agent, status, sign_in))
         });
         self.agent_connection_jobs.insert(job, name);
     }
@@ -2026,6 +2038,9 @@ impl CraftApp {
                     return;
                 }
                 if let Some(agent) = checked_agent {
+                    // A check that couldn't run says nothing about the account: stop naming it.
+                    self.agent_sign_ins.remove(&agent);
+                    self.stale_agent_checks.remove(&agent);
                     self.agent_connections.insert(agent, Some(Err(e.clone())));
                 }
                 self.detecting = false;
@@ -2126,7 +2141,12 @@ impl CraftApp {
                 self.log(false, format!("Found {} AI option(s) on this computer", d.len()));
                 self.detected = Some(d);
             }
-            Done::AgentConnection(name, result) => {
+            Done::AgentConnection(name, result, sign_in) => {
+                let stale = self.stale_agent_checks.remove(&name);
+                match sign_in.filter(|_| !stale) {
+                    Some(seen) => self.agent_sign_ins.insert(name.clone(), seen),
+                    None => self.agent_sign_ins.remove(&name),
+                };
                 self.agent_connections.insert(name, Some(result));
             }
             Done::Backends(snapshot) => {

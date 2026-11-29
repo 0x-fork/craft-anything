@@ -131,6 +131,79 @@ fn first_run_ai_step_can_add_a_server_by_its_address() {
     assert!(h.query_by_label("We didn't find an AI on this computer yet").is_none());
 }
 
+fn found(name: &str, kind: BackendKind, needs_key: bool) -> craft_anything_ai::Detected {
+    craft_anything_ai::Detected {
+        suggestion: BackendConfig { name: name.into(), kind, model: "fixture".into(), base_url: None, ssh_host: None, enabled: true },
+        reason: "Controlled discovery result".into(),
+        needs_key,
+    }
+}
+
+/// #186: people thought they needed an API key. When a signed-in coding agent is found beside
+/// key-based providers, the first run's AI step opens on the coding agent, says many need no key
+/// (not all: Aider and Codex can run on one), and asks for no key until the person opens the providers' tab themselves.
+#[test]
+fn first_run_offers_a_found_coding_agent_first_and_says_it_needs_no_key() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, false));
+        a.backends.clear();
+        a.state.backend = None;
+        a.detecting = false;
+        a.detected = Some(vec![found("Fixture key provider", BackendKind::Anthropic, true), found("Fixture agent", BackendKind::AgentCli, false)]);
+        a.state.first_run = FirstRunStep::Brain;
+        a
+    });
+    h.run_steps(3);
+    assert_eq!(h.state().state.detect_tab, None, "nothing was clicked: the automatic choice is under test");
+    h.get_by_label("Fixture agent");
+    h.get_by_label("Coding agents (1)");
+    h.get_by_label("Many sign in with your own subscription, so no key is needed.");
+    assert!(h.query_by_label("Fixture key provider").is_none(), "the key-based provider waits on its own tab");
+    assert!(h.query_by_label("Paste your API key (kept in your system keychain)").is_none(), "no key is asked for up front");
+    // The other tab is one click away, and says what it costs.
+    h.get_by_label("Providers (1)").click();
+    h.run_steps(3);
+    h.get_by_label("Fixture key provider");
+    h.get_by_label_contains("billed per use");
+}
+
+/// #186: with nothing found, the first run says a coding agent works without a key before it
+/// mentions keys at all.
+#[test]
+fn first_run_with_nothing_found_explains_the_no_key_path() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, false));
+        a.backends.clear();
+        a.state.backend = None;
+        a.detecting = false;
+        a.detected = Some(Vec::new());
+        a.state.first_run = FirstRunStep::Brain;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("We didn't find an AI on this computer yet");
+    h.get_by_label_contains("then press Look again. Many sign in with your own subscription, so no API key is needed.");
+    h.get_by_label_contains("Nothing can build yet: install a coding agent such as Claude Code, Codex or Gemini CLI");
+}
+
+/// #186: Settings → AI opens what it found on the coding agents, with the same no-key line.
+#[test]
+fn settings_ai_opens_on_found_coding_agents_with_the_no_key_line() {
+    let mut h = harness_sized(egui::vec2(1280.0, 1000.0), || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.backends.clear();
+        a.detecting = false;
+        a.detected = Some(vec![found("Fixture key provider", BackendKind::Openai, true), found("Fixture agent", BackendKind::AgentCli, false)]);
+        a.state.settings_open = true;
+        a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+        a
+    });
+    h.run_steps(4);
+    h.get_by_label("Fixture agent");
+    h.get_by_label("Many sign in with your own subscription, so no key is needed.");
+    assert!(h.query_by_label("Fixture key provider").is_none());
+}
+
 /// A message (such as a server that couldn't be reached) shows on the first run too.
 #[test]
 fn first_run_shows_messages() {
@@ -4636,16 +4709,17 @@ fn ai_discovery_controls_have_even_spacing() {
             a
         });
         h.run_steps(4);
+        // Coding agents come first (#186), then providers, then Detect.
+        let harnesses = h.get_by_label(&format!("Coding agents ({count})")).rect();
         let providers = h.get_by_label(&format!("Providers ({count})")).rect();
-        let harnesses = h.get_by_label(&format!("Harnesses ({count})")).rect();
         let custom = h.get_by_label("Custom endpoint").rect();
         let detect = h.get_by_label("Detect").rect();
         assert!(
-            [providers, harnesses, custom].iter().all(|tab| !tab.intersects(detect)),
-            "controls overlap at {width}: {providers:?}, {harnesses:?}, {custom:?}, {detect:?}"
+            [harnesses, providers, custom].iter().all(|tab| !tab.intersects(detect)),
+            "controls overlap at {width}: {harnesses:?}, {providers:?}, {custom:?}, {detect:?}"
         );
         // The tabs are one segmented switch: its segments meet, and Detect follows the whole switch.
-        let seams = [harnesses.left() - providers.right(), custom.left() - harnesses.right()];
+        let seams = [providers.left() - harnesses.right(), custom.left() - providers.right()];
         assert!(seams.iter().all(|gap| gap.abs() <= 0.5), "the switch's segments part at {width}: {seams:?}");
         if detect.top() < custom.bottom() {
             // Detect fits on the switch's row: a visible gap after it, centred on it.
@@ -4656,13 +4730,13 @@ fn ai_discovery_controls_have_even_spacing() {
             // It wraps with them: the next row starts where the tabs do.
             // The switch sits in a tray a few points in from its row.
             assert!(
-                (detect.left() - providers.left()).abs() <= craft_anything_ui_egui::theme::space::XS + 0.5,
-                "Detect wrapped to {detect:?}, tabs start at {providers:?}"
+                (detect.left() - harnesses.left()).abs() <= craft_anything_ui_egui::theme::space::XS + 0.5,
+                "Detect wrapped to {detect:?}, tabs start at {harnesses:?}"
             );
         }
-        h.get_by_label(&format!("Harnesses ({count})")).click();
+        h.get_by_label(&format!("Providers ({count})")).click();
         h.run_steps(2);
-        assert_eq!(h.state().state.detect_tab, Some(craft_anything_ui_egui::detect_tabs::DetectTab::Harnesses));
+        assert_eq!(h.state().state.detect_tab, Some(craft_anything_ui_egui::detect_tabs::DetectTab::Providers));
     }
 }
 
@@ -5371,9 +5445,10 @@ fn the_custom_form_keeps_its_buttons_level_and_its_status_line_put() {
     assert_eq!(add.height(), test.height(), "Add {add:?} vs Test {test:?}");
     assert_eq!(add.top(), test.top());
     // Every control in the form has one left edge and one right edge, and Add ends there too.
+    // The form is drawn after the AI cards, whose billing line can also read "API key".
     let edges = |h: &Harness<'static, CraftApp>| {
         ["Service", "AI name", "Server address", "API key", "Model"].map(|l| {
-            let r = h.get_by_label(l).rect();
+            let r = h.get_all_by_label(l).last().expect("the form field").rect();
             (l, r.left(), r.right())
         })
     };
@@ -5455,6 +5530,9 @@ fn first_run_key_field_lines_up_with_its_card() {
         a.backends.clear();
         a
     });
+    h.run_steps(3);
+    // A coding agent is among what was found, so the list opens on it (#186): open Providers.
+    h.get_by_label_contains("Providers (").click();
     h.run_steps(3);
     let (field, name, connect) = (h.get_by_label("OpenRouter key").rect(), h.get_by_label("OpenRouter").rect(), h.get_by_label("Connect").rect());
     assert!((field.left() - name.left()).abs() < 1.0, "the field {field:?} starts under the name {name:?}");
