@@ -1114,6 +1114,14 @@ computer. Say what ran and what it printed, write the rest to a log the person c
 agent run does: `crate::failure_log`), and never name a next step you don't spell out. Exit 255
 from ssh is ssh's own failure: don't blame the remote program. Test a message by causing the failure.
 
+**A retry that erased the error's recovery advice.** A broken website study inventory said to
+restore the record or study the site again, but the retry wrapper replaced that with "Try again".
+Keep a failed check's supplied remediation, default only when it is absent, and return cancellation
+unchanged. Unavailable tools keep their setup guidance alongside "Try again"; other checks keep
+their supplied text, including an empty value. Preserve the error details in both cases. Test the
+real wrapper as well as the check: a lower-level error assertion cannot catch recovery guidance
+lost before it reaches the person.
+
 **A rule in the brief taken for a guard.** Every brief says everything outside `app/` is read-only,
 and an OpenCode builder still wrote its own progress notes over `inbox/build-progress.json`. The
 run read the record strictly, as it should, and every Try again stopped at "unknown field `step`"
@@ -1406,6 +1414,27 @@ directory; keep complete source identities in the manifest. Check both prefix or
 same-named input scripts through the real recovery tool, and retain the writer's symlink and
 exclusive-creation checks after selecting a name.
 
+**A suggestion in a form was sent as the person's choice.** The endpoint form's model list started
+on its first chat model (with none, on its first entry), and Add passed that to the hub as a named
+model. A named model skips the hub's own choice, so a server listing only an embedding model was
+saved as a chat AI, and the model a server had loaded lost to the first one it lists. A value the
+app fills in isn't one the person chose: keep the two apart (nothing picked reads Automatic), leave
+the decision with the code that owns it, and test the whole path (list, form, Add), not the picker
+alone.
+
+**A key check in front of every provider locked out the one that needs none.** The asset tools
+refused to start unless some provider had a key, so a ComfyUI server on the person's own network
+could not make a picture until they pasted a key they had no use for. The check belongs per
+provider, at the point the key is read (`AssetProvider::needs_key`), not once up front for all of
+them. A test for it must run with no key of any kind and must fail when the check is put back.
+
+**A workflow's size was limited before its placeholders were filled.** A ComfyUI workflow file is
+read up to 2 MB, but every `{{prompt}}` in it then took the whole prompt with no limit on the
+total: 200,000 placeholders fit in the file and would fill in to about 400 MB before the request
+was built. A limit on an input says nothing about what the input expands to. Count what an
+expansion adds over the whole document, refuse before copying the text that goes over, and test
+with a small budget and a placeholder repeated across nodes.
+
 **A settings smoke test clicked before scrolling settled.** An asynchronous refusal added a row,
 then a fixed number of frames left the next action outside the settled layout. Wait for the
 background operation to finish and run immediate repaints after scrolling before clicking;
@@ -1421,3 +1450,10 @@ scroll request: combine selection and focus when both fit, otherwise keep focus 
 reserved 40 points became 64 and the row under the prompt box fell below the window. Where a
 fixed part must fit, set `min_scrolled_height(0.0)` and `max_height` on the scrolling part, and
 test the smallest window at the highest zoom.
+
+**Naming a language did not establish that a page needed translation.** An English request for
+an English original must retain missing-word and heading feedback. Compare the requested locale
+with the original capture before changing the content check; do not use the rebuilt page's own
+declaration to decide that translation was requested. Missing original-language evidence stays
+unknown and keeps content comparison. Saved language choices, check-cache keys and the check
+itself must use the same workspace snapshot.

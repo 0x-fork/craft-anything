@@ -736,6 +736,16 @@ been run live.
       — claimed: jgt87, branch feature/r5.4-pick-server-model (a draft for the maintainers to decide on) — PR #1436
 - [x] The first run's AI step can add a model server on another computer by its address (llama.cpp,
       Ollama or LM Studio on a home server), the same form as Settings → AI
+- [x] A custom endpoint tab in the first run and Settings → AI: pick a service or your own server,
+      its models load from its model list, a custom model or alias can be typed, and Test checks it
+      before adding; key cards pick their model from the service's list instead of a fixed one, and
+      each added AI has a Test button (claimed: ghzgod, branch feature/r5.4-endpoint-models)
+- [ ] An OpenRouter card that is ready because `OPENROUTER_API_KEY` is set adds the default model
+      with no picker; offer the service's model list there too, read with the environment key
+      (found in review of #845; the saved row's Change… picks one after adding)
+- [x] Pictures from your own ComfyUI server: pick it as the picture model, give its address, pick a
+      checkpoint from the server's list (or an API-format workflow file), and Test checks the server
+      before a build spends anything; no key, no cost (claimed: ghzgod, branch feature/r5.4-comfyui-pictures)
 - [ ] A chat sent while a llama.cpp router is still loading the model ended after 31 s with "The
       answer stream ended early." and no next step (seen once live, 27B model); say the server may
       still be loading it and to try again in a minute
@@ -1858,10 +1868,20 @@ Owner: open · Status: in progress
 - [x] System-tool and media-player phrases keep the app target: "a low level disk tool",
       "an MPEG 2 player" and "a single player app for movies". Independent game cues still apply
       — claimed: Afloat16, branch bugfix/r2.7-media-and-system-apps
-- [ ] When the request names a language, check the page's declared language rather than the
-      original's words: the check lists missing words and the refine message tells the builder
-      to add them (`kinds/website.rs`), so a translated rebuild is told to put them back. A
-      matching declared language doesn't show the words were translated
+- [x] When the request names a different language, check the page's declared language rather
+      than the original's words. Same-language requests keep word and heading comparison, and
+      missing original-language evidence cannot turn it off. A matching declaration does not
+      show that the words were translated
+      — claimed: Afloat16, branch feature/r2.7-requested-website-language-20261120
+- [ ] Pair translated opened menu and pop-up states without assuming their labels are unchanged:
+      `pair_states` currently requires the original label even when the page language was
+      explicitly changed. Preserve evidence of which control opened; do not pair by guesswork.
+
+- [x] Keep an unreadable website study inventory from silently dropping captured pages or
+      opened controls from the rebuild check. Distinguish absent route and state inventories
+      from broken records, bound the reads, and preserve the recorded files on failure.
+      An interrupted state study without its final inventory does not block later checks
+      — claimed: Afloat16, branch bugfix/r2.7-website-capture-inventories
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
@@ -1880,6 +1900,10 @@ Owner: maintainers · Status: in progress
 ### R2.9 Everyday use: typing, projects, settings
 Owner: maintainers · Status: in progress
 Gaps found while using the app for real projects.
+- [x] Keep a failed check's recovery guidance after its automatic retry, using generic advice
+      only when none was supplied. Unavailable tools keep their setup instructions and Try
+      again; cancellation still returns unchanged. Split from PR #2218 for independent review
+      — claimed: Afloat16, branch bugfix/r2.9-check-recovery-guidance-20261129
 - [x] Keep a damaged saved conversation before replacing it, and keep a writer read-only when
       its original read failed. Bound saved-feed reads and show where the unchanged original
       was kept. First part split from PR #2183; background display reads remain a follow-up
@@ -3015,6 +3039,8 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-js-app-file-localhost-dot-folders
 - [x] Preserve webpack factory parameter names when direct eval can read them.
       — claimed: Plastic-time, branch bugfix/r3.12-js-eval-param-renaming-1115
+- [x] Decode Swift same-type generic requirements as `A == B` / `A.X == B` instead of rejecting them as unsupported requirement kinds.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-same-type-req
 - [x] Preserve void zero expressions when a with statement can dynamically resolve undefined.
       — claimed: Plastic-time, branch bugfix/r3.12-with-void-1116
 - [x] Keep sequence splitting from introducing JavaScript strict-mode directives.
@@ -3989,6 +4015,8 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-gguf-duplicate-identities-20261111
 - [x] Calculate GGUF quantized tensor byte ranges from their block layout and diagnose invalid row widths.
       — claimed: Afloat16, branch bugfix/r3.12-gguf-quantized-extents-20261110
+- [x] Recognize GGUF TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0, Q2_0 and F8_E4M3 weights, their file-type hints and exact payload extents.
+      — claimed: Afloat16, branch feature/r3.12-gguf-current-weight-types ([#2360](https://github.com/storytold/craft-anything/issues/2360))
 
 - [x] Require complete sBPF symbol records and their declared string-table links before reporting symbol identities.
       — claimed: Afloat16, branch bugfix/r3.12-sbpf-symbol-framing-20261110
@@ -4066,6 +4094,13 @@ Owner: open · Status: in progress
       — claimed: FredApps, branch refactor/target-kind-craft-sniff
 - [x] Decode Swift `MS`/`WS`/`…TS` protocol self-conformance symbols: `_$ss5ErrorMS` reads `protocol self-conformance descriptor for Swift.Error`, `_$ss5ErrorWS` reads `protocol self-conformance witness table for Swift.Error`, and `_$ss5ErrorP5_codeSivgTS` reads `protocol self-conformance witness for Swift.Error._code.getter : Swift.Int`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-self-conformance
+- [x] Associated type paths (`A.Element.Iterator`, `A.Content.ID`, ...) decoded from multi-name
+      `QZ`/`QY` forms (and `qx`/`QX`/`Qa`), including nested-depth generic parameters.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-assoc-type-unsupported
+- [x] Swift local declarations decode: `L_` reads as a numbered local declaration (`f #1 … in main`), `Ll` as an anonymous file-discriminated one (`main.(in f)`), and `Le` as a related declaration (`related decl 'e' for …`).
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-local-decls
+- [x] Decode protocol conformance descriptors whose generic requirements were left as a signature node, and function-typed property descriptors whose empty label-list marker shifted the name, so symbols such as `_$s11TabularData6ColumnVyxGSQAASQRzlMc` now read like `swift-demangle`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-expected-name-context
 - [x] Swift protocol requirements base descriptors decode. A symbol ending `TL` is the protocol
       requirements base descriptor of the protocol before it, which the demangler reported as an
       unsupported thunk; `_$s7SwiftUI10ShapeStyleTL` is
@@ -4123,6 +4158,9 @@ Owner: open · Status: in progress
 - [x] A Swift mangling ending `Ts<n>` decodes as `generic pre-specialization <...> of ...` instead of `unsupported thunk or specialization`, collecting the generic arguments from the stack (for example `_$sSa12_endMutationyyFyXl_Ts5`).
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-pre-spec
 
+
+- [x] Swift parameter pack and value pack types decode: `Qp` becomes `repeat …`, a pack-element list becomes `Pack{…}` (including `Pack{}`), and pack element types pass through. Before, all of these were rejected as “unsupported associated type”.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-packs
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.

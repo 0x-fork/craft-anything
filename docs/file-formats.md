@@ -7,7 +7,7 @@ is `crates/engine/src/versioned.rs`.
 
 | File | Owner | Current version | Older files | Newer files |
 |---|---|---|---|---|
-| `<project>/craft.json` | `engine::workspace` (`Manifest`) | `MANIFEST_VERSION` = 6 (`version`; missing = 0; 3 adds `approvals`, 4 adds the saved builder session's mode `agent_session_deep`, 5 adds the current capture's mode `capture_deep`, 6 adds the toolchain a move to another language was confirmed with, `toolchain`; a version-3 session and a version-4 capture migrate as Deep) | brought forward, saved as current | opened read-only: saving is refused, also by a build that read the file before a newer one brought it forward (builds before version 6 don't check this, so close them before running a newer one on the same project) |
+| `<project>/craft.json` | `engine::workspace` (`Manifest`) | `MANIFEST_VERSION` = 7 (`version`; missing = 0; 3 adds `approvals`, 4 adds the saved builder session's mode `agent_session_deep`, 5 adds the current capture's mode `capture_deep`, 6 adds the toolchain a move to another language was confirmed with, `toolchain`, 7 adds the optional website-language choice `website_language`; a version-3 session and a version-4 capture migrate as Deep) | brought forward, saved as current | opened read-only: saving is refused, also by a build that read the file before a newer one brought it forward (builds before version 6 don't check this, so close them before running a newer one on the same project) |
 | `<project>/inbox/build-progress.json` | `engine::workspace::progress` (`BuildProgress`; written only by the rebuild run) | `BUILD_PROGRESS_VERSION` = 2 (`version`; missing = 0; 2 adds `checked`, the round kept while nothing it looked at changes) | brought forward; an absent file starts with no counted turns | the build stops and the record is left unchanged |
 | `<project>/inbox/queued-request.json` | `ai::rebuild::queued_request` (`QueuedRequest`; written before a run joins the queue) | 3 (`version`, required; `message` and original request time `asked`, optional `shown`, `shown_pictures` and `carried_notes` defaulting to empty lists; carried notes record their id and original text, shown text, pictures and known time; schema derived from the record type) | version 1 has no carried-note identities, so separately waiting notes are preserved; versions 1 and 2 have no request time and migrate with the Unix epoch; an absent file means no queued request | the start stops and the record is left unchanged |
 | `config.toml` (`settings::config_dir()`) | `engine::settings` (`Settings`) | `SETTINGS_VERSION` = 2 (`version`; missing = 0; 2 moved `[engines.ghidra] enabled` to `deep_mode`) | brought forward | loaded, never saved over |
@@ -21,7 +21,7 @@ is `crates/engine/src/versioned.rs`.
 | `<folder>/standin.json` | `engine::tools::standin_tools` (`analysis::standin::StandIn`; written only by `web_standin_build`) | `STANDIN_VERSION` = 2 (`version`, required; 2 adds each sample's place in the recording, `order`, and `write` for an answer to a write; a version-1 file has neither: its answers replay in turn, and a write gets each one once) | brought forward | refused, with "update Craft Anything", and never written over |
 | `<folder>/craft-pseudocode-export.json` | `engine::tools::program_facts_tools` (`ExportState`; written by `native_source_folder_write`) | `EXPORT_STATE_VERSION` = 2 (`version`, required; 2 records the source of each function) | version 1 records migrate as built-in code, preserving completed files | refused and never written over |
 | `<project>/feed.json` | `engine::feed` (written by the run and answer clients) | `FEED_VERSION` = 6 (`{version, items}`; a bare list = 0; 4 adds `PlanDismissed`; 5 stops open steps at a run's end; 6 adds optional `Ask.submission` delivery identity) | older answers retain their legacy meaning with no submission identity; saved as current | never written over; the conversation is rebuilt from the project for display |
-| `<project>/inbox/<id>.delivery.json` | `engine::inbox::delivery` (written while holding the request's OS lock) | `format = "craft-anything-inbox-delivery"`, `version = 1`; request id, submission hash, answer hash and `staged`/`delivered` state | absent means no receipt, not proof of delivery | unsupported, malformed, linked, non-regular and oversized records are preserved and the submission is refused |
+| `<project>/inbox/<id>.delivery.json` | `engine::inbox::delivery` (written while holding the request's sidecar OS lock) | `format = "craft-anything-inbox-delivery"`, `version = 1`; request id, submission hash, answer hash and `staged`/`delivered` state | absent means no receipt, not proof of delivery | unsupported, malformed, linked, non-regular and oversized records are preserved and the submission is refused |
 
 A saved `User` message with pictures is `{text, pictures: [paths]}`, where the pictures are the
 copies in the project's `attachments/`; one without pictures stays the plain string earlier
@@ -85,18 +85,19 @@ separate reply-delivery identity described below.
 
 ## Inbox reply delivery
 
-A recorded reply reserves its existing `<id>.request.json` with an OS file lock, writes a
+A recorded reply opens its existing `<id>.request.json` and reserves `<id>.request.lock` with
+an OS file lock, writes a
 `staged` receipt, saves the shown words and submission identity in `feed.json`, then publishes
 `<id>.answer.json`. A failed save returns before publication. A failed publication keeps the
 saved words and pending question; a later changed reply replaces that pending submission.
 The identity is SHA-256 of the JSON tuple `(request id, complete Answer, shown words)`, and a
 separate SHA-256 binds the canonical serialized `Answer`. Equal shown words with different
 approval choices therefore remain different submissions. Receipt reads are capped at 4 KiB;
-request writes and reads through the locked handle are capped at 1 MiB. Answer reads and
+request writes and bounded reads are capped at 1 MiB. Answer reads and
 serialization are capped at 64 MiB; oversized answers fail before staging or persistence.
 Submission hashes stream the canonical JSON without allocating another copy of a reply.
 
-The waiter takes the same request lock before either consuming an answer or withdrawing the
+The waiter takes the same sidecar lock before either consuming an answer or withdrawing the
 question. An accepted save finishes before cancellation: a published answer wins, while a
 failed save lets cancellation withdraw the request. Before deleting the answer and request,
 the waiter confirms the receipt; a confirmation or directory-sync failure retains both files
@@ -104,11 +105,34 @@ as publication evidence. On Unix, receipt publication and saved-feed replacement
 parent directories. A retry of the exact published submission succeeds without repeating
 persistence, including after consumption. A different payload is refused once published.
 
+The request data stays readable while the separate coordination file is locked, including
+on Windows. Listing requests never acquires that lock, so persistence can call back into
+feed loading without waiting on its own reservation. Older pending requests acquire a
+sidecar on first use. Every holder rechecks the immutable request after acquiring the lock.
+Terminal cleanup removes or tombstones the request before removing its sidecar; request IDs
+are never reused, so neither a previously opened handle nor a recreated sidecar can revive
+an ended question. A failed cleanup may leave an unused sidecar, which the owned inbox keeps.
+
+Confirmed receipts are deliberately retained as delivery tombstones after consumption: their
+identity and answer hash distinguish an exact retry from a changed reply after both request
+and answer files are gone. Expiring them on a timer would break that retry guarantee. Each
+receipt is capped at 4 KiB and contains no copy of the reply text. They remain with this
+project's history and are removed with its owned inbox when the project is deleted; there is
+no age-based background cleanup. Unknown or malformed receipt files are left unchanged.
+Staged receipts referenced by saved feed rows are retained too: their current submission
+identity lets a stale writer distinguish its older reply from a later saved, unpublished
+reply. Removing that evidence on withdrawal would break the merge decision and could leave
+the newer words unprotected. Both states follow the owned inbox's project lifetime.
+
 Display readers project a clone of saved or live writer data on a worker. A receipt-bound row
 is shown answered only when its identity matches the readable answer or confirmed receipt.
 Otherwise its words remain visible with pending-delivery guidance and a still-waiting question
 remains answerable. Version 5 and earlier rows have no identity and keep their legacy meaning.
-Projection notices are not written back into the conversation. UI reply writes also run on a
+Only an absent request entry or an empty withdrawal tombstone proves that a question ended;
+an unreadable request is not treated as withdrawal. Before projecting a terminal request as
+withdrawn, the reader rechecks its delivery receipt to preserve concurrent confirmation.
+Projection notices are translated by the UI before literal question and reply values are
+inserted; CLI and MCP keep their English wording. They are not written back into the conversation. UI reply writes also run on a
 worker; a failed submission keeps the typed draft.
 
 Every feed save holds the permanent owner-only regular `<project>/inbox/feed.lock`, rereads the

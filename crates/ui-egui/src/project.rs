@@ -26,6 +26,7 @@ pub(crate) struct ConversationJobs {
     /// A queued request is not in the run's feed until a new run adopts it. Keep its display
     /// across reads and a failed queued start, whose saved request remains available to retry.
     queued: std::collections::BTreeMap<PathBuf, QueuedUser>,
+    language: Option<String>,
     /// A finished run's saved feed already includes these, but usage and completion still
     /// belong to the next poll. Synthetic queued-start failures never enter this list.
     bookkeeping: Vec<(PathBuf, RunEvent)>,
@@ -48,6 +49,16 @@ struct ConversationRead {
     retried: bool,
     /// Events after the live snapshot belong after it, even if its receipt read is slow.
     events: Vec<RunEvent>,
+}
+
+fn delivery_notice(notice: feed::DeliveryNotice<'_>) -> String {
+    match notice {
+        feed::DeliveryNotice::Unconfirmed { question, reply } => {
+            trf("Your reply to ‘{question}’ is saved, but its delivery isn't confirmed: {reply}", &[("question", question), ("reply", reply)])
+        }
+        feed::DeliveryNotice::Retry => tr("Retry these words while the question is still waiting. If it has ended, keep them for your next message."),
+        feed::DeliveryNotice::ReadFailed { reason } => trf("Delivery status couldn't be confirmed: {reason}", &[("reason", reason)]),
+    }
 }
 
 // ---- controller -------------------------------------------------------------------------------
@@ -148,7 +159,7 @@ impl CraftApp {
             rebuild::project::apply_new_project_fields(&mut ws, attached, engine.map(|b| b.stack()), budget, generate, draft.ai.as_deref())
                 .map_err(|e| e.for_people())?;
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
-            let feed = if attached { feed::for_display(&ws) } else { Vec::new() };
+            let feed = if attached { feed::for_display_with(&ws, delivery_notice) } else { Vec::new() };
             Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed })
         }));
     }
@@ -360,6 +371,7 @@ impl CraftApp {
     /// Receipt reads run on a worker. A live snapshot is attempted during polling so its
     /// events still reach usage, attention and completion handling on the same frame.
     pub(crate) fn read_conversation(&mut self, ws: &Workspace) {
+        self.conversation_jobs.language = Some(crate::i18n::language());
         self.remember_queued_user(&ws.root);
         let run = self.runs.get_mut(&ws.root);
         let from_run = run.as_ref().is_some_and(|run| run.is_running());
@@ -403,10 +415,10 @@ impl CraftApp {
         let job = self.jobs.spawn(tr("Read the conversation"), false, move |_| {
             let items = match live {
                 Some(mut items) => {
-                    feed::project_deliveries(&ws.root, &mut items);
+                    feed::project_deliveries_with(&ws.root, &mut items, delivery_notice);
                     items
                 }
-                None => feed::for_display(&ws),
+                None => feed::for_display_with(&ws, delivery_notice),
             };
             Ok(Done::ProjectFeed { root: ws.root, items })
         });
@@ -495,6 +507,13 @@ impl CraftApp {
     /// Every run's events: the open project's go to the screen (each run keeps its own
     /// project's feed). Queued runs start as others finish.
     pub fn poll_run(&mut self) {
+        let language = crate::i18n::language();
+        if self.conversation_jobs.language.as_ref().is_some_and(|previous| previous != &language)
+            && let Some(ws) = self.workspace.clone()
+        {
+            self.read_conversation(&ws);
+        }
+        self.conversation_jobs.language = Some(language);
         self.runs.set_limit(self.settings.build.parallel);
         let mut events = std::mem::take(&mut self.conversation_jobs.bookkeeping);
         let already_displayed = events.len();
@@ -1318,7 +1337,9 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             // it already is (#1107). A website keeps what's open: it isn't looked inside like this,
             // and nor is anything in Clean room.
             match &ws.manifest.target {
-                TargetRef::Local { path } if app.settings.deep_mode && app.view.active_target().is_none_or(|t| t.path != *path) => app.open_path(path.clone()),
+                TargetRef::Local { path } if app.settings.deep_mode && app.view.active_target().is_none_or(|t| t.path != *path) => {
+                    app.open_path_with(path.clone(), false);
+                }
                 _ => app.ensure_rail_loaded(),
             }
         }
@@ -2842,7 +2863,7 @@ mod tests {
         let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
         let inbox = Inbox::new(a.inbox_dir());
         let id = inbox.post(RequestKind::Question, "Which colour?", "", Vec::new(), true, None).unwrap();
-        let held = std::fs::OpenOptions::new().read(true).write(true).open(inbox.dir().join(format!("{id}.request.json"))).unwrap();
+        let held = craft_anything_platform::fs::open_lock_file(&inbox.dir().join(format!("{id}.request.lock")), true).unwrap();
         held.lock().unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.workspace = Some(a.clone());

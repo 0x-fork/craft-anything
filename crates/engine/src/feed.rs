@@ -2,7 +2,7 @@
 //! checklist, questions and checks. It's kept in the project folder (`feed.json`); a rebuild run
 //! appends to it as it goes (`ai::rebuild::feed`), and every client reads the same file.
 
-use crate::inbox::{Inbox, Request};
+use crate::inbox::{Inbox, Request, SubmissionStatus};
 use crate::workspace::{CheckResult, Status, Step, Workspace};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
@@ -254,43 +254,74 @@ pub fn load(ws: &Workspace) -> Vec<FeedItem> {
 /// Read a conversation for display on a worker. Saved staged replies stay in writer data,
 /// but only matching publication evidence lets a card say the answer was delivered.
 pub fn for_display(ws: &Workspace) -> Vec<FeedItem> {
+    for_display_with(ws, DeliveryNotice::english)
+}
+
+/// Read the same delivery projection with client-specific display wording. CLI and MCP use
+/// the English default; the UI translates these notices without changing stored feed data.
+pub fn for_display_with(ws: &Workspace, notice: impl FnMut(DeliveryNotice<'_>) -> String) -> Vec<FeedItem> {
     let mut items = load(ws);
-    project_deliveries(&ws.root, &mut items);
+    project_deliveries_with(&ws.root, &mut items, notice);
     items
+}
+
+/// Transient delivery wording, kept separate from the person's question and reply so clients
+/// can translate a stable template before inserting those literal values.
+pub enum DeliveryNotice<'a> {
+    Unconfirmed { question: &'a str, reply: &'a str },
+    Retry,
+    ReadFailed { reason: &'a str },
+}
+
+impl DeliveryNotice<'_> {
+    fn english(self) -> String {
+        match self {
+            Self::Unconfirmed { question, reply } => format!("Your reply to ‘{question}’ is saved, but its delivery isn't confirmed: {reply}"),
+            Self::Retry => "Retry these words while the question is still waiting. If it has ended, keep them for your next message.".into(),
+            Self::ReadFailed { reason } => format!("Delivery status couldn't be confirmed: {reason}"),
+        }
+    }
 }
 
 /// Project delivery evidence onto a fresh clone of writer data. This performs filesystem I/O;
 /// live UI callers run it on a worker, never while drawing or holding their feed mutex.
 pub fn project_deliveries(root: &Path, items: &mut Vec<FeedItem>) {
+    project_deliveries_with(root, items, DeliveryNotice::english);
+}
+
+/// Delivery projection with translated display-only notices, using the same publication
+/// evidence and waiting-request decisions as the English default.
+pub fn project_deliveries_with(root: &Path, items: &mut Vec<FeedItem>, mut notice: impl FnMut(DeliveryNotice<'_>) -> String) {
     let inbox = Inbox::new(root.join("inbox"));
     let mut notices = Vec::new();
-    let mut undelivered = Vec::new();
+    let mut withdrawn_rows = Vec::new();
     for (index, item) in items.iter_mut().enumerate() {
         let FeedItem::Ask { request, answer, submission: Some(submission) } = item else { continue };
         let Some(shown) = answer.as_ref() else { continue };
-        let status = inbox.submission_delivered(&request.id, submission);
-        if matches!(status, Ok(true)) {
+        let status = inbox.submission_status(&request.id, submission);
+        if matches!(status, Ok(SubmissionStatus::Delivered)) {
             continue;
         }
+        let withdrawn = matches!(status, Ok(SubmissionStatus::Withdrawn));
         let guidance = match status {
-            Err(error) => format!("{} {}", error.message, error.remediation.unwrap_or_default()),
-            _ => "Retry these words while the question is still waiting. If it has ended, keep them for your next message.".into(),
+            Err(error) => notice(DeliveryNotice::ReadFailed { reason: &error.for_people() }),
+            _ => notice(DeliveryNotice::Retry),
         };
         notices.push(FeedItem::Error {
-            message: format!("Your reply to ‘{}’ is saved, but its delivery isn't confirmed: {shown}", request.title),
+            message: notice(DeliveryNotice::Unconfirmed { question: &request.title, reply: shown }),
             remediation: Some(guidance),
             log: None,
         });
         *answer = None;
-        undelivered.push((index, request.id.clone()));
+        if withdrawn {
+            withdrawn_rows.push(index);
+        }
     }
     let pending = inbox.pending();
-    let waiting: HashSet<&str> = pending.iter().map(|request| request.id.as_str()).collect();
     // A withdrawn question keeps its saved words in the notice, not an answerable old card.
-    for (index, id) in undelivered.into_iter().rev() {
-        if !waiting.contains(id.as_str()) {
-            items.remove(index);
-        }
+    // Absence from a best-effort pending read is not evidence that the request ended.
+    for index in withdrawn_rows.into_iter().rev() {
+        items.remove(index);
     }
     // A historical or failed submission must not hide a request that is still waiting.
     for request in pending {
@@ -584,6 +615,51 @@ mod tests {
     // Existing format fixtures seed a writable value directly. Production writers retain load state.
     fn save(root: &Path, items: &[FeedItem]) -> Result<(), ToolError> {
         super::save(root, &mut LoadedFeed { items: items.to_vec(), not_loaded: None, damaged: None })
+    }
+
+    #[test]
+    fn delivery_notices_translate_templates_without_changing_saved_words() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep the words", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let id = inbox.post(RequestKind::Question, "Question {reply}", "", Vec::new(), true, None).unwrap();
+        let shown = "Reply {question}";
+        let answer = crate::inbox::Answer { text: Some(shown.into()), ..Default::default() };
+        assert!(
+            inbox
+                .answer_with(&id, &answer, shown, |request, submission| {
+                    record_submission(&ws, request, shown, submission)?;
+                    Err(ToolError::invalid("Publication was interrupted."))
+                })
+                .is_err()
+        );
+        let saved = std::fs::read(ws.root.join(FEED_FILE)).unwrap();
+        for unreadable in [false, true] {
+            if unreadable {
+                std::fs::write(ws.inbox_dir().join(format!("{id}.delivery.json")), b"malformed receipt").unwrap();
+            }
+            let translated = for_display_with(&ws, |notice| match notice {
+                DeliveryNotice::Unconfirmed { question, reply } => {
+                    craft_anything_platform::text::fill("Saved reply: {reply}; question: {question}", &[("reply", reply), ("question", question)])
+                }
+                DeliveryNotice::Retry => "Translated retry guidance".into(),
+                DeliveryNotice::ReadFailed { reason } => format!("Translated failure: {reason}"),
+            });
+            let (message, guidance) = translated
+                .iter()
+                .find_map(|item| match item {
+                    FeedItem::Error { message, remediation, .. } if message.starts_with("Saved reply:") => Some((message, remediation.as_deref().unwrap())),
+                    _ => None,
+                })
+                .expect("the projected notice uses the client's wording");
+            assert_eq!(message, "Saved reply: Reply {question}; question: Question {reply}", "inserted user text remains literal");
+            assert!(if unreadable { guidance.starts_with("Translated failure:") } else { guidance == "Translated retry guidance" });
+            assert_eq!(std::fs::read(ws.root.join(FEED_FILE)).unwrap(), saved, "translation never changes the saved reply or receipt identity");
+            if unreadable {
+                assert_eq!(std::fs::read(ws.inbox_dir().join(format!("{id}.delivery.json"))).unwrap(), b"malformed receipt");
+            }
+            assert!(translated.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id)));
+        }
     }
 
     #[test]

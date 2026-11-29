@@ -1,7 +1,7 @@
 //! First run: Welcome → Who builds (and answers) → Purpose → Done. Four short screens, all
 //! skippable. Making something needs a builder, so that's what the AI step sets up first.
 
-use crate::i18n::{tr, trf};
+use crate::i18n::tr;
 use crate::state::FirstRunStep;
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, icons, widgets};
@@ -173,31 +173,33 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
         ui.add_space(theme::space::SM);
     }
     ui.add_space(theme::space::XS);
-    let mut shown = 0;
-    for d in detected.iter().filter(|d| crate::detect_tabs::tab_of(d) == tab) {
-        brain_card(app, ui, d);
-        ui.add_space(theme::space::SM);
-        shown += 1;
-    }
-    if !app.detecting && shown == 0 && !detected.is_empty() {
-        ui.label(RichText::new(tr("Nothing of this kind was found.")).color(t.text_faint));
-    }
-    // Once an AI is added by its address, "we didn't find one" no longer applies.
-    if !app.detecting && detected.is_empty() && app.backends.is_empty() {
-        widgets::card(&t).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                icons::show(ui, "radar", theme::icon::XL, t.text_faint);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(tr("We didn't find an AI on this computer yet")).font(theme::medium(theme::BODY)));
-                    ui.label(RichText::new(tr("You can add a Claude, ChatGPT or OpenRouter key, a local model (Ollama, LM Studio) or an agent you already use, later in Settings → AI.")).color(t.text_dim));
+    if tab == crate::detect_tabs::DetectTab::Custom {
+        crate::settings_ui::server_form(app, ui);
+    } else {
+        let mut shown = 0;
+        for d in detected.iter().filter(|d| crate::detect_tabs::tab_of(d) == tab) {
+            brain_card(app, ui, d);
+            ui.add_space(theme::space::SM);
+            shown += 1;
+        }
+        if !app.detecting && shown == 0 && !detected.is_empty() {
+            ui.label(RichText::new(tr("Nothing of this kind was found.")).color(t.text_faint));
+        }
+        // Once an AI is added by its address, "we didn't find one" no longer applies.
+        if !app.detecting && detected.is_empty() && app.backends.is_empty() {
+            widgets::card(&t).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    icons::show(ui, "radar", theme::icon::XL, t.text_faint);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(tr("We didn't find an AI on this computer yet")).font(theme::medium(theme::BODY)));
+                        ui.label(RichText::new(tr("You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.")).color(t.text_dim));
+                    });
                 });
             });
-        });
-        ui.add_space(theme::space::SM);
+            ui.add_space(theme::space::SM);
+        }
     }
-    // A model server on another computer can't be found by looking here (#54, #98).
-    crate::settings_ui::server_form(app, ui);
     ui.add_space(theme::space::SM);
     // "No AI for now"
     let none_on = app.state.backend.is_none();
@@ -259,24 +261,13 @@ fn brain_card(app: &mut CraftApp, ui: &mut Ui, d: &Detected) {
         // different key can be stored without editing environment variables (#1358).
         if crate::detect_tabs::can_paste_key(d) && !configured {
             ui.add_space(theme::space::SM);
-            ui.horizontal(|ui| {
-                let key = app.key_inputs.entry(name.clone()).or_default();
-                let r = ui.add(
-                    egui::TextEdit::singleline(key)
-                        .id_salt(("first-run-detected-key", &name))
-                        .password(true)
-                        .hint_text(tr("Paste your API key (kept in your system keychain)"))
-                        .desired_width(ui.available_width() - 140.0)
-                        .frame(widgets::text_field_frame(&t)),
-                );
-                widgets::named(r, &trf("{name} key", &[("name", &name)]));
-                let key = key.trim().to_string();
-                if widgets::primary_icon(ui, None, "Connect", !key.is_empty()).clicked() && !key.is_empty() {
-                    // The key goes to the keychain; the app keeps no copy of it.
-                    app.key_inputs.remove(&name);
-                    app.add_backend(d.suggestion.clone(), Some(key));
-                }
-            });
+            let width = (ui.available_width() - 140.0).max(160.0);
+            crate::settings_ui::key_controls(
+                app,
+                ui,
+                d,
+                crate::settings_ui::KeyCard { hint: "Paste your API key (kept in your system keychain)", width, compact: false, connect: "Connect" },
+            );
         }
     });
 }
@@ -418,6 +409,7 @@ mod tests {
     fn short_guide_keeps_keyboard_navigation_above_the_window_edge() {
         let height = 250.0;
         let mut h = guide(FirstRunStep::Brain, egui::vec2(720.0, height), 1.0);
+        h.state_mut().state.detect_tab = Some(crate::detect_tabs::DetectTab::Custom);
         h.run_steps(3);
         let back = h.get_by_label("Back").rect();
         let next = h.get_by_label("Continue").rect();
@@ -467,6 +459,8 @@ mod tests {
         assert!(reasons[1].right() < selected.left(), "the path must end before Selected");
         assert!((select.right() - selected.right()).abs() < 1.0, "both actions stay anchored at the right edge of their card");
 
+        h.state_mut().state.detect_tab = Some(crate::detect_tabs::DetectTab::Custom);
+        h.run_steps(3);
         // AccessKit reports the full bounds even when a control is clipped below the fold.
         h.get_by_label("API key").scroll_to_me();
         h.run_steps(3);

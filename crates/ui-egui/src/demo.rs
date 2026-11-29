@@ -257,6 +257,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             awaiting_check: false,
             not_working_checks: 0,
             decompiled: false,
+            website_language: None,
         },
     }
 }

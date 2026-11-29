@@ -2,10 +2,11 @@
 //! build is good enough, generated art), Plugins (MCP servers), Safety.
 
 use crate::i18n::{LANGUAGES, tr, trf};
+use crate::model_pick::{self, Ask, Slot};
 use crate::state::SettingsTab;
 use crate::theme::{self, ThemeKind, Tokens};
-use crate::{CraftApp, Pick, icons, widgets};
-use craft_anything_ai::{BackendKind, BackendOptions};
+use crate::{CraftApp, Pick, ServerForm, icons, widgets};
+use craft_anything_ai::{BackendConfig, BackendKind, BackendOptions, Detected};
 use craft_anything_engine::Mode;
 use egui::{RichText, Ui, Vec2};
 use std::path::PathBuf;
@@ -467,6 +468,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     let (mut choose_program, mut usual_program, mut use_program) = (None, None, None);
     let mut check_agent = None;
     let mut save_folder = None;
+    let mut test = None;
     // Taken out while the rows borrow the app, and put back after them.
     let mut folder_drafts = std::mem::take(&mut app.folder_inputs);
     let mut key_drafts = std::mem::take(&mut app.backend_key_inputs);
@@ -509,7 +511,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     // An API's model has its own line below; an agent app is named by its `model`.
                     let what = if model_in_use.is_some() && b.kind != BackendKind::AgentCli { String::new() } else { format!(" · {}", b.model) };
                     let ssh = b.ssh_host.as_ref().map(|h| format!(" · ssh {h}")).unwrap_or_default();
-                    ui.add(egui::Label::new(RichText::new(format!("{:?}{what}{ssh}", b.kind)).color(t.text_faint).size(theme::CAPTION)).truncate());
+                    ui.add(egui::Label::new(RichText::new(format!("{}{what}{ssh}", kind_label(b))).color(t.text_faint).size(theme::CAPTION)).truncate());
                     // An agent app on this computer: which program runs it, for one installed
                     // where it isn't looked for (#53).
                     if b.kind == BackendKind::AgentCli && b.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty()) {
@@ -848,7 +850,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 } else if b.enabled && widgets::secondary(ui, None, "Build with this").clicked() {
                     builds = Some(Some(b.name.clone()));
                 }
-                // Who takes a game's files out in Deep mode (an API backend, e.g. Kimi K3).
+                // Who takes a game's files out in Deep mode (an API backend, such as one through OpenRouter).
                 if b.kind != BackendKind::AgentCli {
                     if app.extractor.as_ref() == Some(&b.name) {
                         if widgets::secondary(ui, Some("package"), "Extracts")
@@ -861,7 +863,9 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         extracts = Some(Some(b.name.clone()));
                     }
                 }
-                if b.kind == BackendKind::AgentCli && b.ssh_host.as_deref().is_none_or(|host| host.trim().is_empty()) {
+                // A local coding agent's Check asks it whether it's signed in; it stands in for Test.
+                let local_agent = b.kind == BackendKind::AgentCli && b.ssh_host.as_deref().is_none_or(|host| host.trim().is_empty());
+                if local_agent {
                     let pending = app.agent_connections.get(&b.name) == Some(&None);
                     ui.add_enabled_ui(!pending, |ui| {
                         if widgets::secondary(ui, None, if pending { "Checking" } else { "Check" }).clicked() {
@@ -878,6 +882,13 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 if widgets::secondary(ui, None, label).on_hover_text(tr(tip)).clicked() {
                     toggle = Some((b.name.clone(), !b.enabled));
                 }
+                if !local_agent {
+                    if matches!(app.row_tests.get(&b.name), Some(model_pick::RowTest::Running)) {
+                        ui.add_enabled_ui(false, |ui| widgets::secondary(ui, None, "Testing…"));
+                    } else if widgets::secondary(ui, None, "Test").clicked() {
+                        test = Some(b.name.clone());
+                    }
+                }
                 if confirming.as_ref() == Some(&b.name) {
                     // A key save or forget for this backend is still running: the save could
                     // write the key back after the backend and its key are gone.
@@ -891,6 +902,15 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     }
                 }
             });
+            match app.row_tests.get(&b.name) {
+                Some(model_pick::RowTest::Answered(r)) => {
+                    ui.add(egui::Label::new(RichText::new(model_pick::row_test_words(r)).color(t.success).size(theme::CAPTION)).truncate());
+                }
+                Some(model_pick::RowTest::Failed(e)) => {
+                    ui.add(egui::Label::new(RichText::new(e).color(t.danger).size(theme::CAPTION)).truncate()).on_hover_text(e);
+                }
+                _ => {}
+            }
             if !b.enabled {
                 ui.label(RichText::new(tr("Off")).color(t.text_faint).size(theme::CAPTION));
             }
@@ -927,6 +947,9 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     }
     if let Some(name) = check_agent {
         app.check_agent_connection(name);
+    }
+    if let Some(name) = test {
+        app.test_backend(&name);
     }
     if let Some(name) = choose_program {
         app.picking_program_for = Some(name);
@@ -997,9 +1020,13 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
         })
         .inner;
     ui.add_space(theme::space::XS);
+    if tab == crate::detect_tabs::DetectTab::Custom {
+        server_form(app, ui);
+        return;
+    }
     if detected.is_empty() && !app.detecting {
         ui.label(
-            RichText::new(tr("Nothing found yet. We look for API keys, local model servers (Ollama, LM Studio) and agent apps you already have. One on another port or computer can be added by its address below."))
+            RichText::new(tr("Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab."))
                 .color(t.text_faint),
         );
     }
@@ -1063,101 +1090,246 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
             // Hosted API providers accept a pasted key even when the environment already has one,
             // so a different key can be stored without editing environment variables (#1358).
             if crate::detect_tabs::can_paste_key(&d) && !configured {
-                controls(ui, |ui| {
-                    let key = app.key_inputs.entry(d.suggestion.name.clone()).or_default();
-                    let r = ui.add(
-                        egui::TextEdit::singleline(key)
-                            .id_salt(("detected-key", &d.suggestion.name))
-                            .password(true)
-                            .hint_text(tr("API key (stored in your system keychain)"))
-                            .desired_width((ui.available_width() - FRAME).clamp(0.0, 260.0))
-                            .frame(widgets::text_field_frame_compact(&Tokens::get(ui.ctx()))),
-                    );
-                    widgets::named(r, &trf("{name} key", &[("name", &d.suggestion.name)]));
-                    let k = key.trim().to_string();
-                    if widgets::primary_icon(ui, None, if d.needs_key { "Add" } else { "Add with key" }, !k.is_empty()).clicked() && !k.is_empty() {
-                        // The key goes to the keychain; the app keeps no copy of it.
-                        app.key_inputs.remove(&d.suggestion.name);
-                        app.add_backend(d.suggestion.clone(), Some(k));
-                    }
-                });
+                let width = (ui.available_width() - FRAME).clamp(0.0, 260.0);
+                key_controls(
+                    app,
+                    ui,
+                    &d,
+                    KeyCard {
+                        hint: "API key (stored in your system keychain)",
+                        width,
+                        compact: true,
+                        connect: if d.needs_key { "Add" } else { "Add with key" },
+                    },
+                );
             }
         });
         ui.add_space(theme::space::SM);
     }
-    server_form(app, ui);
 }
 
-/// An AI that "Look for AI" can't find: a server on another computer or a hosted service, added by
-/// its address (#54, #98). The server is asked for its models before it's added.
-/// The first run's AI step shows it too.
-pub(crate) fn server_form(app: &mut CraftApp, ui: &mut Ui) {
+/// What a row of Settings → AI says an AI is: its kind, and for a custom endpoint where it is.
+fn kind_label(b: &BackendConfig) -> String {
+    let kind = tr(b.kind.label());
+    let host = b.base_url.as_deref().and_then(|u| u.split_once("://")).and_then(|(_, rest)| rest.split('/').next()).filter(|h| !h.is_empty());
+    match (b.kind, host) {
+        (BackendKind::OpenaiCompatible, Some(host)) => format!("{kind} · {host}"),
+        _ => kind,
+    }
+}
+
+/// How a card that asks for a key looks: its field, and the button that adds it.
+pub(crate) struct KeyCard {
+    pub hint: &'static str,
+    pub width: f32,
+    pub compact: bool,
+    pub connect: &'static str,
+}
+
+/// The key field of a card, then (once a key has been pasted) the models it offers, then the button
+/// that adds the AI with the one chosen. First run and Settings share it.
+pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: KeyCard) {
     let t = Tokens::get(ui.ctx());
-    ui.add_space(theme::space::LG);
-    widgets::caption(ui, "Add an AI by its address");
-    ui.label(RichText::new(tr("Ollama or LM Studio on another computer, or any service that speaks the OpenAI API.")).color(t.text_faint).size(theme::CAPTION));
-    ui.add_space(theme::space::XS);
-    let form = &mut app.server_form;
-    let field_width = (ui.available_width() - FRAME).max(0.0);
-    let field = |ui: &mut Ui, text: &mut String, hint: &str, width: f32, name: &str, secret: bool| {
-        let r = ui.add(
-            egui::TextEdit::singleline(text)
-                .password(secret)
-                .hint_text(tr(hint))
-                .desired_width(width.min(field_width))
-                .frame(widgets::text_field_frame_compact(&t)),
-        );
-        widgets::named(r, &tr(name));
+    let name = d.suggestion.name.clone();
+    let key = {
+        let key = app.key_inputs.entry(name.clone()).or_default();
+        let frame = if card.compact { widgets::text_field_frame_compact(&t) } else { widgets::text_field_frame(&t) };
+        let salt = if card.compact { "detected-key" } else { "first-run-detected-key" };
+        let r = ui.add(egui::TextEdit::singleline(key).id_salt((salt, &name)).password(true).hint_text(tr(card.hint)).desired_width(card.width).frame(frame));
+        widgets::named(r, &trf("{name} key", &[("name", &name)]));
+        key.trim().to_string()
     };
-    controls(ui, |ui| {
-        field(ui, &mut form.name, "name, e.g. Studio box", 150.0, "AI name", false);
-        let w = (ui.available_size_before_wrap().x - FRAME).max(120.0);
-        field(ui, &mut form.address, "address, e.g. http://192.168.1.20:11434/v1", w, "Server address", false);
-    });
-    // A model picked from one server's list goes once the address is another, before Add can send
-    // it there (a model the server hasn't got may start a download). One typed by hand stays.
-    if let Some((from, picked)) = form.picked.take() {
-        let still_picked = form.model.trim() == picked;
-        if from == form.address.trim() && still_picked {
-            form.picked = Some((from, picked));
-        } else if still_picked {
-            form.model.clear();
-        }
-    }
-    // One server at a time: pressing Add again while it's asked would only start a second wait.
-    let ready = !form.name.trim().is_empty() && !form.address.trim().is_empty() && form.connecting.is_none();
-    let mut add = false;
-    controls(ui, |ui| {
-        field(ui, &mut form.model, "model (optional)", 150.0, "Model", false);
-        // Room for the Add button after it.
-        let w = (ui.available_size_before_wrap().x - FRAME - 90.0).max(120.0);
-        field(ui, &mut form.key, "API key, if it needs one", w, "API key", true);
-        add = widgets::primary_icon(ui, Some("plus"), "Add", ready).clicked() && ready;
-    });
-    // The server listed several chat models and didn't say which is loaded: the person chooses
-    // (#1434). A list for another address is out of date and isn't offered.
-    if let Some((address, models)) = form.choices.as_ref().filter(|(a, _)| *a == form.address.trim()) {
-        controls(ui, |ui| {
-            ui.label(RichText::new(tr("This server lists several chat models. Choose one:")).color(t.text_faint).size(theme::CAPTION));
-            let shown = if form.model.trim().is_empty() { tr("Choose a model") } else { form.model.clone() };
-            let r = widgets::dropdown("server-model-choice").width(ui.available_size_before_wrap().x).selected_text(shown).truncate().show_ui(ui, |ui| {
-                for m in models {
-                    if widgets::menu_item_truncated(ui, form.model.trim() == m, m.as_str()).on_hover_text(m).clicked() {
-                        form.model = m.clone();
-                        form.picked = Some((address.clone(), m.clone()));
-                    }
-                }
+    let ask = model_pick::key_looks_real(&key).then(|| Ask { kind: d.suggestion.kind, base_url: d.suggestion.base_url.clone(), key: key.clone() });
+    let listing = ask.is_some();
+    let slot = Slot::Card(name.clone());
+    model_pick::drive(app, ui, &slot, ask, &d.suggestion.model, model_pick::Start::Chat);
+    ui.add_space(theme::space::XS);
+    let mut connect = false;
+    let height = 32.0;
+    // The picker and the button on one row, one vertical centre, however the window is sized.
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        connect = widgets::primary_icon(ui, None, card.connect, !key.is_empty()).clicked() && !key.is_empty();
+        if listing {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x).max(80.0);
+            // A drop-down grows downward from the top of its slot, so it is made as tall as the
+            // button (its padding takes up the difference) and both start at the row's top.
+            let line = widgets::label_galley(ui, "Ag", theme::CAPTION + 1.0, egui::Color32::PLACEHOLDER).size().y;
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                ui.spacing_mut().button_padding.y = ((height - line) / 2.0).max(0.0);
+                model_pick::model_picker(ui, ("card-model", &name), model_pick::choice_mut(app, &slot), width);
             });
-            // Named for screen readers (and found by it in tests); the value is the model shown.
-            widgets::named(r.response, "Choose a model");
-        });
+        }
+    });
+    if listing {
+        model_pick::status_line(ui, model_pick::choice_mut(app, &slot), None);
     }
+    if connect {
+        let mut config = d.suggestion.clone();
+        let chosen = model_pick::choice_mut(app, &slot).chosen().to_string();
+        if !chosen.is_empty() {
+            config.model = chosen;
+        }
+        // The key goes to the keychain; the app keeps no copy of it.
+        app.key_inputs.remove(&name);
+        app.card_models.remove(&name);
+        app.add_backend(config, Some(key));
+    }
+}
+
+/// The AI the form describes, and the key typed for it. `None` when its service is unknown.
+pub(crate) fn form_config(form: &ServerForm) -> Option<(BackendConfig, Option<String>)> {
+    let services = craft_anything_ai::providers::services();
+    let s = services.get(form.service)?;
+    let typed = form.name.trim();
+    let name = if typed.is_empty() && !s.needs_address { s.name.to_string() } else { typed.to_string() };
+    let base_url = if s.needs_address { Some(form.address.trim().trim_end_matches('/').to_string()) } else { s.base_url.map(str::to_string) };
+    let model = Some(form.choice.chosen()).filter(|m| !m.is_empty()).unwrap_or(s.default_model).to_string();
+    let model = if s.needs_address && form.choice.chosen().is_empty() { String::new() } else { model };
+    let key = Some(form.key.trim().to_string()).filter(|k| !k.is_empty());
+    Some((BackendConfig { name, kind: s.kind, model, base_url, ssh_host: None, enabled: true }, key))
+}
+
+/// A fingerprint of what a test was for, so its answer isn't shown for a form that has changed since.
+pub(crate) fn form_signature(form: &ServerForm) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (form.service, form.address.trim(), form.key.trim(), form.choice.chosen()).hash(&mut h);
+    h.finish()
+}
+
+fn form_address(address: &str) -> &str {
+    address.trim().trim_end_matches('/')
+}
+
+/// What the form asks the service for its models with, once there is enough to ask.
+fn form_ask(form: &ServerForm, service: &craft_anything_ai::providers::Service) -> Option<Ask> {
+    let key = form.key.trim().to_string();
+    if service.needs_address {
+        let address = form_address(&form.address);
+        let web = address.split_once("://").is_some_and(|(scheme, rest)| matches!(scheme, "http" | "https") && !rest.is_empty());
+        // The key goes only to the address it was typed or tested with.
+        let key = if form_address(&form.key_address) == address { key } else { String::new() };
+        return web.then(|| Ask { kind: service.kind, base_url: Some(address.to_string()), key });
+    }
+    // A hosted service is asked only once the key looks whole, as on the key cards: a pause while
+    // typing never sends part of a key.
+    model_pick::key_looks_real(&key).then(|| Ask { kind: service.kind, base_url: service.base_url.map(str::to_string), key })
+}
+
+/// A field label painted in the form's left column (painted, so a screen reader gets each field's
+/// own name from the field, not a second copy from here).
+/// `add` gets the width the control gets (all rows share it: from the field column to the form's
+/// right edge) and returns the control's rect, which the label is centred on.
+fn form_row(ui: &mut Ui, label_w: f32, label: &str, add: impl FnOnce(&mut Ui, f32) -> egui::Rect) {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        let left = ui.cursor().left();
+        ui.add_space(label_w);
+        let rect = add(ui, ui.available_width());
+        let g = widgets::label_galley(ui, &tr(label), theme::CAPTION, t.text_dim);
+        ui.painter().galley_with_override_text_color(egui::pos2(left, rect.center().y - g.size().y / 2.0), g, t.text_dim);
+    });
+}
+
+/// An AI that "Look for AI" can't find: a server on this network, another computer's, or a hosted
+/// service with its key. Models are looked for once the address or key is typed; nothing is saved
+/// until Add. The first run's AI step shows it too, on its Custom endpoint tab.
+pub(crate) fn server_form(app: &mut CraftApp, ui: &mut Ui) {
+    // Left-aligned wherever it is shown (the first run's column centres what it holds).
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| server_form_body(app, ui));
+}
+
+fn server_form_body(app: &mut CraftApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let services = craft_anything_ai::providers::services();
+    ui.add_space(theme::space::SM);
+    widgets::caption(ui, "Custom LLM endpoint");
+    ui.label(
+        RichText::new(tr("Any engine that speaks the OpenAI API, such as llama.cpp, or a hosted service with its key."))
+            .color(t.text_faint)
+            .size(theme::CAPTION),
+    );
+    ui.add_space(theme::space::SM);
+    let service_at = app.server_form.service.min(services.len().saturating_sub(1));
+    let Some(service) = services.get(service_at) else { return };
+    // One left edge: the label column is as wide as the widest translated label.
+    let label_w = ["Service", "Name", "Address", "API key", "Model"]
+        .iter()
+        .map(|l| widgets::label_galley(ui, &tr(l), theme::CAPTION, t.text_dim).size().x)
+        .fold(0.0_f32, f32::max)
+        .ceil()
+        + 12.0;
+    let field = |ui: &mut Ui, w: f32, text: &mut String, hint: &str, name: &str, secret: bool| {
+        let r = ui.add(egui::TextEdit::singleline(text).password(secret).hint_text(tr(hint)).desired_width(w).frame(widgets::text_field_frame_compact(&t)));
+        widgets::named(r, name).rect
+    };
+    let form = &mut app.server_form;
+    form_row(ui, label_w, "Service", |ui, w| {
+        let r = egui::ComboBox::from_id_salt("endpoint-service").icon(widgets::combo_icon).width(w).selected_text(service.name).show_ui(ui, |ui| {
+            for (i, s) in services.iter().enumerate() {
+                if ui.selectable_label(i == service_at, s.name).clicked() && i != service_at {
+                    // The name follows the service unless the person typed their own.
+                    if form.name.trim().is_empty() || form.name.trim() == service.name {
+                        form.name = if s.needs_address { String::new() } else { s.name.to_string() };
+                    }
+                    form.service = i;
+                    form.test = None;
+                    // The old service's list, pick and key would otherwise go to the new one's address
+                    // (the key with the next model listing, unasked).
+                    form.choice = Default::default();
+                    form.key.clear();
+                }
+            }
+        });
+        widgets::named(r.response, "Service").rect
+    });
+    form_row(ui, label_w, "Name", |ui, w| field(ui, w, &mut form.name, "e.g. Home server", "AI name", false));
+    if service.needs_address {
+        form_row(ui, label_w, "Address", |ui, w| field(ui, w, &mut form.address, "e.g. http://192.168.1.20:8080/v1", "Server address", false));
+    }
+    let key_before = form.key.clone();
+    form_row(ui, label_w, "API key", |ui, w| field(ui, w, &mut form.key, "if it needs one", "API key", true));
+    if form.key != key_before {
+        form.key_address = form.address.clone();
+    }
+    let ask = form_ask(form, service);
+    // Test needs only what the listing needs; Add also needs a name.
+    let can_test = ask.is_some();
+    let default_model = service.default_model;
+    // Taken out while the form's other fields are drawn, and put back after.
+    let mut choice = std::mem::take(&mut form.choice);
+    form_row(ui, label_w, "Model", |ui, w| model_pick::model_picker(ui, "endpoint", &mut choice, w));
+    form.choice = choice;
+    // An own server picks its chat model itself (the one it has loaded) unless the person names one.
+    let start = if service.needs_address { model_pick::Start::Automatic } else { model_pick::Start::Chat };
+    model_pick::drive(app, ui, &Slot::Form, ask, default_model, start);
+    let form = &mut app.server_form;
+    // The status line keeps its height: nothing moves when text appears.
+    let signature = form_signature(form);
+    let line = form.test.as_ref().filter(|t| t.signature == signature).map(|t| t.line.clone());
+    let ready = !form.name.trim().is_empty() || !service.needs_address;
+    let ready = ready && if service.needs_address { !form.address.trim().is_empty() } else { !form.key.trim().is_empty() };
+    // One server at a time: pressing Add again while it's asked would only start a second wait.
+    let addable = ready && form.connecting.is_none();
+    let (mut add, mut test) = (false, false);
+    ui.add_space(theme::space::XS);
+    // One fixed-height row: the status on the left from the field column, the buttons on the right.
+    let gap = ui.spacing().item_spacing.x;
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 34.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let added = widgets::primary_icon(ui, Some("plus"), "Add", addable);
+        add = added.clicked() && addable;
+        test = ui.add_enabled_ui(can_test, |ui| widgets::secondary(ui, Some("activity"), "Test")).inner.clicked() && can_test;
+        let width = ui.available_width() - label_w - gap;
+        model_pick::status_line_w(ui, &form.choice, line.as_ref(), width, false);
+    });
     // A server still starting or loading a model may take up to a minute to answer: say it's being
     // asked and for how long, so the form doesn't look like nothing happened (#1429).
     let mut stop = None;
     if let Some((job, name, started)) = &form.connecting {
         let seconds = started.elapsed().as_secs().to_string();
         ui.horizontal(|ui| {
+            // From the field column, like the status line above it.
+            ui.add_space(label_w + gap - ui.spacing().item_spacing.x);
             ui.add(widgets::Spinner::new().size(theme::CAPTION).color(t.accent));
             ui.label(
                 RichText::new(trf("Connecting to {name}… {seconds} s", &[("name", name), ("seconds", &seconds)])).color(t.text_faint).size(theme::CAPTION),
@@ -1175,6 +1347,11 @@ pub(crate) fn server_form(app: &mut CraftApp, ui: &mut Ui) {
     }
     if add {
         app.add_server();
+    }
+    if test {
+        // Testing sends the key to this address, so the listing may use it there too.
+        app.server_form.key_address = app.server_form.address.clone();
+        app.test_endpoint();
     }
 }
 
@@ -1237,8 +1414,12 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
         let current = table.image_model(a.image_model.as_deref()).or_else(|_| table.image_model(None)).map(|m| m.name.clone()).unwrap_or_default();
         widgets::dropdown("image-model").selected_text(current).show_ui(ui, |ui| {
             for m in table.images() {
-                let price = crate::usage::asset_cost_words(m.cost(craft_anything_engines::assets::Shape::Square));
-                let label = format!("{} · {} {}", m.name, price, tr("a picture"));
+                let cost = m.cost(craft_anything_engines::assets::Shape::Square);
+                let label = if cost > 0.0 {
+                    format!("{} · {} {}", m.name, crate::usage::asset_cost_words(cost), tr("a picture"))
+                } else {
+                    format!("{} · {}", m.name, tr("on your server"))
+                };
                 let on = a.image_model.as_deref() == Some(m.id.as_str());
                 if widgets::menu_item(ui, on, label).on_hover_text(&m.licence).clicked() && !on {
                     a.image_model = Some(m.id.clone());
@@ -1247,9 +1428,84 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
             }
         });
     });
+    if table.image_model(app.settings.assets.image_model.as_deref()).is_ok_and(|m| m.id == craft_anything_engines::assets::comfyui::ID) {
+        changed |= comfy_rows(app, ui);
+    }
     if changed {
         app.settings_changed();
     }
+}
+
+/// The picture model is ComfyUI: where the server is, which checkpoint, an optional workflow, and
+/// a Test. Fields share the label column and width. Test also lists available checkpoints.
+/// Returns true when a setting changed.
+fn comfy_rows(app: &mut CraftApp, ui: &mut Ui) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let mut changed = false;
+    let label_w = ["Address", "Checkpoint", "Workflow"]
+        .iter()
+        .map(|l| widgets::label_galley(ui, &tr(l), theme::CAPTION, t.text_dim).size().x)
+        .fold(0.0_f32, f32::max)
+        .ceil()
+        + 12.0;
+    ui.add_space(theme::space::SM);
+    ui.scope(|ui| {
+        ui.set_max_width(480.0);
+        let field = |ui: &mut Ui, w: f32, text: &mut String, hint: &str, name: &str| {
+            let r = ui.add(egui::TextEdit::singleline(text).hint_text(tr(hint)).desired_width(w).frame(widgets::text_field_frame_compact(&t)));
+            (widgets::named(r.clone(), name).rect, r.changed())
+        };
+        let address = &mut app.settings.assets.comfyui.address;
+        form_row(ui, label_w, "Address", |ui, w| {
+            let (rect, edited) = field(ui, w, address, "e.g. http://192.168.1.20:8188", "ComfyUI address");
+            changed |= edited;
+            rect
+        });
+        let address = &app.settings.assets.comfyui.address;
+        model_pick::bind_comfy_address(&mut app.comfy_form, address);
+        let can_test = craft_anything_engines::assets::comfyui::clean_address(address).is_ok();
+        // The saved checkpoint is what the picker starts on, before any list has come.
+        let saved = app.settings.assets.comfyui.checkpoint.clone();
+        let choice = &mut app.comfy_form.choice;
+        if choice.typed_model.is_empty() && choice.picked.is_empty() && !saved.is_empty() {
+            choice.typed_model.clone_from(&saved);
+            choice.picked = saved.clone();
+        }
+        let mut choice = std::mem::take(&mut app.comfy_form.choice);
+        form_row(ui, label_w, "Checkpoint", |ui, w| model_pick::model_picker(ui, "comfy-checkpoint", &mut choice, w));
+        app.comfy_form.choice = choice;
+        let c = &mut app.settings.assets.comfyui;
+        let mut workflow = c.workflow.clone().unwrap_or_default();
+        form_row(ui, label_w, "Workflow", |ui, w| {
+            let (rect, edited) = field(ui, w, &mut workflow, "API-format workflow JSON, optional", "ComfyUI workflow");
+            if edited {
+                c.workflow = (!workflow.trim().is_empty()).then_some(workflow);
+                changed = true;
+            }
+            rect
+        });
+        let picked = app.comfy_form.choice.chosen().to_string();
+        if picked != app.settings.assets.comfyui.checkpoint {
+            app.settings.assets.comfyui.checkpoint = picked;
+            changed = true;
+        }
+        let signature = model_pick::comfy_signature(&app.settings.assets.comfyui.address);
+        let line = app.comfy_form.test.as_ref().filter(|x| x.signature == signature).map(|x| x.line.clone());
+        let mut test = false;
+        ui.add_space(theme::space::XS);
+        let gap = ui.spacing().item_spacing.x;
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Greyed out until the address looks like a web address, as on the AI form.
+            test = ui.add_enabled_ui(can_test, |ui| widgets::secondary(ui, Some("activity"), "Test")).inner.clicked() && can_test;
+            let width = ui.available_width() - label_w - gap;
+            model_pick::status_line_w(ui, &app.comfy_form.choice, line.as_ref(), width, true);
+        });
+        if test {
+            app.test_comfyui();
+        }
+        ui.label(RichText::new(tr("No key needed; pictures are made on your server.")).color(t.text_faint).size(theme::CAPTION));
+    });
+    changed
 }
 
 /// Plugins: external MCP servers (`[[plugins.mcp]]`) and WASM components (`[[plugins.wasm]]`),
@@ -1501,6 +1757,34 @@ mod tests {
         assert_eq!(add_options(&ssh, true, Some(&saved), Some("/typed")).command.as_deref(), Some("/typed"), "a typed one wins");
         let local = BackendConfig { ssh_host: None, ..ssh.clone() };
         assert!(add_options(&local, false, None, Some("/x")).command.is_none(), "a local agent has no remote command");
+    }
+
+    /// A hosted service's models are listed only once its key looks whole, never on part of one.
+    #[test]
+    fn a_hosted_service_is_never_asked_with_part_of_a_key() {
+        let services = craft_anything_ai::providers::services();
+        let hosted = services.iter().find(|s| !s.needs_address).expect("a hosted service");
+        let ask = |key: &str| form_ask(&ServerForm { key: key.into(), ..Default::default() }, hosted);
+        assert!(ask("").is_none() && ask("sk-or").is_none(), "part of a key");
+        assert_eq!(ask(" sk-test-0000 ").map(|a| a.key), Some("sk-test-0000".to_string()));
+    }
+
+    /// On a server of the person's own, the key is listed with only at the address it was typed
+    /// or tested with: editing the address afterwards never sends it to the new host.
+    #[test]
+    fn an_own_servers_key_stays_with_its_address() {
+        let services = craft_anything_ai::providers::services();
+        let own = services.iter().find(|s| s.needs_address).expect("your own server");
+        let form = |address: &str, key_address: &str| ServerForm {
+            address: address.into(),
+            key: "sk-test-0000".into(),
+            key_address: key_address.into(),
+            ..Default::default()
+        };
+        let key = |f: ServerForm| form_ask(&f, own).map(|a| a.key);
+        assert_eq!(key(form("http://10.0.0.20:8080/v1", "http://10.0.0.20:8080/v1/")).as_deref(), Some("sk-test-0000"));
+        assert_eq!(key(form("http://10.0.0.2", "http://10.0.0.20:8080/v1")).as_deref(), Some(""), "a half-typed host");
+        assert_eq!(key(form("http://other-host/v1", "")).as_deref(), Some(""), "typed before any address");
     }
 
     /// Settings that couldn't be loaded say so where the person is looking, with the file's name.
@@ -1774,6 +2058,34 @@ mod tests {
         assert!(!app.backend_key_inputs.contains_key("OpenAI"), "a successful forget clears it");
     }
 
+    /// Check and Test both ask the same question, so a row offers one of them: Check on a local
+    /// coding agent, Test on everything else.
+    #[test]
+    fn a_row_offers_check_or_test_never_both() {
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        let row = |name: &str, kind| BackendConfig { name: name.into(), kind, model: "m".into(), base_url: None, ssh_host: None, enabled: true };
+        let labels = |app: &mut CraftApp| {
+            let context = egui::Context::default();
+            theme::install_fonts(&context);
+            let mut output = context.run_ui(Default::default(), |ui| ai(app, ui));
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        app.backends = vec![row("Local agent", BackendKind::AgentCli)];
+        let shown = labels(&mut app);
+        assert!(shown.iter().any(|l| l == "Check") && !shown.iter().any(|l| l == "Test"), "{shown:?}");
+        app.backends = vec![row("Hosted", BackendKind::OpenaiCompatible)];
+        let shown = labels(&mut app);
+        assert!(shown.iter().any(|l| l == "Test") && !shown.iter().any(|l| l == "Check"), "{shown:?}");
+    }
+
     /// A failed worker frees only its own Check button; unrelated pending/results remain intact.
     #[test]
     fn failed_agent_check_workers_can_be_retried_without_clearing_other_checks() {
@@ -1973,7 +2285,7 @@ mod tests {
         app.hub.add_backend(config, None).unwrap();
         app.state.backend = Some("Box".into());
         let started = app.backend_choices;
-        app.send("Hi");
+        app.send("Hi", false);
         assert!(app.conversation.is_some(), "the chat started");
         app.handle_done(Finished {
             job: 0,
@@ -1983,7 +2295,7 @@ mod tests {
         assert!(app.conversation.is_some(), "the chat keeps going");
         // A follow-up in a chat that started before the add counts the same way.
         let started = app.backend_choices;
-        app.send("And then?");
+        app.send("And then?", false);
         app.handle_done(Finished {
             job: 0,
             result: Ok(Done::BackendAdded { name: "Laptop".into(), result: Ok(()), choices: started, address: String::new(), submitted_command: None }),
@@ -2046,8 +2358,9 @@ mod model_options_tests {
             .join("\n")
     }
 
-    /// #1434: a server that lists several chat models and doesn't say which is loaded offers them
-    /// to choose from; the choice fills the model field, and a list for another address isn't shown.
+    /// #1434: a server that lists several chat models and doesn't say which is loaded hands them to
+    /// the form's model list, which keeps reading Automatic until the person picks one; a list for
+    /// another address, or from a stale request, is not taken.
     #[test]
     fn a_server_with_several_models_offers_them_to_choose_from() {
         const A: &str = "http://127.0.0.1:0/v1";
@@ -2066,37 +2379,33 @@ mod model_options_tests {
         };
         ask(&mut app, 7);
         app.handle_done(answer(7, A, Err(refused())));
-        let choices = app.server_form.choices.clone().expect("offered");
-        assert_eq!(choices, (A.to_string(), vec!["deepseek-r1:8b".to_string(), "qwen3:8b".to_string()]));
-        let text = draw(&mut app);
-        assert!(text.contains("This server lists several chat models. Choose one:") && text.contains("Choose a model"), "{text}");
-        app.server_form.model = "qwen3:8b".into();
+        assert_eq!(app.server_form.choice.models, ["deepseek-r1:8b", "qwen3:8b"]);
+        assert!(app.server_form.choice.chosen().is_empty(), "nothing is picked for the person");
+        app.server_form.choice.picked = "qwen3:8b".into();
         assert!(draw(&mut app).contains("qwen3:8b"), "the choice shows");
-        app.server_form.address = "http://127.0.0.1:0/other/v1".into();
-        assert!(!draw(&mut app).contains("Choose one"), "another address's list isn't offered");
 
         // Review of #1436: the address is changed to B while A is still answering. A's list is
-        // A's, so it isn't offered for B (where picking from it would ask B for A's model).
+        // A's, so it isn't offered for B.
         app.server_form = crate::ServerForm { name: "Npu".into(), address: A.into(), ..Default::default() };
         ask(&mut app, 8);
         app.server_form.address = "http://127.0.0.1:0/b/v1".into();
         app.handle_done(answer(8, A, Err(refused())));
-        assert!(app.server_form.choices.is_none(), "a list for the address that was asked, not the one shown");
-        assert!(!draw(&mut app).contains("Choose one"));
+        assert!(app.server_form.choice.models.is_empty(), "a list for the address that was asked, not the one shown");
 
         // An answer to an older Add, replaced by a newer one, is stale and offers nothing.
         app.server_form = crate::ServerForm { name: "Npu".into(), address: A.into(), ..Default::default() };
         ask(&mut app, 10);
         app.handle_done(answer(9, A, Err(refused())));
-        assert!(app.server_form.choices.is_none(), "a stale request's list isn't offered");
+        assert!(app.server_form.choice.models.is_empty(), "a stale request's list isn't offered");
         assert!(app.server_form.connecting.is_some(), "the newer request is still waited for");
 
-        // Another failure of the form's request clears a list it offered before.
+        // The form's own request offers the list; an unrelated failure adds none.
         app.handle_done(answer(10, A, Err(refused())));
-        assert!(app.server_form.choices.is_some());
+        assert!(!app.server_form.choice.models.is_empty());
+        app.server_form = crate::ServerForm { name: "Npu".into(), address: A.into(), ..Default::default() };
         ask(&mut app, 11);
         app.handle_done(answer(11, A, Err(craft_anything_engine::evidence::ToolError::invalid("down"))));
-        assert!(app.server_form.choices.is_none(), "an unrelated failure leaves no old list");
+        assert!(app.server_form.choice.models.is_empty(), "an unrelated failure leaves no list");
     }
 
     /// #1429: while a server is asked for its models the form says so, with the seconds waited, and
@@ -2375,7 +2684,7 @@ mod model_options_tests {
         let enabled_adds = h.query_all_by_label("Add").filter(|n| !n.accesskit_node().is_disabled()).count();
         assert_eq!(enabled_adds, 3, "OpenAI, Requesty and Ollama each have one enabled environment/direct Add button");
         let disabled_adds = h.query_all_by_label("Add").filter(|n| n.accesskit_node().is_disabled()).count();
-        assert_eq!(disabled_adds, 2, "needs_key Gemini card and empty manual server form each show a disabled Add button");
+        assert_eq!(disabled_adds, 1, "only the Gemini card needs a key on the Providers tab");
         let key_adds: Vec<_> = h.query_all_by_label("Add with key").collect();
         assert_eq!(key_adds.len(), 2, "OpenAI and Requesty each have a distinct Add with key button");
         assert!(key_adds[0].accesskit_node().is_disabled(), "Add with key is disabled while empty");
@@ -2443,6 +2752,13 @@ mod model_options_tests {
         h.get_by_label("Harnesses (1)").click();
         h.run_steps(2);
         assert!(h.query_by_label("Claude Code key").is_none(), "harnesses must not show an API key field");
+
+        // The empty manual form still has a disabled Add, but belongs to its own tab.
+        h.get_by_label("Custom endpoint").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Custom endpoint").click();
+        h.run_steps(3);
+        assert!(h.get_by_label("Add").accesskit_node().is_disabled(), "the empty Custom endpoint form cannot be added");
     }
 
     /// #1358: first-run Brain step uses the same rule as Settings → AI for pasting a custom key on

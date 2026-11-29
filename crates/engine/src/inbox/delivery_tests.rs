@@ -25,6 +25,10 @@ fn saved_answer(items: &[FeedItem], id: &str) -> Option<(String, Option<String>)
     })
 }
 
+fn waiting_card(items: &[FeedItem], id: &str) -> bool {
+    items.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id))
+}
+
 #[test]
 fn persistence_failure_leaves_the_request_waiting_without_publishing() {
     let (_dir, ws, inbox) = workspace();
@@ -89,6 +93,145 @@ fn a_busy_feed_reports_failure_before_answer_publication() {
 }
 
 #[test]
+fn a_reserved_request_stays_listed_during_reentrant_feed_persistence() {
+    for succeeds in [false, true] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Which colour?");
+        let (entered, saving) = mpsc::channel();
+        let (release, ready) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let writing_inbox = inbox.clone();
+            let writing_ws = ws.clone();
+            let writing_id = id.clone();
+            let writing = scope.spawn(move || {
+                writing_inbox.answer_with(&writing_id, &reply("Blue"), "Blue", |request, submission| {
+                    // This re-enters load_for_write -> pending while the reservation is held.
+                    // Locking request data would make Windows skip it; a blocking shared read
+                    // would wait on this operation itself.
+                    feed::record_submission(&writing_ws, request, "Blue", submission)?;
+                    entered
+                        .send((
+                            writing_inbox.pending().iter().any(|request| request.id == writing_id),
+                            waiting_card(&feed::for_display(&writing_ws), &writing_id),
+                        ))
+                        .unwrap();
+                    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+                    if succeeds { Ok(()) } else { Err(ToolError::new(ErrorCode::FileError, "The caller could not finish saving.")) }
+                })
+            });
+            let inside = saving.recv_timeout(Duration::from_secs(3)).unwrap();
+            let other = inbox.open_request_lock(&id).unwrap();
+            let reserved = matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+            drop(other);
+            let listed = inbox.pending().iter().any(|request| request.id == id);
+            let displayed = waiting_card(&feed::for_display(&ws), &id);
+            release.send(()).unwrap();
+            let result = writing.join().unwrap();
+            assert!(reserved, "the real coordination file is exclusively locked during persistence");
+            assert!(inside.0 && inside.1 && listed && displayed, "a reservation must leave the waiting request readable inside and outside persistence");
+            assert_eq!(result.is_ok(), succeeds);
+        });
+        if !succeeds {
+            assert!(waiting_card(&feed::for_display(&ws), &id), "a failed publication keeps the question answerable");
+        }
+        inbox.answer_recorded(&ws, &id, &reply("Blue"), "Blue").unwrap();
+        assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(reply("Blue")));
+        assert!(!inbox.request_lock_path(&id).unwrap().exists(), "cleanup follows terminal request removal");
+    }
+}
+
+#[test]
+fn an_unreadable_request_is_not_proof_that_a_saved_reply_was_withdrawn() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which colour?");
+    assert!(
+        inbox
+            .answer_with(&id, &reply("Blue"), "Blue", |request, submission| {
+                feed::record_submission(&ws, request, "Blue", submission)?;
+                Err(ToolError::new(ErrorCode::FileError, "The caller could not finish saving."))
+            })
+            .is_err()
+    );
+    let path = inbox.path(&id, "request").unwrap();
+    let request = std::fs::read(&path).unwrap();
+    let saved = std::fs::read(ws.root.join(feed::FEED_FILE)).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(inbox.pending().is_empty());
+    assert!(waiting_card(&feed::for_display(&ws), &id), "an unreadable entry must not be treated as a withdrawn request");
+    assert_eq!(std::fs::read(ws.root.join(feed::FEED_FILE)).unwrap(), saved);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, request).unwrap();
+    assert!(inbox.try_wait(&id, Duration::ZERO, &|| true).unwrap().is_none());
+    assert!(!waiting_card(&feed::for_display(&ws), &id), "actual withdrawal removes the old answerable card");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_exclusive_data_lock_does_not_mean_the_waiting_request_was_withdrawn() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which colour?");
+    assert!(
+        inbox
+            .answer_with(&id, &reply("Blue"), "Blue", |request, submission| {
+                feed::record_submission(&ws, request, "Blue", submission)?;
+                Err(ToolError::new(ErrorCode::FileError, "The caller could not finish saving."))
+            })
+            .is_err()
+    );
+    let path = inbox.path(&id, "request").unwrap();
+    let held = craft_anything_platform::fs::open_lock_file(&path, false).unwrap();
+    held.try_lock().unwrap();
+    assert!(craft_anything_platform::fs::read_file_capped(&path, MAX_REQUEST_BYTES).is_err(), "Windows denies the second handle's data read");
+    let displayed = waiting_card(&feed::for_display(&ws), &id);
+    drop(held);
+    assert!(displayed, "a Windows data-file lock must not hide a known waiting card");
+    inbox.answer_recorded(&ws, &id, &reply("Blue"), "Blue").unwrap();
+    assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(reply("Blue")));
+}
+
+#[test]
+fn old_and_recreated_sidecar_handles_cannot_revive_a_terminal_request() {
+    for recreated in [false, true] {
+        for delivered in [false, true] {
+            let (_dir, ws, inbox) = workspace();
+            let id = question(&inbox, "Which colour?");
+            let answer = reply("Blue");
+            let receipt = delivery::Receipt::new(&id, &answer, "Blue").unwrap();
+            let request = craft_anything_platform::fs::open_lock_file(&inbox.path(&id, "request").unwrap(), false).unwrap();
+            let coordination = inbox.open_request_lock(&id).unwrap();
+            let result = inbox.answer_inner(
+                &id,
+                &answer,
+                &encode_answer(&answer).unwrap(),
+                Some(&receipt),
+                |_, _| panic!("a terminal request was persisted again"),
+                |_| {
+                    if delivered {
+                        inbox.answer_recorded(&ws, &id, &answer, "Blue").unwrap();
+                    }
+                    assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| true).unwrap(), delivered.then(|| answer.clone()));
+                    let coordination = if recreated {
+                        drop(coordination);
+                        inbox.open_request_lock(&id).unwrap()
+                    } else {
+                        coordination
+                    };
+                    Ok((request, coordination))
+                },
+            );
+            if delivered {
+                result.expect("confirmed delivery stays idempotent through old or delete-pending lock handles");
+            } else {
+                assert!(result.is_err(), "a withdrawn request cannot be revived by either lock identity");
+            }
+            assert!(!inbox.path(&id, "request").unwrap().exists());
+            assert!(!inbox.path(&id, "answer").unwrap().exists());
+        }
+    }
+}
+
+#[test]
 fn identical_retries_after_publication_and_consumption_do_not_persist_twice() {
     let (_dir, ws, inbox) = workspace();
     let id = question(&inbox, "Continue?");
@@ -126,11 +269,11 @@ fn consumption_between_the_publication_check_and_request_open_keeps_exact_retrie
                 inbox.answer_recorded(&ws, &id, &answer, "Blue").unwrap();
                 assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(answer.clone()));
                 assert!(!path.exists());
-                craft_anything_platform::fs::open_lock_file(path, false)
+                inbox.open_request_files(&id, path)
             },
         );
         if same_reply {
-            result.unwrap();
+            result.expect("an exact reply consumed before opening its request is still delivered");
         } else {
             assert_eq!(result.unwrap_err().code, ErrorCode::NotFound, "changed replies remain refused after consumption");
         }
@@ -149,7 +292,7 @@ fn consuming_an_answer_between_metadata_and_read_does_not_leave_a_false_read_err
         assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(answer.clone()));
         craft_anything_platform::fs::read_file_capped(path, MAX_ANSWER_BYTES)
     });
-    assert_eq!(read.unwrap(), None, "a genuinely consumed file is absent, not an unreadable retained answer");
+    assert_eq!(read.expect("a consumed answer is absent rather than an unreadable retained answer"), None);
     assert_eq!(inbox.answer_with(&id, &answer, "Blue", |_, _| panic!("the delivered reply persisted again")).unwrap(), submission);
 
     #[cfg(unix)]
@@ -201,20 +344,21 @@ fn an_accepted_save_finishes_before_cancellation_or_allows_withdrawal_on_failure
                 })
             });
             saving.recv_timeout(Duration::from_secs(3)).unwrap();
-            let other_handle = craft_anything_platform::fs::open_lock_file(&inbox.path(&id, "request").unwrap(), false).unwrap();
+            let other_handle = inbox.open_request_lock(&id).unwrap();
             let locked = matches!(other_handle.try_lock(), Err(std::fs::TryLockError::WouldBlock));
             drop(other_handle);
             scope.spawn(|| finished.send(inbox.try_wait(&id, Duration::ZERO, &|| true)).unwrap());
             let early = waited.recv_timeout(Duration::from_millis(50));
             release.send(()).unwrap();
             let written = writing.join().unwrap();
-            assert!(locked, "the actual request file is locked during persistence");
+            assert!(locked, "the actual request coordination file is locked during persistence");
             assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)), "cancellation must wait for the accepted save");
             assert_eq!(written.is_ok(), succeeds);
             assert_eq!(waited.recv_timeout(Duration::from_secs(3)).unwrap().unwrap(), succeeds.then(|| reply("Keep these words")));
         });
         assert!(!inbox.path(&id, "request").unwrap().exists());
         assert!(!inbox.path(&id, "answer").unwrap().exists());
+        assert!(!inbox.request_lock_path(&id).unwrap().exists(), "a terminal request releases its sidecar");
         assert_eq!(saved_answer(&feed::for_display(&ws), &id).is_some(), succeeds);
     }
 }
