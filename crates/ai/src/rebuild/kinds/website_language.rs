@@ -4,7 +4,7 @@
 //! <https://www.rfc-editor.org/rfc/rfc4647#section-3.3.1>. Tests use original synthetic captures.
 
 use super::*;
-use craft_anything_engine::workspace::{Claim, Manifest, WebsiteLanguage};
+use craft_anything_engine::workspace::{Claim, WebsiteLanguage};
 use icu_locale_core::Locale;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -137,74 +137,25 @@ fn requested(text: &str) -> Option<WebsiteLanguage> {
 }
 
 pub(super) fn record(ws: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
-    record_after_snapshot(ws, requests, || {})
-}
-
-fn record_after_snapshot(ws: &mut Workspace, requests: &[&str], after_snapshot: impl FnOnce()) -> Result<(), ToolError> {
-    let original_request = ws.manifest.request.clone();
-    record_choice(
-        ws,
-        |current| {
-            let saved = current.website_language_request_id.unwrap_or(0);
-            let requests = requests
-                .iter()
-                .enumerate()
-                .map(|(offset, text)| {
-                    let id = saved
-                        .checked_add(offset as u64)
-                        .and_then(|id| id.checked_add(1))
-                        .ok_or_else(|| ToolError::invalid("The website-language request ids have no space for a later request."))?;
-                    Ok((id, *text))
-                })
-                .collect::<Result<Vec<_>, ToolError>>()?;
-            Ok(select(&original_request, current, &requests))
-        },
-        after_snapshot,
-    )
-}
-
-pub(super) fn record_ordered(ws: &mut Workspace, requests: &[(u64, &str)]) -> Result<(), ToolError> {
-    record_ordered_after_snapshot(ws, requests, || {})
-}
-
-fn record_ordered_after_snapshot(ws: &mut Workspace, requests: &[(u64, &str)], after_snapshot: impl FnOnce()) -> Result<(), ToolError> {
-    let original_request = ws.manifest.request.clone();
-    record_choice(ws, |current| Ok(select(&original_request, current, requests)), after_snapshot)
-}
-
-type Choice = (Option<WebsiteLanguage>, Option<u64>);
-
-fn select(original_request: &str, current: &Manifest, requests: &[(u64, &str)]) -> Choice {
-    let order = current.website_language_request_id;
-    let initial = current.website_language.clone().or_else(|| requested(original_request));
-    let latest = requests
-        .iter()
-        .filter(|(id, _)| order.is_none_or(|saved| *id > saved))
-        .filter_map(|(id, text)| requested(text).map(|choice| (*id, choice)))
-        .max_by_key(|(id, _)| *id);
-    latest.map_or((initial, order), |(id, choice)| (Some(choice), Some(id)))
-}
-
-fn record_choice(ws: &mut Workspace, select: impl Fn(&Manifest) -> Result<Choice, ToolError>, after_snapshot: impl FnOnce()) -> Result<(), ToolError> {
-    let current = Workspace::open(&ws.root)?.manifest;
-    let mut next = select(&current)?;
-    after_snapshot();
-    ws.update_person(|m| {
-        // Parsing can happen outside the lock, but accepting an ordering decision cannot. A
-        // different handle may have recorded a later request since the snapshot was read.
-        if m.website_language != current.website_language || m.website_language_request_id != current.website_language_request_id {
-            next = select(m)?;
+    // A worker may have waited while an earlier run changed the person's choice.
+    let saved = Workspace::open(&ws.root)?.manifest.website_language;
+    let initial = saved.clone().or_else(|| requested(&ws.manifest.request));
+    let next = requests.iter().filter_map(|text| requested(text)).next_back().or(initial);
+    if next != saved {
+        if let Err(error) = ws.set_person(|m| m.website_language = next) {
+            ws.manifest.website_language = saved;
+            return Err(error);
         }
-        let changed = m.website_language != next.0 || m.website_language_request_id != next.1;
-        (m.website_language, m.website_language_request_id) = next;
-        Ok(changed)
-    })
+    } else {
+        ws.manifest.website_language = next;
+    }
+    Ok(())
 }
 
 pub(super) fn brief(ws: &Workspace) -> Vec<String> {
     match ws.manifest.website_language.as_ref() {
         Some(WebsiteLanguage::Requested { tag }) => vec![format!(
-            "The person requested the website in {tag}. Translate its content and declare that language on html. The check compares that declaration, not the original's words or headings. A matching declaration alone cannot verify translation quality."
+            "The person requested the website in {tag}. Declare that language on html. Keep the original's words and headings when it is already in that language; translate only when the original is in another language or script. The check replaces word and heading comparison only when the original's measured language establishes that difference. A matching declaration alone cannot verify translation quality."
         )],
         Some(WebsiteLanguage::Original) => vec!["The person asked to restore the original language; keep its words and headings again.".into()],
         None => Vec::new(),
@@ -218,17 +169,44 @@ pub(super) struct ContentCheck {
     pub unknown: Option<String>,
 }
 
-pub(super) fn state_claim(name: &str, width: u64, paired: bool, language: Option<&WebsiteLanguage>) -> Result<Claim, String> {
-    if !paired && matches!(language, Some(WebsiteLanguage::Requested { .. })) {
+fn measured_language(original: Option<&Value>) -> Option<Locale> {
+    let tag = original?.pointer("/a11y/lang")?.as_str()?;
+    if tag.is_empty() || tag.contains('_') {
+        return None;
+    }
+    let locale = Locale::try_from_str(tag).ok()?;
+    (locale.id.language.as_str() != "und").then_some(locale)
+}
+
+/// A request alone is not evidence that the original needs translation. Region and case
+/// differences keep text comparison; a known change of language or script permits translation.
+pub(super) fn translation_requested(language: Option<&WebsiteLanguage>, original: Option<&Value>) -> bool {
+    let Some(WebsiteLanguage::Requested { tag }) = language else { return false };
+    let (Ok(requested), Some(original)) = (Locale::try_from_str(tag), measured_language(original)) else { return false };
+    requested.id.language != original.id.language || requested.id.script.zip(original.id.script).is_some_and(|(requested, original)| requested != original)
+}
+
+pub(super) fn state_claim(name: &str, width: u64, paired: bool, translated: bool) -> Result<Claim, String> {
+    if !paired && translated {
         return Err(format!("{name} at {width} px couldn't be paired by label after the language change; whether its translated control opens is unknown"));
     }
     Ok(Claim::new(format!("{name} opens in the build at {width} px"), paired, "no such control opens"))
 }
 
 pub(super) fn content_check(page: &str, language: Option<&WebsiteLanguage>, original: Option<&Value>, built: Option<&Value>) -> ContentCheck {
+    let ordinary = || original.zip(built).and_then(|(o, b)| super::website::text_likeness(o, b)).map(|t| t.note());
     let Some(WebsiteLanguage::Requested { tag }) = language else {
-        return ContentCheck { note: original.zip(built).and_then(|(o, b)| super::website::text_likeness(o, b)).map(|t| t.note()), ..ContentCheck::default() };
+        return ContentCheck { note: ordinary(), ..ContentCheck::default() };
     };
+    if !translation_requested(language, original) {
+        return ContentCheck {
+            note: ordinary(),
+            unknown: measured_language(original)
+                .is_none()
+                .then(|| format!("{page}'s original language wasn't measured; keeping word and heading comparison for the requested {tag}")),
+            ..ContentCheck::default()
+        };
+    }
     let Some(declared) = built.and_then(|b| b.pointer("/a11y/lang")).and_then(Value::as_str) else {
         return ContentCheck { unknown: Some(format!("{page}'s declared language wasn't measured (requested {tag})")), ..ContentCheck::default() };
     };
@@ -301,10 +279,9 @@ mod tests {
         let pairs = super::super::website::pair_states(&original, &built);
         assert_eq!(pairs.len(), 1);
         assert!(pairs[0].1.is_none());
-        assert!(state_claim("About", 390, false, Some(&french())).unwrap_err().contains("unknown"));
-        assert!(state_claim("About", 390, true, Some(&french())).unwrap().passed);
-        assert!(!state_claim("About", 390, false, None).unwrap().passed);
-        assert!(!state_claim("About", 390, false, Some(&WebsiteLanguage::Original)).unwrap().passed);
+        assert!(state_claim("About", 390, false, true).unwrap_err().contains("unknown"));
+        assert!(state_claim("About", 390, true, true).unwrap().passed);
+        assert!(!state_claim("About", 390, false, false).unwrap().passed);
     }
 
     #[test]
@@ -323,17 +300,56 @@ mod tests {
 
     #[test]
     fn requested_website_language_missing_or_wrong_declaration_does_not_pass() {
+        let original = json!({"a11y": {"lang": "en"}});
         for tag in ["", "en", "french", "fr_CA", "fr-", "france"] {
             let built = json!({"a11y": {"lang": tag}});
-            let checked = content_check("About", Some(&french()), None, Some(&built));
+            let checked = content_check("About", Some(&french()), Some(&original), Some(&built));
             assert!(checked.claim.is_some_and(|c| !c.passed), "{tag}");
         }
         for built in [None, Some(json!({})), Some(json!({"a11y": {"lang": null}}))] {
-            let checked = content_check("About", Some(&french()), None, built.as_ref());
+            let checked = content_check("About", Some(&french()), Some(&original), built.as_ref());
             assert!(checked.claim.is_none() && checked.unknown.is_some());
         }
         let regional = WebsiteLanguage::Requested { tag: "fr-CA".into() };
-        assert!(!content_check("Start", Some(&regional), None, Some(&json!({"a11y": {"lang":"fr"}}))).claim.unwrap().passed);
+        assert!(!content_check("Start", Some(&regional), Some(&original), Some(&json!({"a11y": {"lang":"fr"}}))).claim.unwrap().passed);
+    }
+
+    #[test]
+    fn same_language_requests_keep_missing_words_and_headings_in_refinement() {
+        let english = requested("Rebuild this website in English").unwrap();
+        let built = json!({"text": "Placeholder", "headings": [], "a11y": {"lang": "en"}});
+        for tag in ["en", "EN-us", "en-GB"] {
+            let original = json!({"text": "Welcome home", "headings": [{"text": "Welcome"}], "a11y": {"lang": tag}});
+            let checked = content_check("Start", Some(&english), Some(&original), Some(&built));
+            assert!(checked.claim.is_none() && checked.unknown.is_none(), "a matching declaration cannot replace the content check");
+            let note = checked.note.unwrap();
+            assert!(note.contains("missing words") && note.contains("home") && note.contains("missing headings") && note.contains("Welcome"), "{tag}: {note}");
+            let result = CheckResult { similarity: Some(90.0), ..CheckResult::new("web-visual", 1, true, note) };
+            let refine = super::super::WebsiteKind.refine(&result, false);
+            assert!(refine.contains("home") && refine.contains("Welcome"), "{refine}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_original_language_does_not_disable_text_comparison() {
+        let built = json!({"text": "Placeholder", "headings": [], "a11y": {"lang": "fr"}});
+        for tag in [Value::Null, json!(""), json!("und"), json!("en_US")] {
+            let original = json!({"text": "Welcome home", "headings": [{"text": "Welcome"}], "a11y": {"lang": tag}});
+            let checked = content_check("Start", Some(&french()), Some(&original), Some(&built));
+            assert!(checked.claim.is_none() && checked.unknown.is_some());
+            let note = checked.note.unwrap();
+            assert!(note.contains("missing words") && note.contains("missing headings"), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_requested_script_change_can_translate_the_original_words() {
+        let language = requested("Translate the site into zh-Hant").unwrap();
+        let original = json!({"text": "Synthetic original words", "headings": [], "a11y": {"lang": "zh-Hans"}});
+        let built = json!({"text": "Synthetic translated words", "headings": [], "a11y": {"lang": "zh-Hant"}});
+        let checked = content_check("Start", Some(&language), Some(&original), Some(&built));
+        assert!(checked.claim.is_some_and(|claim| claim.passed));
+        assert!(!checked.note.unwrap().contains("missing words"));
     }
 
     #[test]
@@ -345,77 +361,6 @@ mod tests {
             assert!(checked.note.unwrap().contains("missing words"));
             assert!(checked.claim.is_none() && checked.unknown.is_none());
         }
-    }
-
-    #[test]
-    fn saved_request_order_survives_equal_choices_old_writers_and_original_reset() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ws = Workspace::create(dir.path(), "site", "Rebuild this website in English", TargetRef::None).unwrap();
-        let stale = Workspace::open(&ws.root).unwrap();
-        record_ordered(&mut ws, &[(71, "Build the website in French")]).unwrap();
-        record_ordered(&mut ws, &[(73, "Build the website in French")]).unwrap();
-        stale.save().unwrap();
-        let mut restarted = Workspace::open(&ws.root).unwrap();
-        record_ordered(&mut restarted, &[(72, "Build the website in German")]).unwrap();
-        assert_eq!(restarted.manifest.website_language, Some(french()));
-        assert_eq!(restarted.manifest.website_language_request_id, Some(73));
-        record_ordered(&mut restarted, &[(74, "Restore the original language")]).unwrap();
-        record_ordered(&mut restarted, &[(73, "Build the website in French")]).unwrap();
-        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.website_language, Some(WebsiteLanguage::Original));
-        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.website_language_request_id, Some(74));
-    }
-
-    #[test]
-    fn an_older_language_request_rechecks_a_concurrent_equal_choice() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ws = Workspace::create(dir.path(), "site", "Rebuild this website in English", TargetRef::None).unwrap();
-        record_ordered(&mut ws, &[(71, "Build the website in French")]).unwrap();
-        let mut newer = Workspace::open(&ws.root).unwrap();
-        record_ordered_after_snapshot(&mut ws, &[(72, "Build the website in German")], || {
-            record_ordered(&mut newer, &[(73, "Build the website in French")]).unwrap();
-            newer.set_person(|m| m.name = "The person's name".into()).unwrap();
-        })
-        .unwrap();
-        let disk = Workspace::open(&ws.root).unwrap().manifest;
-        assert_eq!(disk.website_language, Some(french()));
-        assert_eq!(disk.website_language_request_id, newer.manifest.website_language_request_id);
-        assert_eq!(ws.manifest.website_language, disk.website_language);
-        assert_eq!(ws.manifest.website_language_request_id, disk.website_language_request_id);
-        assert_eq!(disk.name, newer.manifest.name, "recording also keeps unrelated person edits");
-    }
-
-    #[test]
-    fn an_unordered_language_request_advances_past_a_concurrent_request() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ws = Workspace::create(dir.path(), "site", "Rebuild this website in English", TargetRef::None).unwrap();
-        record_ordered(&mut ws, &[(71, "Build the website in French")]).unwrap();
-        let mut newer = Workspace::open(&ws.root).unwrap();
-        record_after_snapshot(&mut ws, &["Build the website in German"], || {
-            record_ordered(&mut newer, &[(80, "Restore the original language")]).unwrap();
-        })
-        .unwrap();
-        let disk = Workspace::open(&ws.root).unwrap().manifest;
-        assert_eq!(disk.website_language, Some(WebsiteLanguage::Requested { tag: "de".into() }));
-        assert!(disk.website_language_request_id > newer.manifest.website_language_request_id, "new automatic ids advance from the guarded state");
-        assert_eq!(ws.manifest.website_language_request_id, disk.website_language_request_id);
-    }
-
-    #[test]
-    fn a_failed_guarded_language_selection_keeps_the_saved_choice_and_handle() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ws = Workspace::create(dir.path(), "site", "Rebuild this website in English", TargetRef::None).unwrap();
-        record_ordered(&mut ws, &[(u64::MAX - 1, "Build the website in French")]).unwrap();
-        let original = ws.manifest.clone();
-        let mut newer = Workspace::open(&ws.root).unwrap();
-        let mut saved = Vec::new();
-        let error = record_after_snapshot(&mut ws, &["Build the website in German"], || {
-            record_ordered(&mut newer, &[(u64::MAX, "Restore the original language")]).unwrap();
-            saved = std::fs::read(newer.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
-        })
-        .unwrap_err();
-        assert!(error.message.contains("no space for a later request"));
-        assert_eq!(std::fs::read(ws.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), saved);
-        assert_eq!(ws.manifest, original, "a rejected proposal does not become this handle's state");
     }
 
     #[test]
@@ -437,9 +382,8 @@ mod tests {
         let mut old = serde_json::to_value(&ws.manifest).unwrap();
         old["version"] = 5.into();
         old.as_object_mut().unwrap().remove("website_language");
-        old.as_object_mut().unwrap().remove("website_language_request_id");
         let upgraded = craft_anything_engine::workspace::read_manifest(&serde_json::to_vec(&old).unwrap()).unwrap();
-        assert_eq!(upgraded.version, craft_anything_engine::workspace::MANIFEST_VERSION);
+        assert_eq!(upgraded.version, 6);
         assert_eq!(upgraded.website_language, None);
     }
 }

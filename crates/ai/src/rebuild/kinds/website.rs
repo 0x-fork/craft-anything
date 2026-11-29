@@ -224,10 +224,6 @@ impl TargetKind for WebsiteKind {
         super::website_language::record(ws, requests)
     }
 
-    fn record_ordered_requests(&self, ws: &mut Workspace, requests: &[(u64, &str)]) -> Result<(), ToolError> {
-        super::website_language::record_ordered(ws, requests)
-    }
-
     fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
         // A site made from a request alone has nothing to compare with: it must build.
         if matches!(ws.manifest.target, TargetRef::Website { .. }) { vec![Box::new(WebVisualCheck)] } else { vec![Box::new(BuildCheck)] }
@@ -757,6 +753,8 @@ fn states_note(cx: &CheckCx, base: &str, out: &Path, dir: &str, unknowns: &mut V
         return Ok(Some(format!("menus and pop-ups couldn't be opened: {}", e.message)));
     }
     let built = read_json(&ours.join("states.json")).unwrap_or(Value::Null);
+    let capture = read_json(&cx.ws.capture_dir().join("capture.json"));
+    let translated = super::website_language::translation_requested(cx.ws.manifest.website_language.as_ref(), capture.as_ref());
     let mut parts = Vec::new();
     for (o, b) in pair_states(&original, &built) {
         let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -768,7 +766,7 @@ fn states_note(cx: &CheckCx, base: &str, out: &Path, dir: &str, unknowns: &mut V
             Some(b) => picture_likeness(cx, &theirs.join(s(o, "file")), &ours.join(s(b, "file")))?,
             None => None,
         };
-        match super::website_language::state_claim(&name, width, b.is_some(), cx.ws.manifest.website_language.as_ref()) {
+        match super::website_language::state_claim(&name, width, b.is_some(), translated) {
             Ok(claim) => claims.push(claim),
             Err(unknown) => {
                 unknowns.push(unknown.clone());
@@ -906,7 +904,7 @@ impl WebVisualCheck {
                         .chain(health_notes_with_language(
                             &o,
                             &b,
-                            !matches!(ws.manifest.website_language, Some(craft_anything_engine::workspace::WebsiteLanguage::Requested { .. })),
+                            !super::website_language::translation_requested(ws.manifest.website_language.as_ref(), Some(&o)),
                         ))
                         .map(|n| format!("; {n}"))
                         .collect::<String>()
