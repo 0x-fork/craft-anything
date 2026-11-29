@@ -970,6 +970,47 @@ mod typed_retries {
         }
     }
 
+    #[test]
+    fn transient_retry_feed_shows_each_wait_and_explains_when_retries_run_out() {
+        for (retry_after_secs, expected_waits) in [(None, [30, 60, 90]), (Some(2), [3; 3]), (Some(900), [900; 3])] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+            let mut worker = check_worker(&ws, false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            worker.tx = tx;
+            let failure = TurnFailure { kind: FailureKind::Transient, retry_after_secs };
+            let mut agent = FailingConversation::new([Some(failure); 5], false);
+            agent.message = "Gemini answered 503: high demand";
+            let mut waits = Vec::new();
+            let error = worker
+                .turn_with_wait(&mut ws, &mut agent, "Build it", true, None, |_, seconds| {
+                    waits.push(seconds);
+                    let events: Vec<_> = rx.try_iter().collect();
+                    assert!(
+                        events.iter().any(|ev| matches!(ev, RunEvent::Agent(AgentEvent::Error { message, .. }) if message.contains("Gemini answered 503")))
+                    );
+                    let retry = waits.len();
+                    assert!(
+                        events.iter().any(|ev| matches!(ev, RunEvent::Step { step: Step::Build, text }
+                        if text.contains(&format!("{seconds} seconds")) && text.contains(&format!("retry {retry} of 3")))),
+                        "{events:?}"
+                    );
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(waits, expected_waits);
+            assert_eq!(agent.sent.len(), 4);
+            assert!(error.message.contains("Gemini answered 503"));
+            assert!(error.for_people().contains("Your progress is saved"));
+            let events: Vec<_> = rx.try_iter().collect();
+            assert!(
+                events.iter().any(|ev| matches!(ev, RunEvent::Agent(AgentEvent::Error { message, remediation: Some(fix), .. })
+                if message.contains("Gemini answered 503") && fix.contains("3 retries") && fix.contains("Your progress is saved"))),
+                "{events:?}"
+            );
+        }
+    }
+
     /// Retries stop at the cap, and a cancelled wait sends no further turn.
     #[test]
     fn retries_are_bounded_and_cancelled_waits_send_nothing_more() {

@@ -787,6 +787,8 @@ been run live.
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
+- [x] Show the wait and attempt count during temporary builder failures, then explain how to
+      continue the saved project if all three retries fail (#2502)
 - [x] `rebuild --backend <an API backend>` still adds the first agent app it finds to the person's
       settings and prints "Using Claude Code (…)": `ensure_agent` (`rebuild_cmd.rs`) runs whenever no
       agent app is set up, though this run won't use one. Run it only when the build needs one
@@ -1019,6 +1021,17 @@ yet, and the quick start is how every new person begins.
       Deep mode)
       — claimed: Fadlalla-ai, branch test/ghidra-setup-linux
 - [ ] Ghidra setup tried for real on macOS (the Java pins were checked by tests only)
+- [x] Ghidra 12.2 is the release Craft Anything installs, with Temurin 25, which 12.2 needs (12.1.4 is no
+      longer an install target, but a kept one: it still works and its listing says a newer version exists;
+      its Java floor is 21). Homebrew's Ghidra formula is found with no setting —
+      `opt/ghidra/libexec/support/analyzeHeadless` under `/opt/homebrew` and `/usr/local`, with a
+      `Cellar/ghidra/<version>` fallback — though only `ghidraRun` is linked onto PATH. A store install
+      already at 12.2 only fetches its Java instead of downloading Ghidra again, versions compare by the
+      numbers (`12.10.0` beats `12.2` in text order), and the verdict (usable, kept legacy, incomplete,
+      Java too old, not found) is one shared by `engines_list`, the Settings page, `doctor`,
+      `Requires::Ghidra` and Deep mode, so none of them can disagree. Java versions are read from a JDK's
+      own `release` file, never by running `java`, and a Java known too old stops Ghidra before it starts
+      — branch feature/ghidra-12-2
 - [x] The Java that Ghidra's guided setup brings (`<store>/jdk`) isn't found as the Java runtime engine,
       which is looked for in `<store>/java`: `engines_list` still says Java isn't installed after the
       setup that its install message points to, and tools that need Java (Vineflower) don't use it.
@@ -2285,6 +2298,9 @@ Gaps found while using the app for real projects.
 - [x] Choice tiles in a row keep every title on one line and the same height as their neighbours
       (the start-fresh tile wrapped to two lines beside one-line tiles), in every language
       (claimed: ghzgod, branch bugfix/r2.9-sibling-tiles-one-line)
+- [x] Every control (button, switch, drop-down, field, chip, link) is one height and one font, and
+      Settings rows line their title up with the control's middle; checked in both modes and German
+      (claimed: ghzgod, branch bugfix/r2.9-one-control-size)
 - [x] macOS: an Edit menu (Undo, Cut, Copy, Paste, Select All). The keys work in text boxes, but
       the system's Edit items need the text box to answer them, so they'd show greyed out today
       — claimed: rmsff, branch feature/r2.9-edit-menu; PR #2245

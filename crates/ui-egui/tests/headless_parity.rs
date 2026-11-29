@@ -118,6 +118,7 @@ const ACTIONS: &[Action] = &[
     a("Settings › Asset budget", "budget for generated assets",                Tool(&["settings_set"])),
     a("Settings (all)",      "see every setting",                              Tool(&["settings_show"])),
     a("Theme",               "light or dark",                                  UiOnly("a look, not a product action (it is stored in settings, so settings_set theme also works)")),
+    a("set_ui_scale",        "magnify the app window or reset to 100%",       UiOnly("window presentation only; does not change documents or the system display scale")),
 
     // ---- AI brains ---------------------------------------------------------------------------
     a("refresh_backends",    "the connected AI brains",                        Cli("ai list")),
@@ -204,7 +205,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("waiting_question", "finds the question an answer is for"),
     ("acted", "shows a button tool's result (toast, open the preview)"),
     ("engines_found", "a job's result"), ("engine_got", "a job's result"), ("ghidra_got", "a job's result"),
-    ("sign_in_saved", "a query; web_site_open with signed_in: true fails when none is saved"), ("ghidra_ready", "a query"), ("ghidra_found", "a query"), ("ghidra_missing", "a query"),
+    ("sign_in_saved", "a query; web_site_open with signed_in: true fails when none is saved"), ("ghidra_ready", "a query"), ("ghidra_found", "a query"), ("ghidra_missing", "a query"), ("ghidra_status_cached", "a query; the remembered status verdict the other ghidra queries read"),
     ("load_prefs", "startup"), ("after_first_frames", "startup"), ("install_menu_bar", "startup; its items run palette commands"), ("log", "the log panel"), ("toast", "a message"),
     ("check_pictures", "a picture-size preflight"), ("picture_check_finished", "a preflight's result"),
     ("keep_attachments", "part of pictures_checked"),

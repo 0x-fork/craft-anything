@@ -32,6 +32,58 @@ pub fn text_field_frame_compact(t: &Tokens) -> Frame {
     text_field_frame(t).inner_margin(theme::pad::FIELD_COMPACT)
 }
 
+/// The label size of the standard control (buttons, switches, drop-downs, chips), in the
+/// [`label_galley`] style, so a row of mixed controls reads as one size.
+pub const CONTROL_TEXT: f32 = theme::ControlSize::Medium.text();
+
+/// How tall the standard control is drawn: buttons, switches, drop-downs and the chips beside them.
+pub fn control_height() -> f32 {
+    theme::ControlSize::Medium.height()
+}
+
+/// A wrapping row of labels and controls that is a control tall from its first item, so a label
+/// placed before a drop-down or button is centred on it rather than on egui's shorter default row.
+pub fn control_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let h = control_height();
+    row_from(ui, h, true, add)
+}
+
+/// [`control_row`] on one line, for a row that never wraps.
+pub fn control_line<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let h = control_height();
+    row_from(ui, h, false, add)
+}
+
+/// A row that is `height` tall from its first item: everything in it centres on its tallest
+/// control (a big Start button), not on egui's shorter default row.
+pub fn tall_row<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    row_from(ui, height, false, add)
+}
+
+fn row_from<R>(ui: &mut Ui, height: f32, wrap: bool, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let saved = ui.spacing().interact_size.y;
+    ui.spacing_mut().interact_size.y = height;
+    let inner = |ui: &mut Ui| {
+        ui.spacing_mut().interact_size.y = saved;
+        add(ui)
+    };
+    let r = if wrap { ui.horizontal_wrapped(inner) } else { ui.horizontal(inner) };
+    ui.spacing_mut().interact_size.y = saved;
+    r
+}
+
+/// A one-line text field drawn like the controls beside it: [`control_height`] tall, its text and
+/// its hint in the control size, centred. Chain `.desired_width`, `.password` and the rest on as usual.
+pub fn field<'t>(ui: &Ui, text: &'t mut dyn egui::TextBuffer, hint: &str) -> egui::TextEdit<'t> {
+    let font = egui::FontId::proportional(CONTROL_TEXT);
+    egui::TextEdit::singleline(text)
+        .font(font.clone())
+        .hint_text(RichText::new(tr(hint)).font(font))
+        .vertical_align(egui::Align::Center)
+        .min_size(Vec2::new(0.0, control_height() - 2.0))
+        .frame(text_field_frame_compact(&Tokens::get(ui.ctx())))
+}
+
 /// A switch with a label, in place of a checkbox. Flips `on` when clicked.
 pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let t = Tokens::get(ui.ctx());
@@ -65,6 +117,44 @@ pub fn dropdown(id_salt: impl egui::AsIdSalt) -> egui::ComboBox {
     egui::ComboBox::from_id_salt(id_salt).icon(combo_icon).popup_style(egui::style::StyleModifier::from(|s: &mut egui::Style| {
         s.spacing.item_spacing.y = theme::space::XXS;
     }))
+}
+
+/// A drop-down with the shared control size, bounded by its caller's slot.
+pub fn combo<R>(
+    ui: &mut Ui,
+    combo: egui::ComboBox,
+    width: f32,
+    selected: impl Into<egui::WidgetText>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let h = control_height();
+    let line = label_galley(ui, "Ag", CONTROL_TEXT, Color32::PLACEHOLDER).size().y;
+    // egui's combo box measures from the top of its slot, and in a centred layout it then lands a
+    // padding lower. So it gets a slot of exactly its height, centred in a row that is taller.
+    let slot = ui.available_rect_before_wrap();
+    let width = width.min((slot.right().min(ui.clip_rect().right()) - slot.left()).max(0.0)).max(0.0);
+    let layout = ui.layout();
+    let top = if layout.is_horizontal() && layout.vertical_align() == egui::Align::Center && slot.height() > h {
+        slot.top() + ((slot.height() - h) / 2.0).round()
+    } else {
+        slot.top()
+    };
+    let rect = egui::Rect::from_min_size(egui::pos2(slot.left(), top), Vec2::new(width, h));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| {
+        ui.style_mut().text_styles.insert(egui::TextStyle::Button, theme::medium(CONTROL_TEXT));
+        // egui grows a short combo box downward only, so the padding does the centring.
+        ui.spacing_mut().button_padding.y = ((h - line) / 2.0).max(0.0);
+        // A caption-sized override around it (a card's fine print) would shrink its text.
+        ui.style_mut().override_text_style = None;
+        ui.style_mut().override_font_id = None;
+        // ComboBox::width is a minimum. Bound the painted label separately, retaining the whole
+        // text in the galley for accessibility and the native keyboard and menu interaction.
+        let spacing = ui.spacing();
+        let label_width = (width - 2.0 * spacing.button_padding.x - spacing.icon_width - spacing.icon_spacing).max(0.0);
+        let selected = selected.into().into_galley(ui, Some(egui::TextWrapMode::Truncate), label_width, egui::TextStyle::Button);
+        combo.width(width).selected_text(selected).icon(combo_icon).show_ui(ui, add)
+    })
+    .inner
 }
 
 /// How long a dropdown's list takes to fade in.
@@ -197,7 +287,7 @@ pub fn suggestion(ui: &mut Ui, text: &str) -> Response {
     let max_w = ui.available_width().max(60.0);
     let g = ui.painter().layout(tr(text), egui::FontId::proportional(theme::SMALL), t.text, max_w - 26.0);
     let w = if ui.layout().horizontal_justify() { max_w } else { (g.size().x + 26.0).min(max_w) };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, (g.size().y + 14.0).max(32.0)), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, (g.size().y + 14.0).max(control_height())), Sense::click());
     let h = hover_t(ui, &resp);
     ui.painter().rect(
         rect,
@@ -551,14 +641,6 @@ pub fn primary_icon(ui: &mut Ui, icon: Option<&str>, label: &str, enabled: bool)
     ui.add(Button::new(ButtonKind::Primary, label).icon(icon).enabled(enabled))
 }
 
-/// How tall [`primary`] draws `label`, so a field beside it can match.
-pub fn primary_height(ui: &Ui, label: &str) -> f32 {
-    // The same height `Button` gives a medium control (its label's line and a little air, at least
-    // the control's height), not one built from the style's padding, which follows the text size.
-    let galley = label_galley(ui, &tr(label), ControlSize::Medium.text(), Color32::PLACEHOLDER);
-    (galley.size().y + theme::space::SM).max(ControlSize::Medium.height())
-}
-
 /// Secondary button: a card-coloured box with a soft edge and an optional icon.
 pub fn secondary(ui: &mut Ui, icon: Option<&str>, label: &str) -> Response {
     ui.add(Button::new(ButtonKind::Secondary, label).icon(icon))
@@ -576,8 +658,18 @@ pub fn danger(ui: &mut Ui, icon: Option<&str>, label: &str) -> Response {
 
 /// A borderless text button in the accent colour.
 pub fn link(ui: &mut Ui, label: &str) -> Response {
+    link_text(ui, RichText::new(tr(label)))
+}
+
+/// [`link`] at the size of the text beside it, so a link closing a line reads as part of it.
+pub fn link_sized(ui: &mut Ui, label: &str, size: f32) -> Response {
+    link_text(ui, RichText::new(tr(label)).size(size))
+}
+
+/// [`link`] with its text styled by the caller (an id in the mono font), and not translated.
+pub fn link_text(ui: &mut Ui, text: RichText) -> Response {
     let t = Tokens::get(ui.ctx());
-    let r = ui.add(egui::Label::new(RichText::new(tr(label)).color(t.accent_ink)).sense(Sense::click()));
+    let r = ui.add(egui::Label::new(text.color(t.accent_ink)).sense(Sense::click()));
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
     if r.hovered() {
         let y = r.rect.bottom();
@@ -683,16 +775,16 @@ pub fn pill_sized(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, text_size: 
 
 /// A status label as tall as a [`secondary`] button, with the same padding and corners, so it sits
 /// level with the buttons beside it in a row. [`pill`] stays the small one for running text.
-pub fn status_chip(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
+/// Takes a translated label, keeping the catalog lookup visible at the call site.
+pub fn status_chip(ui: &mut Ui, label: &str, fg: Color32, bg: Color32) -> Response {
     let t = Tokens::get(ui.ctx());
-    let label = tr(text);
-    let g = label_galley(ui, &label, 12.0, fg);
+    let g = label_galley(ui, label, CONTROL_TEXT, fg);
     let pad = ui.spacing().button_padding;
-    let size = Vec2::new(g.size().x + pad.x * 2.0 + 6.0, (g.size().y + pad.y * 2.0 + 6.0).max(30.0));
+    let size = Vec2::new(g.size().x + pad.x * 2.0 + 6.0, control_height());
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, t.radius, bg);
     ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, fg);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
     resp
 }
 
@@ -1209,7 +1301,9 @@ mod tests {
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "rs") && path.file_name().is_some_and(|n| n != "widgets.rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                if text.lines().any(|l| !l.trim_start().starts_with("//") && (l.contains("egui::Spinner") || l.contains("egui::ProgressBar"))) {
+                // `ui.spinner()` is egui's own spinner too, by another name.
+                let egui_own = |l: &str| l.contains("egui::Spinner") || l.contains(".spinner()") || l.contains("egui::ProgressBar");
+                if text.lines().any(|l| !l.trim_start().starts_with("//") && egui_own(l)) {
                     used.push(path.file_name().unwrap().to_string_lossy().into_owned());
                 }
             }

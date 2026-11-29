@@ -594,6 +594,9 @@ not seen live with a used-up plan.
 Structured provider waits win; the earlier numeric “retry in”
 hint is only a delay fallback after a failure has already been classified as retryable. All waits
 remain cancellable and bounded to fifteen minutes.
+For temporary builder failures such as Gemini HTTP 503, the build feed shows the actual wait
+and retry count. When retries run out, the provider error says the build stopped and the project
+can be continued. The capture, generated files and saved conversation stay in the project (#2502).
 Local inbox and workspace write failures are not retried using a concurrent backend failure's
 retry advice; the original local error is returned.
 A missing saved session starts afresh only when a fresh request is available; otherwise the run

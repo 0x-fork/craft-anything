@@ -194,7 +194,27 @@ fn controls<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerRespon
     if ui.available_width() < theme::breakpoint::SETTINGS_CONTROLS { ui.vertical(add) } else { ui.horizontal_wrapped(add) }
 }
 
+/// Preferred width for a Settings row with one control, when there is room for it.
+pub(crate) const CONTROL_W: f32 = 200.0;
+
+fn one_control(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
+    one_control_with_subtitle(ui, title, &tr(sub), add);
+}
+
+fn one_control_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
+    row_with_subtitle(ui, title, sub, |ui| {
+        let width = CONTROL_W.min(ui.available_width().max(0.0));
+        ui.spacing_mut().interact_size.x = width;
+        ui.spacing_mut().combo_width = width;
+        add(ui);
+    });
+}
+
 fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
+    row_with_subtitle(ui, title, &tr(sub), add);
+}
+
+fn row_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
     let t = Tokens::get(ui.ctx());
     let narrow = ui.available_width() < theme::breakpoint::SETTINGS_LABELS;
     // The narrow branch adds a controls container. Its descendants must keep their draft,
@@ -204,9 +224,16 @@ fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
     };
     let labels = |ui: &mut Ui| {
         ui.set_width(if narrow { ui.available_width() } else { 280.0 });
-        ui.label(RichText::new(tr(title)).font(theme::medium(theme::BODY)));
+        let title = RichText::new(tr(title)).font(theme::medium(theme::BODY));
+        if narrow {
+            ui.label(title);
+        } else {
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), widgets::control_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(title);
+            });
+        }
         if !sub.is_empty() {
-            ui.add(egui::Label::new(RichText::new(tr(sub)).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
+            ui.add(egui::Label::new(RichText::new(sub).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
         }
     };
     if narrow {
@@ -215,9 +242,12 @@ fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
             controls(ui, add);
         });
     } else {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.vertical(labels);
-            add(ui);
+            ui.add_space(theme::space::LG);
+            // The title and a standard control share a line. Keep the same scope ID as on narrow rows.
+            let h = widgets::control_height();
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), h), egui::Layout::left_to_right(egui::Align::Center), add);
         });
     }
     ui.add_space(theme::space::MD);
@@ -249,28 +279,35 @@ fn about(ui: &mut Ui) {
 }
 
 fn general(app: &mut CraftApp, ui: &mut Ui) {
-    row(ui, "Mode", "Simple: say what you want and it's handled for you. Advanced: every tool, the evidence and the logs.", |ui| {
-        ui.vertical(|ui| {
-            let sel = usize::from(app.settings.mode == Mode::Experienced);
-            if let Some(i) = widgets::segmented(ui, &["Simple", "Advanced"], sel, theme::ControlSize::Medium) {
-                app.set_mode(if i == 0 { Mode::Beginner } else { Mode::Experienced });
-            }
-            // Both modes draw text at one size: zoom is the way to make it bigger.
-            let t = Tokens::get(ui.ctx());
-            ui.label(RichText::new(tr("Text bigger or smaller: Ctrl/⌘ + and Ctrl/⌘ −. Ctrl/⌘ 0 resets it.")).color(t.text_faint).size(theme::CAPTION));
-        });
+    // Both modes draw text at one size: zoom is the way to make it bigger, said under the title so
+    // the switch stays alone in its slot and the title lines up with it.
+    let sub = format!(
+        "{} {}",
+        tr("Simple: say what you want and it's handled for you. Advanced: every tool, the evidence and the logs."),
+        tr("Text bigger or smaller: Ctrl/⌘ + and Ctrl/⌘ −. Ctrl/⌘ 0 resets it.")
+    );
+    one_control_with_subtitle(ui, "Mode", &sub, |ui| {
+        let sel = usize::from(app.settings.mode == Mode::Experienced);
+        if let Some(i) = widgets::segmented(ui, &["Simple", "Advanced"], sel, theme::ControlSize::Medium) {
+            app.set_mode(if i == 0 { Mode::Beginner } else { Mode::Experienced });
+        }
     });
     let dir = app.settings.projects_dir();
-    row(ui, "New projects go in", &dir.display().to_string(), |ui| {
+    one_control(ui, "New projects go in", &dir.display().to_string(), |ui| {
         if widgets::secondary(ui, Some("folder-open"), "Change…").clicked() {
             app.pick(crate::Pick::ProjectsDir);
         }
     });
-    row(ui, "Also list projects from", "Folders of projects, and projects started in a folder you picked. Removing one only takes it off the list.", |ui| {
-        if widgets::secondary(ui, Some("plus"), "Add a folder…").clicked() {
-            app.pick(crate::Pick::ExtraProjectsDir);
-        }
-    });
+    one_control(
+        ui,
+        "Also list projects from",
+        "Folders of projects, and projects started in a folder you picked. Removing one only takes it off the list.",
+        |ui| {
+            if widgets::secondary(ui, Some("plus"), "Add a folder…").clicked() {
+                app.pick(crate::Pick::ExtraProjectsDir);
+            }
+        },
+    );
     let mut remove = None;
     for f in &app.settings.project_folders {
         ui.horizontal(|ui| {
@@ -286,7 +323,7 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     if let Some(f) = remove {
         app.remove_project_folder(&f);
     }
-    row(ui, "When a folder you pick has files", "Whether they're the app to edit in place, or material the app starts from beside them.", |ui| {
+    one_control(ui, "When a folder you pick has files", "Whether they're the app to edit in place, or material the app starts from beside them.", |ui| {
         let current = crate::folders::EXISTING_CHOICES.iter().find(|(_, v)| *v == app.settings.existing_files).map_or("Ask each time", |(l, _)| *l);
         widgets::dropdown("existing-files").selected_text(tr(current)).show_ui(ui, |ui| {
             for (label, value) in crate::folders::EXISTING_CHOICES {
@@ -313,7 +350,40 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     if LANGUAGES.len() > 1 {
         language(app, ui);
     }
-    row(ui, "Show the welcome again", "Runs the first-run steps next time.", |ui| {
+    // Keep the Language dropdown in its original position above the new scale row.
+    row(ui, "UI scale", "", |ui| {
+        const STEP: f64 = 10.0;
+        let percent = |scale: f32| (scale * 100.0).round() as u32;
+        let mut value = percent(crate::bounded_zoom(ui.ctx().zoom_factor()));
+        let range = percent(*crate::ZOOM_RANGE.start())..=percent(*crate::ZOOM_RANGE.end());
+        let (lo, hi) = (f64::from(*range.start()), f64::from(*range.end()));
+        controls(ui, |ui| {
+            // The built-in slider's value editor can take over its response ID when focused.
+            // Give the track and the editable percentage their own stable names.
+            let track = ui.add(egui::Slider::new(&mut value, range.clone()).step_by(STEP).show_value(false));
+            let track = widgets::named(track, "UI scale");
+            // Keep the slider's gentler pointer sensitivity without reducing keyboard and AT steps.
+            let speed = if ui.input(|i| i.pointer.primary_down()) { (hi - lo) / f64::from(track.rect.width().max(1.0)) } else { STEP };
+            let input = egui::DragValue::from_get_set(|next| {
+                if let Some(next) = next.filter(|n| n.is_finite()) {
+                    value = (lo + ((next.clamp(lo, hi) - lo) / STEP).round() * STEP) as u32;
+                }
+                f64::from(value)
+            })
+            .range(range)
+            .speed(speed)
+            .max_decimals(0)
+            .suffix("%");
+            let input = widgets::named(ui.add(input), "UI scale percentage");
+            if track.changed() || input.changed() {
+                app.set_ui_scale(ui.ctx(), value as f32 / 100.0);
+            }
+            if widgets::secondary(ui, Some("refresh-cw"), "Reset UI scale").clicked() {
+                app.set_ui_scale(ui.ctx(), 1.0);
+            }
+        });
+    });
+    one_control(ui, "Show the welcome again", "Runs the first-run steps next time.", |ui| {
         if widgets::secondary(ui, Some("refresh-cw"), "Reset").clicked() {
             app.settings.first_run_done = false;
             app.state.first_run = crate::state::FirstRunStep::Welcome;
@@ -324,7 +394,7 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
 }
 
 fn language(app: &mut CraftApp, ui: &mut Ui) {
-    row(ui, "Language", "", |ui| {
+    one_control(ui, "Language", "", |ui| {
         let selected = (!app.settings.language.trim().is_empty()).then(|| crate::i18n::language_from_tag(&app.settings.language).unwrap_or("en"));
         let current = LANGUAGES.iter().find(|l| Some(l.code) == selected).map(|l| l.name).unwrap_or("System");
         widgets::dropdown("lang").selected_text(tr(current)).show_ui(ui, |ui| {
@@ -352,12 +422,10 @@ fn path_field(ui: &mut Ui, value: &mut Option<PathBuf>, name: &str, hint: &str) 
     let shown = value.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let mut s = ui.data(|d| d.get_temp::<String>(typed)).unwrap_or(shown);
     let r = ui.add(
-        egui::TextEdit::singleline(&mut s)
-            .hint_text(tr(hint))
+        widgets::field(ui, &mut s, hint)
             // Up to 240, leaving room for a Choose… button after it, so a row never widens the window (#68).
             .desired_width((ui.available_width() - 34.0).clamp(120.0, 240.0))
-            .font(theme::mono(theme::CODE))
-            .frame(widgets::text_field_frame_compact(&Tokens::get(ui.ctx()))),
+            .font(theme::mono(theme::CODE)),
     );
     widgets::named(r.clone(), &tr(name));
     if r.has_focus() {
@@ -374,7 +442,7 @@ fn path_field(ui: &mut Ui, value: &mut Option<PathBuf>, name: &str, hint: &str) 
 
 fn engines(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    row(
+    one_control(
         ui,
         "Clean room / Deep",
         "Clean room never reads the original's code, files or page source: it works from what you can see. Deep reads them with every tool, and with Ghidra when it's installed. Every finding records which was used.",
@@ -488,7 +556,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
             ui.set_width(ui.available_width());
             // One left edge for the whole card. The header: the name (shortened, full text on
             // hover), and at its end whether it's the one in use and the way to remove it.
-            ui.horizontal(|ui| {
+            widgets::control_line(ui, |ui| {
                 icons::show(ui, "bot", theme::icon::LG, if b.enabled { t.accent } else { t.text_faint });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if confirming.as_ref() != Some(&b.name)
@@ -497,7 +565,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         ui.data_mut(|d| d.insert_temp(confirm_id, b.name.clone()));
                     }
                     if app.state.backend.as_ref() == Some(&b.name) {
-                        widgets::pill(ui, "Chat AI", t.on_accent, t.accent);
+                        widgets::status_chip(ui, &tr("Chat AI"), t.on_accent, t.accent);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(&b.name).font(theme::semibold(theme::BODY))).truncate());
@@ -565,15 +633,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                 .color(t.text_faint)
                                 .size(theme::CAPTION),
                         );
-                        let r = ui
-                            .add(
-                                egui::TextEdit::singleline(&mut text)
-                                    .id(id)
-                                    .hint_text("~/.claude")
-                                    .desired_width(260.0)
-                                    .frame(widgets::text_field_frame_compact(&t)),
-                            )
-                            .labelled_by(label.id);
+                        let r = ui.add(widgets::field(ui, &mut text, "~/.claude").id(id).desired_width(260.0)).labelled_by(label.id);
                         if r.changed() {
                             folder_drafts.insert(b.name.clone(), text.clone());
                         }
@@ -592,9 +652,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                             .unwrap_or_else(|| app.backend_options.get(&b.name).and_then(|o| o.command.clone()).unwrap_or_default());
                         controls(ui, |ui| {
                             ui.label(tr("Remote program"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut program).hint_text(&b.model).desired_width(200.0).frame(widgets::text_field_frame_compact(&t)),
-                            );
+                            ui.add(widgets::field(ui, &mut program, &b.model).desired_width(200.0));
                             if widgets::link(ui, "Apply").clicked() {
                                 remote_program = Some((b.name.clone(), program.clone()));
                             }
@@ -726,7 +784,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                         tune_models.push(b.name.clone());
                                     }
                                 } else {
-                                    ui.spinner();
+                                    ui.add(crate::widgets::Spinner::new().size(theme::CAPTION).color(t.accent));
                                 }
                             }
                         } else {
@@ -814,13 +872,8 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     let saved = app.backend_keys.as_ref().and_then(|keys| keys.get(&b.name).copied()) == Some(true);
                     let key = key_drafts.entry(b.name.clone()).or_default();
                     controls(ui, |ui| {
-                        let r = ui.add(
-                            egui::TextEdit::singleline(key)
-                                .password(true)
-                                .hint_text(tr("API key (stored in your system keychain)"))
-                                .desired_width(260.0)
-                                .frame(widgets::text_field_frame_compact(&t)),
-                        );
+                        let width = ui.available_width().clamp(0.0, 260.0);
+                        let r = ui.add(widgets::field(ui, key, "API key (stored in your system keychain)").password(true).desired_width(width));
                         widgets::named(r, &trf("{name} key", &[("name", &b.name)]));
                         let k = key.trim().to_string();
                         if widgets::primary_icon(ui, None, "Save", !k.is_empty()).clicked() && !k.is_empty() {
@@ -1098,7 +1151,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     KeyCard {
                         hint: "API key (stored in your system keychain)",
                         width,
-                        compact: true,
+                        first_run: false,
                         connect: if d.needs_key { "Add" } else { "Add with key" },
                     },
                 );
@@ -1120,22 +1173,21 @@ fn kind_label(b: &BackendConfig) -> String {
 
 /// How a card that asks for a key looks: its field, and the button that adds it.
 pub(crate) struct KeyCard {
+    pub first_run: bool,
     pub hint: &'static str,
     pub width: f32,
-    pub compact: bool,
     pub connect: &'static str,
 }
 
 /// The key field of a card, then (once a key has been pasted) the models it offers, then the button
 /// that adds the AI with the one chosen. First run and Settings share it.
 pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: KeyCard) {
-    let t = Tokens::get(ui.ctx());
     let name = d.suggestion.name.clone();
     let key = {
         let key = app.key_inputs.entry(name.clone()).or_default();
-        let frame = if card.compact { widgets::text_field_frame_compact(&t) } else { widgets::text_field_frame(&t) };
-        let salt = if card.compact { "detected-key" } else { "first-run-detected-key" };
-        let r = ui.add(egui::TextEdit::singleline(key).id_salt((salt, &name)).password(true).hint_text(tr(card.hint)).desired_width(card.width).frame(frame));
+        let salt = if card.first_run { "first-run-detected-key" } else { "detected-key" };
+        let width = card.width.min(ui.available_width().max(0.0));
+        let r = ui.add(widgets::field(ui, key, card.hint).id_salt((salt, &name)).password(true).desired_width(width));
         widgets::named(r, &trf("{name} key", &[("name", &name)]));
         key.trim().to_string()
     };
@@ -1145,21 +1197,26 @@ pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: 
     model_pick::drive(app, ui, &slot, ask, &d.suggestion.model, model_pick::Start::Chat);
     ui.add_space(theme::space::XS);
     let mut connect = false;
-    let height = 32.0;
-    // The picker and the button on one row, one vertical centre, however the window is sized.
-    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    let height = widgets::control_height();
+    // Keep the model picker and button centred; stack them if a narrow card cannot fit both.
+    let size = theme::ControlSize::Medium;
+    let button_width = widgets::label_galley(ui, &tr(card.connect), size.text(), Tokens::get(ui.ctx()).text).size().x + 2.0 * size.pad_x();
+    let gap = ui.spacing().item_spacing.x;
+    let narrow = listing && ui.available_width() < button_width + gap + 80.0;
+    let actions = |ui: &mut Ui| {
         connect = widgets::primary_icon(ui, None, card.connect, !key.is_empty()).clicked() && !key.is_empty();
         if listing {
-            let width = (ui.available_width() - ui.spacing().item_spacing.x).max(80.0);
-            // A drop-down grows downward from the top of its slot, so it is made as tall as the
-            // button (its padding takes up the difference) and both start at the row's top.
-            let line = widgets::label_galley(ui, "Ag", theme::CAPTION + 1.0, egui::Color32::PLACEHOLDER).size().y;
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                ui.spacing_mut().button_padding.y = ((height - line) / 2.0).max(0.0);
+            let width = (ui.available_width() - gap).max(1.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 model_pick::model_picker(ui, ("card-model", &name), model_pick::choice_mut(app, &slot), width);
             });
         }
-    });
+    };
+    if narrow {
+        ui.vertical(actions);
+    } else {
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), height), egui::Layout::right_to_left(egui::Align::Center), actions);
+    }
     if listing {
         model_pick::status_line(ui, model_pick::choice_mut(app, &slot), None);
     }
@@ -1260,12 +1317,12 @@ fn server_form_body(app: &mut CraftApp, ui: &mut Ui) {
         .ceil()
         + 12.0;
     let field = |ui: &mut Ui, w: f32, text: &mut String, hint: &str, name: &str, secret: bool| {
-        let r = ui.add(egui::TextEdit::singleline(text).password(secret).hint_text(tr(hint)).desired_width(w).frame(widgets::text_field_frame_compact(&t)));
+        let r = ui.add(widgets::field(ui, text, hint).password(secret).desired_width(w));
         widgets::named(r, name).rect
     };
     let form = &mut app.server_form;
     form_row(ui, label_w, "Service", |ui, w| {
-        let r = egui::ComboBox::from_id_salt("endpoint-service").icon(widgets::combo_icon).width(w).selected_text(service.name).show_ui(ui, |ui| {
+        let r = widgets::combo(ui, egui::ComboBox::from_id_salt("endpoint-service"), w, service.name, |ui| {
             for (i, s) in services.iter().enumerate() {
                 if ui.selectable_label(i == service_at, s.name).clicked() && i != service_at {
                     // The name follows the service unless the person typed their own.
@@ -1356,9 +1413,20 @@ fn server_form_body(app: &mut CraftApp, ui: &mut Ui) {
 }
 
 /// A number field; true when it changed.
+/// A number box drawn like the other controls: control height and font, and one width, so a
+/// column of them lines up.
 fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, prefix: &str, suffix: &str) -> bool {
-    ui.add(egui::DragValue::new(value).range(range).prefix(prefix).suffix(suffix)).changed()
+    let h = widgets::control_height();
+    ui.scope(|ui| {
+        ui.style_mut().text_styles.insert(egui::TextStyle::Button, theme::medium(widgets::CONTROL_TEXT));
+        ui.spacing_mut().interact_size = Vec2::new(NUMBER_W, h);
+        ui.add(egui::DragValue::new(value).range(range).prefix(prefix).suffix(suffix)).changed()
+    })
+    .inner
 }
+
+/// How wide a [`number`] box is.
+const NUMBER_W: f32 = 80.0;
 
 fn builds(app: &mut CraftApp, ui: &mut Ui) {
     let mut changed = false;
@@ -1410,7 +1478,7 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
         },
     );
     let table = craft_anything_engines::assets::Catalogue::built_in();
-    row(ui, "Picture model", "What pictures and textures are made with.", |ui| {
+    one_control(ui, "Picture model", "What pictures and textures are made with.", |ui| {
         let current = table.image_model(a.image_model.as_deref()).or_else(|_| table.image_model(None)).map(|m| m.name.clone()).unwrap_or_default();
         widgets::dropdown("image-model").selected_text(current).show_ui(ui, |ui| {
             for m in table.images() {
@@ -1452,7 +1520,7 @@ fn comfy_rows(app: &mut CraftApp, ui: &mut Ui) -> bool {
     ui.scope(|ui| {
         ui.set_max_width(480.0);
         let field = |ui: &mut Ui, w: f32, text: &mut String, hint: &str, name: &str| {
-            let r = ui.add(egui::TextEdit::singleline(text).hint_text(tr(hint)).desired_width(w).frame(widgets::text_field_frame_compact(&t)));
+            let r = ui.add(widgets::field(ui, text, hint).desired_width(w));
             (widgets::named(r.clone(), name).rect, r.changed())
         };
         let address = &mut app.settings.assets.comfyui.address;
@@ -1588,19 +1656,11 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
     ui.add_space(theme::space::XS);
     let form = &mut app.state.plugin_form;
     controls(ui, |ui| {
-        let id =
-            ui.add(egui::TextEdit::singleline(&mut form.id).hint_text(tr("id, e.g. docs")).desired_width(120.0).frame(widgets::text_field_frame_compact(&t)));
+        let id = ui.add(widgets::field(ui, &mut form.id, "id, e.g. docs").desired_width(120.0));
         widgets::named(id, "Plugin id");
-        let place = ui.add(
-            egui::TextEdit::singleline(&mut form.place)
-                .hint_text(tr("command, https:// address or .wasm file"))
-                .desired_width(200.0)
-                .frame(widgets::text_field_frame_compact(&t)),
-        );
+        let place = ui.add(widgets::field(ui, &mut form.place, "command, https:// address or .wasm file").desired_width(200.0));
         widgets::named(place, "Plugin command or address");
-        let args = ui.add(
-            egui::TextEdit::singleline(&mut form.args).hint_text(tr("arguments (optional)")).desired_width(160.0).frame(widgets::text_field_frame_compact(&t)),
-        );
+        let args = ui.add(widgets::field(ui, &mut form.args, "arguments (optional)").desired_width(160.0));
         widgets::named(args, "Plugin arguments");
     });
     if app.state.plugin_form.args_refused() {
@@ -1660,7 +1720,7 @@ fn safety(app: &mut CraftApp, ui: &mut Ui) {
             }
         },
     );
-    row(
+    one_control(
         ui,
         "The builder's questions",
         "When the builder needs a choice made: show it to you and wait, or let it decide and say what it chose. Each project can choose for itself under its prompt box.",
@@ -2144,8 +2204,13 @@ mod tests {
                 AgentModel { id: "provider/model".into(), name: "Friendly name".into(), thinking: Vec::new() },
             ])),
         };
+        // Fonts installed in a pass bind from the next one: draw from the second pass.
+        let mut fonts = false;
         let mut harness = Harness::builder().build_ui(move |ui| {
-            theme::install_fonts(ui.ctx());
+            if !std::mem::replace(&mut fonts, true) {
+                theme::install_fonts(ui.ctx());
+                return;
+            }
             crate::builders::agent_model_picker(ui, &mut picker);
         });
         harness.get_by_label("Model").click();
@@ -2175,8 +2240,12 @@ mod tests {
                 directory: None,
             };
             let mut picker = AgentModelPicker { request: 1, context, model: Some("missing-model".into()), thinking: None, result: Some(Ok(Vec::new())) };
+            let mut fonts = false;
             let harness = Harness::builder().build_ui(move |ui| {
-                theme::install_fonts(ui.ctx());
+                if !std::mem::replace(&mut fonts, true) {
+                    theme::install_fonts(ui.ctx());
+                    return;
+                }
                 crate::builders::agent_model_picker(ui, &mut picker);
             });
             harness.get_by_label(format!("No chat models are visible in {name}. Check its setup, then reload.").as_str());

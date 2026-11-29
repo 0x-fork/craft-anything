@@ -118,11 +118,15 @@ fn first_run_ai_step_can_add_a_server_by_its_address() {
     h.get_by_label("I'm new to this").click();
     h.run_steps(3);
     assert_eq!(h.state().state.first_run, FirstRunStep::Brain);
-    assert!(h.query_by_label("Server address").is_none(), "the form waits on its own tab");
+    // The shared form is inline, with all of its former controls still available.
+    for label in ["Look again", "Service", "Server address", "AI name", "Model", "Test"] {
+        h.get_by_label(label);
+    }
     h.get_by_label("Custom endpoint").click();
     h.run_steps(3);
-    let _ = h.get_by_label("Server address");
-    let _ = h.get_by_label("AI name");
+    for label in ["Service", "Server address", "Model", "Test"] {
+        h.get_by_label(label);
+    }
     // The demo already has an AI, so "we didn't find one" isn't said.
     assert!(h.query_by_label("We didn't find an AI on this computer yet").is_none());
 }
@@ -294,7 +298,12 @@ fn ghidra_is_looked_up_once_and_again_only_when_asked() {
         // An empty engine store, and nowhere else looked in: a lookup finds no Ghidra here.
         a.settings.engines.store_dir = Some(store);
         a.settings.engines.only_configured = true;
-        a.ghidra.found = Some(Some(found));
+        use craft_anything_engines::ghidra::get::{GhidraInstall, GhidraJava, GhidraSource, GhidraState};
+        a.ghidra.status = Some(craft_anything_engines::ghidra::get::GhidraStatus {
+            state: GhidraState::Ready,
+            install: Some(GhidraInstall { launcher: found, source: GhidraSource::UserFolder, version_hint: None }),
+            java: GhidraJava::Missing,
+        });
         a
     });
     h.run_steps(3);
@@ -302,9 +311,221 @@ fn ghidra_is_looked_up_once_and_again_only_when_asked() {
     assert_eq!(h.state_mut().ghidra_found(), Some(remembered.as_path()));
     assert!(h.state_mut().ghidra_ready());
     // After a settings change or an install it is looked up again.
-    h.state_mut().ghidra.found = None;
+    h.state_mut().ghidra.status = None;
     assert_eq!(h.state_mut().ghidra_found(), None);
     assert!(!h.state_mut().ghidra_ready());
+}
+
+/// A Ghidra folder as its zip unpacks (the headless launcher in `support/`), and that launcher.
+fn ghidra_folder(root: &std::path::Path) -> std::path::PathBuf {
+    let exe = if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" };
+    std::fs::create_dir_all(root.join("support")).unwrap();
+    std::fs::write(root.join("support").join(exe), b"").unwrap();
+    root.join("support").join(exe)
+}
+
+/// A JDK folder a status lookup can judge: `bin/java`, and the `release` file its version is read from.
+fn jdk(at: &std::path::Path, version: &str) -> std::path::PathBuf {
+    std::fs::create_dir_all(at.join("bin")).unwrap();
+    std::fs::write(at.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), b"").unwrap();
+    std::fs::write(at.join("release"), format!("JAVA_VERSION=\"{version}\"\n")).unwrap();
+    at.to_path_buf()
+}
+
+/// Confirming an upgrade makes the release just set up the one Deep mode uses: a Settings folder
+/// still naming the kept older install would win the search otherwise. The older copy stays.
+#[test]
+fn confirming_an_upgrade_stops_selecting_the_kept_older_install() {
+    let d = tempfile::tempdir().unwrap();
+    let store = d.path().join("engines");
+    let kept = d.path().join("ghidra").join("ghidra_12.1.4_PUBLIC");
+    let old = ghidra_folder(&kept);
+    let new = ghidra_folder(&store.join("ghidra").join("ghidra_12.2_PUBLIC"));
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.settings.deep_mode = true;
+        a.settings.engines.store_dir = Some(store);
+        a.settings.engines.only_configured = true;
+        a.settings.engines.ghidra.install_dir = Some(kept);
+        a.ghidra.upgrade = true;
+        a
+    });
+    h.run_steps(2);
+    assert_eq!(h.state_mut().ghidra_found(), Some(old.as_path()), "before the upgrade, the folder in Settings wins");
+    h.state_mut().ghidra_got(new.clone());
+    h.run_steps(2);
+    assert_eq!(h.state().settings.engines.ghidra.install_dir, None, "the kept install is no longer selected");
+    assert_eq!(h.state_mut().ghidra_found(), Some(new.as_path()), "the release just set up is found instead");
+    assert!(old.is_file(), "the older install stays on disk");
+}
+
+/// The download keeps going when the dialog is closed with its own Close button, and the upgrade
+/// asked for goes with it: a dialog reopened mid-download still says what it brings, and the
+/// finished setup switches Deep mode to the release it set up. (Esc leaves by `dismiss`, which
+/// never met the intent, so it can't stand in for the button.)
+#[test]
+fn closing_the_dialog_during_an_upgrade_still_switches_to_the_new_release() {
+    use craft_anything_ui_egui::state::Modal;
+    let d = tempfile::tempdir().unwrap();
+    let store = d.path().join("engines");
+    let kept = d.path().join("ghidra").join("ghidra_12.1.4_PUBLIC");
+    let old = ghidra_folder(&kept);
+    let new = ghidra_folder(&store.join("ghidra").join("ghidra_12.2_PUBLIC"));
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.settings.deep_mode = true;
+        a.settings.engines.store_dir = Some(store);
+        a.settings.engines.only_configured = true;
+        a.settings.engines.ghidra.install_dir = Some(kept);
+        a.ghidra.upgrade = true;
+        a.state.modal = Some(Modal::Ghidra);
+        a
+    });
+    // The download the dialog started, still running when the person closes it.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let job = h.state_mut().jobs.spawn("Getting Ghidra", true, move |j| {
+        while matches!(rx.recv_timeout(Duration::from_millis(20)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) && !j.cancel.is_cancelled() {}
+        Ok(craft_anything_ui_egui::Done::Nothing)
+    });
+    h.state_mut().ghidra.job = Some(job);
+    h.run_steps(2);
+    // The dialog's own Close button. It is drawn on top, so it is the last "Close" in the tree;
+    // where the window has a Close control of its own, that one comes first.
+    h.query_all_by_label("Close").last().expect("the downloading dialog has a Close button").click();
+    h.run_steps(2);
+    assert!(h.state().state.modal.is_none(), "closed while it downloads");
+    assert_eq!(h.state().ghidra.job, Some(job), "the download goes on");
+    assert!(h.state().ghidra.upgrade, "the intent stays with the running download");
+    h.state_mut().ghidra_got(new.clone());
+    h.run_steps(2);
+    assert_eq!(h.state().settings.engines.ghidra.install_dir, None, "the kept install is no longer selected");
+    assert_eq!(h.state_mut().ghidra_found(), Some(new.as_path()), "the release it brought is found instead");
+    assert!(old.is_file(), "the older install stays on disk");
+    drop(tx);
+}
+
+/// Leaving the upgrade dialog before any download starts drops the upgrade it asked for: a Ghidra
+/// dialog opened later (the download pill's, say) would otherwise offer the upgrade again instead
+/// of saying Ghidra is ready.
+#[test]
+fn leaving_the_upgrade_dialog_before_downloading_drops_the_intent() {
+    use craft_anything_ui_egui::state::Modal;
+    let d = tempfile::tempdir().unwrap();
+    let store = d.path().join("engines");
+    let kept = d.path().join("ghidra").join("ghidra_12.1.4_PUBLIC");
+    ghidra_folder(&kept);
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.settings.deep_mode = true;
+        a.settings.engines.store_dir = Some(store);
+        a.settings.engines.only_configured = true;
+        a.settings.engines.ghidra.install_dir = Some(kept);
+        // "Get Ghidra 12.2" in Settings → Engines, on a working older install.
+        a.ghidra.upgrade = true;
+        a.state.modal = Some(Modal::Ghidra);
+        a
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().ghidra_ready(), "the older install still works");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().state.modal.is_none());
+    assert!(!h.state().ghidra.upgrade, "the upgrade asked for doesn't outlive its dialog");
+    // A Ghidra dialog opened later says what is true: Ghidra is ready, with nothing to download.
+    h.state_mut().state.modal = Some(Modal::Ghidra);
+    h.run_steps(2);
+    h.get_by_label("Ghidra is ready");
+    assert!(h.query_by_label("Download and use Ghidra").is_none());
+}
+
+/// A setup that fails drops the upgrade intent once the dialog that asked for it is closed: a
+/// Ghidra dialog opened later would otherwise say the older install still works, even after it has
+/// stopped working. With that dialog still open the intent stays, so a retry reads right.
+#[test]
+fn a_failed_setup_drops_the_upgrade_intent_of_a_closed_dialog() {
+    use craft_anything_ui_egui::state::Modal;
+    for closed in [true, false] {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("engines");
+        let kept = d.path().join("ghidra").join("ghidra_12.1.4_PUBLIC");
+        let launcher = ghidra_folder(&kept);
+        let mut h = harness(move || {
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            a.settings.deep_mode = true;
+            a.settings.engines.store_dir = Some(store);
+            a.settings.engines.only_configured = true;
+            a.settings.engines.ghidra.install_dir = Some(kept);
+            // "Get Ghidra 12.2" in Settings → Engines, on a working older install.
+            a.ghidra.upgrade = true;
+            a.state.modal = Some(Modal::Ghidra);
+            a
+        });
+        // The download the dialog started. It fails once the test lets it.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let job = h.state_mut().jobs.spawn("Getting Ghidra", true, move |_| {
+            let _ = rx.recv();
+            Err("The download didn't finish.".to_string())
+        });
+        h.state_mut().ghidra.job = Some(job);
+        h.run_steps(2);
+        if closed {
+            h.query_all_by_label("Close").last().expect("the downloading dialog has a Close button").click();
+            h.run_steps(2);
+            assert!(h.state().state.modal.is_none());
+        }
+        assert!(h.state().ghidra.upgrade, "the intent is kept while the setup runs (dialog closed: {closed})");
+        drop(tx);
+        assert!(wait(&mut h, |a| a.ghidra.job.is_none()), "the failed setup is handled (dialog closed: {closed})");
+        if !closed {
+            // Still open: the dialog keeps saying what it would bring, so a retry reads right.
+            h.get_by_label_contains("An older Ghidra is installed");
+            continue;
+        }
+        assert!(!h.state().ghidra.upgrade, "the failed setup leaves no intent behind");
+        // The older install stops working, and Deep mode asks about Ghidra again (as Make does):
+        // the dialog says what is true, not what the cancelled upgrade asked for.
+        std::fs::remove_file(&launcher).unwrap();
+        h.state_mut().ghidra.status = None;
+        h.state_mut().state.modal = Some(Modal::Ghidra);
+        h.run_steps(2);
+        assert!(h.query_all_by_label_contains("An older Ghidra is installed").next().is_none());
+        h.get_by_label_contains("It isn't on this computer yet");
+    }
+}
+
+/// "Get Ghidra" offered for a Java too old ends on the store copy, pointed at the Java the setup
+/// brings. A Settings folder selecting an outside copy that Java can't run must stop selecting
+/// it, or the app keeps refusing Ghidra and hands that folder back to the engine later.
+#[test]
+fn a_java_recovery_stops_selecting_the_outside_install_it_cant_run() {
+    let d = tempfile::tempdir().unwrap();
+    let store = d.path().join("engines");
+    let outside = ghidra_folder(&d.path().join("ghidra_12.2_PUBLIC"));
+    let outside_folder = outside.parent().unwrap().parent().unwrap().to_path_buf();
+    let new = ghidra_folder(&store.join("ghidra").join("ghidra_12.2_PUBLIC"));
+    let old = jdk(&d.path().join("jdk-21"), "21.0.5");
+    // What the setup writes into the store copy's launch.properties.
+    let good = jdk(&d.path().join("jdk-25"), "25.0.1");
+    std::fs::write(new.parent().unwrap().join("launch.properties"), format!("JAVA_HOME_OVERRIDE={}\n", good.display())).unwrap();
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.settings.deep_mode = true;
+        a.settings.engines.store_dir = Some(store);
+        a.settings.engines.only_configured = true;
+        // "Needs a newer Java": an outside Ghidra 12.2 selected in Settings, on the Java 21 set for it.
+        a.settings.engines.ghidra.install_dir = Some(outside_folder);
+        a.settings.engines.ghidra.java_home = Some(old);
+        a
+    });
+    h.run_steps(2);
+    assert_eq!(h.state_mut().ghidra_found(), Some(outside.as_path()), "the folder in Settings wins");
+    assert!(!h.state_mut().ghidra_ready(), "on Java 21 it can't run");
+    // The setup ends on the store copy: that is the install to use now.
+    h.state_mut().ghidra_got(new.clone());
+    h.run_steps(2);
+    assert_eq!(h.state().settings.engines.ghidra.install_dir, None, "the outside copy is no longer selected");
+    assert_eq!(h.state_mut().ghidra_found(), Some(new.as_path()));
+    assert!(h.state_mut().ghidra_ready(), "the store copy runs on the Java the setup pointed it at");
 }
 
 #[test]
@@ -319,8 +540,10 @@ fn deep_mode_without_ghidra_asks_to_get_it_before_using_it() {
     let mut h = harness_sized(egui::vec2(1280.0, 1120.0), move || {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
         demo::fill_projects(&mut a);
-        // An empty engine store: no Ghidra here.
+        // An empty engine store, and nowhere else looked in: no Ghidra here, whatever this
+        // computer has installed otherwise (a Homebrew copy on the developer's Mac, say).
         a.settings.engines.store_dir = Some(store);
+        a.settings.engines.only_configured = true;
         a.state.make.target = TargetRef::Local { path: game };
         a.state.make.game = true;
         a.state.make.request = "Recreate this game".into();
@@ -1409,7 +1632,7 @@ fn simple_and_advanced_use_the_same_text_sizes() {
     // Larger text is zoom's job now, and the Mode row says how.
     h.state_mut().state.settings_open = true;
     h.run_steps(3);
-    h.get_by_label("Text bigger or smaller: Ctrl/⌘ + and Ctrl/⌘ −. Ctrl/⌘ 0 resets it.");
+    h.get_by_label_contains("Text bigger or smaller: Ctrl/⌘ + and Ctrl/⌘ −. Ctrl/⌘ 0 resets it.");
 }
 
 #[test]
@@ -1419,6 +1642,7 @@ fn mode_switch_and_deep_toggle() {
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
         a.settings.engines.store_dir = Some(empty);
+        a.settings.engines.only_configured = true;
         a
     });
     h.run_steps(3);
@@ -2500,6 +2724,113 @@ fn zoom_stays_between_half_and_double() {
     assert_eq!(craft_anything_ui_egui::bounded_zoom(f32::NAN), 1.0);
 }
 
+#[test]
+fn saved_ui_scale_and_keyboard_reset_do_not_change_native_display_scale() {
+    // Physical 760×520 at a native 150%. The app independently loads a saved 150%.
+    let size = egui::vec2(760.0, 520.0) / 1.5;
+    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        let mut app = demo::app(demo::engine(Mode::Beginner, false));
+        app.settings.ui_scale = Some(1.5);
+        app.state.first_run = FirstRunStep::Brain;
+        app
+    });
+    h.run_steps(4);
+    assert_eq!(h.ctx.zoom_factor(), 1.5);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25);
+    let viewport = h.ctx.content_rect();
+    let back = h.get_by_label("Back").rect();
+    let next = h.get_by_label("Continue").rect();
+    assert!(viewport.contains_rect(back) && viewport.contains_rect(next));
+    assert!(back.right() < next.left(), "fixed navigation fits at the combined scale");
+
+    // A context zoom change is not run over on every frame by the saved preference.
+    h.ctx.set_zoom_factor(1.4);
+    h.run_steps(3);
+    assert_eq!(h.ctx.zoom_factor(), 1.4);
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+    h.run_steps(3);
+    assert_eq!(h.ctx.zoom_factor(), 1.0);
+    assert_eq!(h.ctx.pixels_per_point(), 1.5);
+    assert_eq!(h.state().settings.ui_scale, Some(1.0));
+}
+
+#[test]
+fn ui_scale_settings_have_a_keyboard_reachable_reset() {
+    use egui_kittest::kittest::NodeT;
+
+    let size = egui::vec2(760.0, 520.0) / 1.5;
+    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.settings.ui_scale = Some(1.5);
+        app.state.settings_open = true;
+        app.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::General;
+        app
+    });
+    h.run_steps(4);
+    assert_eq!(h.ctx.zoom_factor(), 1.5);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25);
+    h.query_all_by_role(egui::accesskit::Role::Slider)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("UI scale"))
+        .expect("named scale slider")
+        .scroll_to_me();
+    h.run_steps(3);
+    h.query_all_by_role(egui::accesskit::Role::Slider)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("UI scale"))
+        .expect("named scale slider")
+        .focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::ArrowLeft);
+    h.run_steps(3);
+    assert_eq!(h.state().settings.ui_scale, Some(1.4));
+    assert_eq!(h.ctx.zoom_factor(), 1.4);
+
+    h.query_all_by_role(egui::accesskit::Role::Slider)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("UI scale"))
+        .expect("named scale slider")
+        .focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(3);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25);
+
+    h.get_by_label("UI scale percentage").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("UI scale percentage").focus();
+    h.run_steps(2);
+    let input = h.get_by_label("UI scale percentage");
+    assert!(input.is_focused(), "the actual percentage editor keeps its name after entering edit mode");
+    assert!(h.ctx.content_rect().contains_rect(input.rect()), "the named value fits at the narrow combined scale");
+    assert!(
+        h.query_all_by_role(egui::accesskit::Role::Slider).any(|node| node.accesskit_node().label().as_deref() == Some("UI scale")),
+        "the track keeps its name while its percentage is edited"
+    );
+    input.type_text("143");
+    h.run_steps(3);
+    assert_eq!(h.state().settings.ui_scale, Some(1.4), "typing a percentage retains ten-point stepping");
+    assert_eq!(h.ctx.zoom_factor(), 1.4);
+    assert!(h.get_by_label("UI scale percentage").is_focused());
+
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(3);
+    assert_eq!(h.ctx.pixels_per_point(), 2.25, "step up returns to 150% while keeping the 150% native display scale");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.query_by_label("UI scale percentage").is_some(), "the value has the same name after editing");
+
+    h.get_by_label("Reset UI scale").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("Reset UI scale").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.ctx.zoom_factor(), 1.0);
+    assert_eq!(h.ctx.pixels_per_point(), 1.5);
+    assert_eq!(h.state().settings.ui_scale, Some(1.0));
+}
+
 /// macOS keeps its own window buttons beside the title bar, and they don't zoom, so the bar
 /// doesn't either: at 50%, 100% and 150% its controls keep their size and place on screen (zoomed
 /// points times the zoom), while the body below does zoom.
@@ -2590,8 +2921,9 @@ fn settings_window_tabs_draw() {
     assert_eq!(h.state().settings.theme, "system");
 
     // At the same window size, the same tab keeps its content bounds with and without scrolling.
+    // 800 tall: the Safety tab's rows are control height and fill 700 without the extra tools.
     let content_bounds = |overflow: bool| {
-        let mut h = harness_sized(egui::vec2(1000.0, 700.0), move || {
+        let mut h = harness_sized(egui::vec2(1000.0, 800.0), move || {
             let mut a = demo::app(demo::engine(Mode::Beginner, true));
             a.state.settings_open = true;
             a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Safety;
@@ -4200,17 +4532,21 @@ fn ai_discovery_controls_have_even_spacing() {
             [providers, harnesses, custom].iter().all(|tab| !tab.intersects(detect)),
             "controls overlap at {width}: {providers:?}, {harnesses:?}, {custom:?}, {detect:?}"
         );
-        let tab_gap = harnesses.left() - providers.right();
-        let custom_gap = custom.left() - harnesses.right();
-        assert!(tab_gap > 0.0 && (tab_gap - custom_gap).abs() <= 1.0, "tab spacing differs at {width}: {tab_gap} vs {custom_gap}");
+        // The tabs are one segmented switch: its segments meet, and Detect follows the whole switch.
+        let seams = [harnesses.left() - providers.right(), custom.left() - harnesses.right()];
+        assert!(seams.iter().all(|gap| gap.abs() <= 0.5), "the switch's segments part at {width}: {seams:?}");
         if detect.top() < custom.bottom() {
-            // Detect fits on the tabs' row: the same gap after the last tab.
+            // Detect fits on the switch's row: a visible gap after it, centred on it.
             let action_gap = detect.left() - custom.right();
             assert!(action_gap > 0.0, "controls need a visible gap at {width}");
-            assert!((tab_gap - action_gap).abs() <= 1.0, "spacing differs at {width}: {tab_gap} vs {action_gap}");
+            assert!((detect.center().y - custom.center().y).abs() <= 0.5, "Detect {detect:?} is off the switch's middle {custom:?}");
         } else {
             // It wraps with them: the next row starts where the tabs do.
-            assert!((detect.left() - providers.left()).abs() <= 0.5, "Detect wrapped to {detect:?}, tabs start at {providers:?}");
+            // The switch sits in a tray a few points in from its row.
+            assert!(
+                (detect.left() - providers.left()).abs() <= craft_anything_ui_egui::theme::space::XS + 0.5,
+                "Detect wrapped to {detect:?}, tabs start at {providers:?}"
+            );
         }
         h.get_by_label(&format!("Harnesses ({count})")).click();
         h.run_steps(2);
@@ -4742,8 +5078,12 @@ fn a_very_long_app_file_name_keeps_start_inside_the_window() {
 }
 
 fn ai_settings() -> egui_kittest::Harness<'static, CraftApp> {
-    let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+    ai_settings_in(Mode::Experienced)
+}
+
+fn ai_settings_in(mode: Mode) -> egui_kittest::Harness<'static, CraftApp> {
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(mode, true));
         a.state.settings_open = true;
         a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
         a.state.backend = Some("Claude".into());
@@ -4762,6 +5102,29 @@ fn an_ais_status_chip_is_level_with_the_header_button() {
     assert!((chip.center().y - remove.center().y).abs() < 0.5, "chip {chip:?} vs button {remove:?}");
 }
 
+/// The "Chat AI" chip is as tall as the buttons beside it, and as tall as the "Use for chat" button it
+/// replaces, so a row doesn't shrink when its AI is picked; in both modes.
+#[test]
+fn an_ais_status_chip_is_as_tall_as_its_buttons() {
+    for mode in [Mode::Experienced, Mode::Beginner] {
+        let h = ai_settings_in(mode);
+        let chip = h.get_by_label("Chat AI").rect();
+        let button = h.get_all_by_label("Build with this").next().expect("a button in the chip's row").rect();
+        assert_eq!(chip.height(), button.height(), "{mode:?}: chip {chip:?} vs button {button:?}");
+        // The same row before the AI is picked shows Use for chat in the chip's place.
+        let mut before = harness(move || {
+            let mut a = demo::app(demo::engine(mode, true));
+            a.state.settings_open = true;
+            a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+            a.state.backend = None;
+            a
+        });
+        before.run_steps(3);
+        let used = before.get_all_by_label("Use for chat").next().expect("a chat action is available").rect();
+        assert_eq!(chip.height(), used.height(), "{mode:?}: chip {chip:?} vs Use {used:?}");
+    }
+}
+
 /// A key field and the Save on its row: other key fields have a Save of their own.
 fn key_field_and_save(h: &Harness<'static, CraftApp>, label: &str) -> (egui::Rect, egui::Rect) {
     let field = h.get_by_label(label).rect();
@@ -4778,6 +5141,15 @@ fn remove_sits_by_the_name_and_the_key_field_matches_save() {
     let (remove, first) = (h.get_by_label("Remove Claude").rect(), h.get_all_by_label("Build with this").next().expect("a button").rect());
     assert!(remove.bottom() <= first.top(), "Remove {remove:?} is above the buttons {first:?}");
     let (field, save) = key_field_and_save(&h, "fal.ai key");
+    assert!((field.top() - save.top()).abs() < 0.5 && (field.bottom() - save.bottom()).abs() < 0.5, "field {field:?} vs Save {save:?}");
+}
+
+/// The open AI's key field in Settings is a control tall, like the Save beside it.
+#[test]
+fn an_apis_key_field_matches_its_save() {
+    let h = ai_settings();
+    let name = h.state().state.backend.clone().expect("an AI is open");
+    let (field, save) = key_field_and_save(&h, &format!("{name} key"));
     assert!((field.top() - save.top()).abs() < 0.5 && (field.bottom() - save.bottom()).abs() < 0.5, "field {field:?} vs Save {save:?}");
 }
 
@@ -5005,6 +5377,28 @@ fn comfy_server() -> String {
         }
     });
     url
+}
+
+/// A number box on Builds is as tall as the buttons, drop-downs and fields beside it, and every
+/// one of them is the same width, so the column lines up.
+#[test]
+fn a_number_box_is_a_control_tall_and_one_width() {
+    for mode in [Mode::Beginner, Mode::Experienced] {
+        let mut h = harness(move || {
+            let mut a = demo::app(demo::engine(mode, true));
+            a.state.settings_open = true;
+            a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Builds;
+            a
+        });
+        h.run_steps(3);
+        let boxes: Vec<egui::Rect> = h.query_all_by_role(egui::accesskit::Role::SpinButton).map(|n| n.rect()).collect();
+        assert!(boxes.len() >= 2, "{mode:?}: the Builds tab has number boxes");
+        let control = craft_anything_ui_egui::theme::ControlSize::Medium.height();
+        for b in &boxes {
+            assert_eq!(b.height(), control, "{mode:?}: number box {b:?} vs a control {control}");
+            assert_eq!(b.width(), boxes[0].width(), "{mode:?}: number box {b:?} vs {:?}", boxes[0]);
+        }
+    }
 }
 
 /// Choosing ComfyUI for pictures shows its address, checkpoint and workflow, lined up with each

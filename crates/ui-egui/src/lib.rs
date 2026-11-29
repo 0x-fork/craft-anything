@@ -257,8 +257,8 @@ pub enum Done {
         builder: craft_anything_engines::game::Builder,
         installer: bool,
     },
-    /// Ghidra and its Java were downloaded and set up for Deep mode.
-    GhidraGot,
+    /// Ghidra and its Java were downloaded and set up for Deep mode; the launcher the setup ended on.
+    GhidraGot(PathBuf),
     /// A tool started by a button finished (see `CraftApp::act`).
     Acted {
         tool: &'static str,
@@ -978,15 +978,25 @@ impl CraftApp {
         self.settings_dirty = true;
     }
 
+    /// Set app zoom from a Settings control or keyboard shortcut, not from the native device scale.
+    pub(crate) fn set_ui_scale(&mut self, ctx: &egui::Context, scale: f32) {
+        let scale = bounded_zoom(scale);
+        ctx.set_zoom_factor(scale);
+        if self.settings.ui_scale != Some(scale) {
+            self.settings.ui_scale = Some(scale);
+            self.settings_changed();
+        }
+    }
+
     /// Changed settings go into the session at once, and to disk a moment after the last change.
     fn flush_settings(&mut self, ctx: &egui::Context) {
         const QUIET: Duration = Duration::from_millis(600);
         if self.settings_dirty
             && let Some(mut s) = self.engine.try_session()
         {
-            // The Ghidra folder changed: look for it again.
-            if s.settings.engines.ghidra.install_dir != self.settings.engines.ghidra.install_dir {
-                self.ghidra.found = None;
+            // A Ghidra setting changed (its folder, its Java): look for it again.
+            if s.settings.engines.ghidra != self.settings.engines.ghidra {
+                self.ghidra.status = None;
             }
             // The `ai` table belongs to the ai crate (it edits it in the session); keep its copy.
             self.settings.ai = s.settings.ai.clone();
@@ -1904,6 +1914,12 @@ impl CraftApp {
                 }
                 if self.ghidra.job == Some(job) {
                     self.ghidra.job = None;
+                    // The upgrade dialog was closed while this ran, and nothing is left to carry
+                    // its intent: a Ghidra dialog opened later says what is true. With that dialog
+                    // still open the intent stays, so a retry reads right.
+                    if self.state.modal != Some(state::Modal::Ghidra) {
+                        self.ghidra.upgrade = false;
+                    }
                 }
                 self.toast(e, true);
                 return;
@@ -2159,7 +2175,7 @@ impl CraftApp {
                 }
             }
             Done::EngineGot { builder, installer } => self.engine_got(builder, installer),
-            Done::GhidraGot => self.ghidra_got(),
+            Done::GhidraGot(launcher) => self.ghidra_got(launcher),
             Done::AssetKeys(keys) => self.asset_keys = Some(keys),
             Done::Wrote { what, path } => {
                 if let Some(p) = path {
@@ -2232,6 +2248,11 @@ impl CraftApp {
     pub fn tick(&mut self, ctx: &egui::Context) {
         if !self.started {
             self.started = true;
+            // Apply an explicit saved scale only when this profile starts. A new frame must not
+            // override egui's current zoom or its native pixels-per-point.
+            if let Some(scale) = self.settings.ui_scale {
+                ctx.set_zoom_factor(bounded_zoom(scale));
+            }
             // Advanced mode opens on the workbench, unless a project was open.
             if !self.beginner() && self.state.screen == Screen::Home {
                 self.state.screen = Screen::Workbench;
@@ -2500,18 +2521,22 @@ impl CraftApp {
         let asked = ctx.input_mut(|i| {
             use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
             if i.consume_shortcut(&ZOOM_RESET) {
-                1.0
+                Some(1.0)
             } else if i.consume_shortcut(&ZOOM_IN) || i.consume_shortcut(&ZOOM_IN_SECONDARY) {
-                zoom + 0.1
+                Some(zoom + 0.1)
             } else if i.consume_shortcut(&ZOOM_OUT) {
-                zoom - 0.1
+                Some(zoom - 0.1)
             } else {
-                zoom
+                None
             }
         });
-        let next = bounded_zoom(asked);
-        if next != zoom {
-            ctx.set_zoom_factor(next);
+        if let Some(scale) = asked {
+            self.set_ui_scale(ctx, scale);
+        } else {
+            let next = bounded_zoom(zoom);
+            if next != zoom {
+                ctx.set_zoom_factor(next);
+            }
         }
         if esc {
             if self.state.palette.open {

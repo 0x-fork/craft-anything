@@ -210,7 +210,7 @@ fn mine(app: &mut CraftApp, ui: &mut Ui, w: f32) {
                     ui.add_space(theme::space::XL);
                     ui.label(RichText::new(tr("your files there are the app, edited in place")).size(theme::SMALL).color(t.text_dim));
                     ui.label(RichText::new("·").size(theme::SMALL).color(t.text_faint));
-                    if widgets::link(ui, "Pick another folder…").clicked() {
+                    if widgets::link_sized(ui, "Pick another folder…", theme::SMALL).clicked() {
                         app.pick(Pick::OwnProject);
                     }
                 });
@@ -521,7 +521,7 @@ fn look_inside(app: &mut CraftApp, ui: &mut Ui) {
             icons::show(ui, "cpu", theme::icon::MD, t.icon);
             let line = format!("{} {}", crate::engine_ui::ghidra_memory_words(app), tr("More makes a big program's first look faster."));
             ui.label(RichText::new(line).size(theme::SMALL).color(t.text_dim)).on_hover_text(crate::engine_ui::ghidra_memory_guide());
-            if widgets::link(ui, "Change").clicked() {
+            if widgets::link_sized(ui, "Change", theme::SMALL).clicked() {
                 app.state.settings_open = true;
                 app.state.settings_tab = crate::state::SettingsTab::Engines;
             }
