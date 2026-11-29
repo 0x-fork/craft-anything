@@ -84,6 +84,12 @@ Sending your answer…
 UI scale
 UI scale percentage
 Reset UI scale
+Saved findings by kind
+No saved findings yet
+What tools find is saved here; nothing runs again to show it.
+Ask about this
+Attached: {what}
+Remove the attachment
 Extracted by
 No separate AI
 The builder takes what it needs itself.
