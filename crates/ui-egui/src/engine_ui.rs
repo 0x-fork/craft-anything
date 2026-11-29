@@ -462,12 +462,10 @@ fn key_field(app: &mut CraftApp, ui: &mut Ui, provider: &dyn AssetProvider, save
     let add = |ui: &mut Ui| {
         let key = app.key_inputs.entry(provider.id().into()).or_default();
         let r = ui.add(
-            egui::TextEdit::singleline(key)
+            widgets::field(ui, key, "")
                 .password(true)
-                .hint_text(trf("Paste your {name} key", &[("name", provider.name())]))
-                .desired_width(width)
-                .min_size(Vec2::new(0.0, widgets::primary_height(ui, save)))
-                .frame(frame),
+                .hint_text(RichText::new(trf("Paste your {name} key", &[("name", provider.name())])).size(widgets::CONTROL_TEXT))
+                .desired_width(width),
         );
         widgets::named(r, &trf("{name} key", &[("name", provider.name())]));
         let k = key.trim().to_string();
@@ -580,7 +578,7 @@ impl AssetPrices {
 /// "Get a key at …" for a provider that says where.
 fn keys_link(ui: &mut Ui, provider: &dyn AssetProvider) {
     if let Some(page) = provider.keys_page()
-        && widgets::link(ui, &trf("Get a key at {name}", &[("name", provider.name())])).clicked()
+        && widgets::link_sized(ui, &trf("Get a key at {name}", &[("name", provider.name())]), theme::SMALL).clicked()
     {
         ui.ctx().open_url(egui::OpenUrl::new_tab(page));
     }
@@ -661,7 +659,7 @@ pub fn build_with(app: &mut CraftApp, ui: &mut Ui) {
         }
         ui.add_space(theme::space::SM);
     }
-    ui.horizontal(|ui| {
+    widgets::control_line(ui, |ui| {
         ui.label(RichText::new(tr("Build with")).size(theme::BODY).color(t.text_dim));
         let names: Vec<&str> = Builder::ALL.iter().map(|b| b.name()).collect();
         // Nothing is selected while the request names another way to build.

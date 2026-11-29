@@ -269,9 +269,9 @@ fn brain_card(app: &mut CraftApp, ui: &mut Ui, d: &Detected) {
                 ui.add_space(ICON_W + ui.spacing().item_spacing.x);
                 ui.vertical(|ui| {
                     let card = crate::settings_ui::KeyCard {
+                        first_run: true,
                         hint: "Paste your API key (kept in your system keychain)",
                         width: ui.available_width(),
-                        compact: false,
                         connect: "Connect",
                     };
                     crate::settings_ui::key_controls(app, ui, d, card);

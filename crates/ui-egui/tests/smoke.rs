@@ -1409,7 +1409,7 @@ fn simple_and_advanced_use_the_same_text_sizes() {
     // Larger text is zoom's job now, and the Mode row says how.
     h.state_mut().state.settings_open = true;
     h.run_steps(3);
-    h.get_by_label("Text bigger or smaller: Ctrl/⌘ + and Ctrl/⌘ −. Ctrl/⌘ 0 resets it.");
+    h.get_by_label_contains("Text bigger or smaller: Ctrl/⌘ + and Ctrl/⌘ −. Ctrl/⌘ 0 resets it.");
 }
 
 #[test]
@@ -2590,8 +2590,9 @@ fn settings_window_tabs_draw() {
     assert_eq!(h.state().settings.theme, "system");
 
     // At the same window size, the same tab keeps its content bounds with and without scrolling.
+    // 800 tall: the Safety tab's rows are control height and fill 700 without the extra tools.
     let content_bounds = |overflow: bool| {
-        let mut h = harness_sized(egui::vec2(1000.0, 700.0), move || {
+        let mut h = harness_sized(egui::vec2(1000.0, 800.0), move || {
             let mut a = demo::app(demo::engine(Mode::Beginner, true));
             a.state.settings_open = true;
             a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Safety;
@@ -4200,17 +4201,21 @@ fn ai_discovery_controls_have_even_spacing() {
             [providers, harnesses, custom].iter().all(|tab| !tab.intersects(detect)),
             "controls overlap at {width}: {providers:?}, {harnesses:?}, {custom:?}, {detect:?}"
         );
-        let tab_gap = harnesses.left() - providers.right();
-        let custom_gap = custom.left() - harnesses.right();
-        assert!(tab_gap > 0.0 && (tab_gap - custom_gap).abs() <= 1.0, "tab spacing differs at {width}: {tab_gap} vs {custom_gap}");
+        // The tabs are one segmented switch: its segments meet, and Detect follows the whole switch.
+        let seams = [harnesses.left() - providers.right(), custom.left() - harnesses.right()];
+        assert!(seams.iter().all(|gap| gap.abs() <= 0.5), "the switch's segments part at {width}: {seams:?}");
         if detect.top() < custom.bottom() {
-            // Detect fits on the tabs' row: the same gap after the last tab.
+            // Detect fits on the switch's row: a visible gap after it, centred on it.
             let action_gap = detect.left() - custom.right();
             assert!(action_gap > 0.0, "controls need a visible gap at {width}");
-            assert!((tab_gap - action_gap).abs() <= 1.0, "spacing differs at {width}: {tab_gap} vs {action_gap}");
+            assert!((detect.center().y - custom.center().y).abs() <= 0.5, "Detect {detect:?} is off the switch's middle {custom:?}");
         } else {
             // It wraps with them: the next row starts where the tabs do.
-            assert!((detect.left() - providers.left()).abs() <= 0.5, "Detect wrapped to {detect:?}, tabs start at {providers:?}");
+            // The switch sits in a tray a few points in from its row.
+            assert!(
+                (detect.left() - providers.left()).abs() <= craft_anything_ui_egui::theme::space::XS + 0.5,
+                "Detect wrapped to {detect:?}, tabs start at {providers:?}"
+            );
         }
         h.get_by_label(&format!("Harnesses ({count})")).click();
         h.run_steps(2);
@@ -4742,8 +4747,12 @@ fn a_very_long_app_file_name_keeps_start_inside_the_window() {
 }
 
 fn ai_settings() -> egui_kittest::Harness<'static, CraftApp> {
-    let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+    ai_settings_in(Mode::Experienced)
+}
+
+fn ai_settings_in(mode: Mode) -> egui_kittest::Harness<'static, CraftApp> {
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(mode, true));
         a.state.settings_open = true;
         a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
         a.state.backend = Some("Claude".into());
@@ -4762,6 +4771,29 @@ fn an_ais_status_chip_is_level_with_the_header_button() {
     assert!((chip.center().y - remove.center().y).abs() < 0.5, "chip {chip:?} vs button {remove:?}");
 }
 
+/// The "Chat AI" chip is as tall as the buttons beside it, and as tall as the "Use for chat" button it
+/// replaces, so a row doesn't shrink when its AI is picked; in both modes.
+#[test]
+fn an_ais_status_chip_is_as_tall_as_its_buttons() {
+    for mode in [Mode::Experienced, Mode::Beginner] {
+        let h = ai_settings_in(mode);
+        let chip = h.get_by_label("Chat AI").rect();
+        let button = h.get_all_by_label("Build with this").next().expect("a button in the chip's row").rect();
+        assert_eq!(chip.height(), button.height(), "{mode:?}: chip {chip:?} vs button {button:?}");
+        // The same row before the AI is picked shows Use for chat in the chip's place.
+        let mut before = harness(move || {
+            let mut a = demo::app(demo::engine(mode, true));
+            a.state.settings_open = true;
+            a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+            a.state.backend = None;
+            a
+        });
+        before.run_steps(3);
+        let used = before.get_all_by_label("Use for chat").next().expect("a chat action is available").rect();
+        assert_eq!(chip.height(), used.height(), "{mode:?}: chip {chip:?} vs Use {used:?}");
+    }
+}
+
 /// A key field and the Save on its row: other key fields have a Save of their own.
 fn key_field_and_save(h: &Harness<'static, CraftApp>, label: &str) -> (egui::Rect, egui::Rect) {
     let field = h.get_by_label(label).rect();
@@ -4778,6 +4810,15 @@ fn remove_sits_by_the_name_and_the_key_field_matches_save() {
     let (remove, first) = (h.get_by_label("Remove Claude").rect(), h.get_all_by_label("Build with this").next().expect("a button").rect());
     assert!(remove.bottom() <= first.top(), "Remove {remove:?} is above the buttons {first:?}");
     let (field, save) = key_field_and_save(&h, "fal.ai key");
+    assert!((field.top() - save.top()).abs() < 0.5 && (field.bottom() - save.bottom()).abs() < 0.5, "field {field:?} vs Save {save:?}");
+}
+
+/// The open AI's key field in Settings is a control tall, like the Save beside it.
+#[test]
+fn an_apis_key_field_matches_its_save() {
+    let h = ai_settings();
+    let name = h.state().state.backend.clone().expect("an AI is open");
+    let (field, save) = key_field_and_save(&h, &format!("{name} key"));
     assert!((field.top() - save.top()).abs() < 0.5 && (field.bottom() - save.bottom()).abs() < 0.5, "field {field:?} vs Save {save:?}");
 }
 
@@ -5005,6 +5046,28 @@ fn comfy_server() -> String {
         }
     });
     url
+}
+
+/// A number box on Builds is as tall as the buttons, drop-downs and fields beside it, and every
+/// one of them is the same width, so the column lines up.
+#[test]
+fn a_number_box_is_a_control_tall_and_one_width() {
+    for mode in [Mode::Beginner, Mode::Experienced] {
+        let mut h = harness(move || {
+            let mut a = demo::app(demo::engine(mode, true));
+            a.state.settings_open = true;
+            a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Builds;
+            a
+        });
+        h.run_steps(3);
+        let boxes: Vec<egui::Rect> = h.query_all_by_role(egui::accesskit::Role::SpinButton).map(|n| n.rect()).collect();
+        assert!(boxes.len() >= 2, "{mode:?}: the Builds tab has number boxes");
+        let control = craft_anything_ui_egui::theme::ControlSize::Medium.height();
+        for b in &boxes {
+            assert_eq!(b.height(), control, "{mode:?}: number box {b:?} vs a control {control}");
+            assert_eq!(b.width(), boxes[0].width(), "{mode:?}: number box {b:?} vs {:?}", boxes[0]);
+        }
+    }
 }
 
 /// Choosing ComfyUI for pictures shows its address, checkpoint and workflow, lined up with each
