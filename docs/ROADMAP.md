@@ -221,6 +221,31 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       capitals in its path is refused; `auto_mode_keeps_going_but_never_does_the_dangerous_things`
       fails on a Mac for that. `real_binary_end_to_end_if_present` fails there too, expecting
       `/bin/ls` to be Linux: both fixed (#357)
+- [x] Auto mode's delete check ignored a leading `cd`, so `cd app && rm -r ../reports/<run>`
+      (inside the project) was refused as deleting outside (#2485). A `&&`-joined `cd` now moves
+      where relative deletes are resolved, still refusing paths outside the project and its temp
+      folder, the project folder itself when a full or climbing path reaches it, and links that
+      lead out. Only a `cd` the guard can follow is followed: the first command, or after other
+      plain `cd`s, exactly the word `cd` with a separate target and no `,` `;` `=` after it.
+      `\cd`, `builtin cd`, `command cd`, `eval`, `source`/`.`, `env`, `trap`, aliases, quoted and
+      assignment-prefixed forms, cmd's caret and glued `cd..`/`cd\`/`cd,\Windows`/`cd"\Windows"`,
+      a `cd` after another command, `shopt`/`autocd`/`cdable_vars`, shell and PowerShell
+      function/alias definitions, `time`/`!` prefixes, and a cross-drive cmd `cd` leave the folder
+      unknown, so every relative delete is refused. Without a move, main's behaviour stays for a
+      relative delete without `..`, even with `;`, `|`, `(`, `^`, a lone `&` or no workspace. A
+      `..` is only resolved when a bare delete command starts its `&&` segment and every command
+      before it is a plain `cd`. `cd` targets, path
+      operands and the project root (including `.` and `./`)
+      are followed through links before comparison; a quoted or escaped delete name (`r\m`,
+      `"rm"`) is still seen as a delete. A nested shell that also contains a delete (`sh -c`,
+      `cmd /c`, `powershell -Command`) is refused rather than parsed. `build_command_run` asks
+      under the shell that runs it (`CommandShell`) and still resolves from app/. Engine regressions
+      cover those cases; the `../reports` regression fails on the old check
+      — claimed: AlexJoaquimPereira, branch bugfix/2485-relative-delete-after-cd
+- [ ] Auto mode's delete check has not been run on Windows. A Windows UNC path was reported as
+      read as relative; drive-relative `D:foo` and root-relative `\foo` paths, and junctions, are
+      also uncovered by the Linux tests. Treat them as outside and test them with a live `cmd /C`
+      and PowerShell
 - [ ] **decision** First-time contributors' CI: GitHub holds their runs for approval, so their PRs
       show no `gate` run (#490 and #413 were among them). Approve each push, or
       change the repository's approval setting
@@ -3098,6 +3123,9 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-round-binary-plist-date-microseconds-half-to
 - [x] Mark Python code inventories as cut short whenever a name or constant is shortened, and count truncation markers in the retained-text budget.
       — claimed: Afloat16, branch bugfix/r3.12-pyc-truncated-text-evidence-20261110
+- [x] Decode marshal TYPE_UNICODE with UTF-8 surrogatepass, keeping lone surrogates in code-object
+      strings, names and filenames as `\uXXXX` escapes and rejecting truly invalid UTF-8.
+      — claimed: Chr0mium24, branch bugfix/r3.12-marshal-text-is-decoded-with-utf-8-lossy-mang
 - [x] Keep worker, service-worker and utility-process entry modules in their own execution role instead of inheriting the parent role through spawn edges.
       — claimed: Afloat16, branch bugfix/r3.12-worker-role-boundaries
 - [x] Point `js_ledger` `storage`, methodless `endpoint`, and listed `.node` expectations at their actual `AppGraph` `source_node` IDs, deduplicate candidate expectations by `expectation_id`, and aggregate all `Binding` records from the same owner without dropping later cases or hiding a failing verifier.
