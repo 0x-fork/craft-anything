@@ -3217,7 +3217,7 @@ fn a_note_waiting_for_the_builder_can_be_taken_back_into_the_prompt_box() {
     h.run_steps(2);
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
-    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
+    assert!(wait_for_user(&mut h, "A notes app"), "the running conversation's saved history is loaded");
     h.run_steps(2);
     // Waiting notes only join the saved conversation once the builder reads them.
     for note in ["Make them blue", "And sortable"] {
@@ -3260,7 +3260,7 @@ fn a_failed_run_shows_what_it_used_beside_try_again() {
     h.run_steps(2);
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
-    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
+    assert!(wait_for_user(&mut h, "A notes app"), "the running conversation's saved history is loaded");
     h.run_steps(2);
     let turn = |cost_usd| {
         RunEvent::Agent(AgentEvent::TurnDone {
@@ -3318,7 +3318,7 @@ fn up_in_the_prompt_box_takes_back_the_last_waiting_note() {
     h.run_steps(2);
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
-    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
+    assert!(wait_for_user(&mut h, "A notes app"), "the running conversation's saved history is loaded");
     h.run_steps(2);
     for note in ["Make them blue", "And sortable"] {
         h.state_mut().state.project_input = note.into();
@@ -3942,7 +3942,7 @@ fn a_long_waiting_note_leaves_the_live_activity_and_prompt_visible() {
     let mut h = harness_sized(size, move || stand_in_app(dir, &r));
     h.state_mut().open_workspace(ws.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
-    assert!(wait_for_user(&mut h, "Add tags"), "the running conversation is loaded");
+    assert!(wait_for_user(&mut h, "A notes app"), "the running conversation's saved history is loaded");
     assert!(runs.send(&ws.root, RunEvent::Step { step: Step::Build, text: "Building the first version…".into() }));
     assert!(runs.send(
         &ws.root,

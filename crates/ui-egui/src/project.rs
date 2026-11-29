@@ -270,6 +270,9 @@ impl CraftApp {
             && began
             && let Some(ws) = self.workspace.clone()
         {
+            // The accepted run or queue now owns the local message. Its next snapshot or
+            // queued overlay supplies that row, so retire the previous unsaved boundary.
+            self.conversation_jobs.reading = None;
             self.read_conversation(&ws);
         }
         self.refresh_projects();
@@ -347,7 +350,10 @@ impl CraftApp {
     pub fn pause(&mut self) {
         let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
         match self.runs.stop(&root) {
-            Stopped::Unqueued => apply(&mut self.state.feed, &RunEvent::Finished { ok: false, message: "Paused.".into(), paused: true }),
+            Stopped::Unqueued => {
+                self.conversation_jobs.queued.remove(&root);
+                apply(&mut self.state.feed, &RunEvent::Finished { ok: false, message: "Paused.".into(), paused: true });
+            }
             Stopped::Stopping => {
                 self.pausing.insert(root);
             }
@@ -393,15 +399,15 @@ impl CraftApp {
                 self.state.feed.push(FeedItem::User(queued.user.clone()));
             }
         }
-        self.conversation_jobs.reading = Some(ConversationRead {
-            job: None,
-            root: ws.root.clone(),
-            run: started,
-            from_run,
-            retained_items: self.state.feed.len(),
-            retried: false,
-            events: Vec::new(),
-        });
+        // A replacement read (for example, after a language change) still owes the local
+        // rows added after the original snapshot began. A different run owns its own feed.
+        let previous = self.conversation_jobs.reading.take().filter(|read| read.root == ws.root && read.run == started);
+        let retained_items = previous.as_ref().map_or(self.state.feed.len(), |read| read.retained_items.min(self.state.feed.len()));
+        // Disk reads cannot include synthetic events from a failed queued start. A fresh
+        // live snapshot does include its writer's events and must not replay them again.
+        let events = previous.filter(|read| !read.from_run && !from_run).map_or_else(Vec::new, |read| read.events);
+        self.conversation_jobs.reading =
+            Some(ConversationRead { job: None, root: ws.root.clone(), run: started, from_run, retained_items, retried: false, events });
         if !from_run {
             self.read_conversation_from(ws.clone(), None);
         }
@@ -2780,6 +2786,95 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_read_keeps_unsaved_rows_until_the_run_adopts_them() {
+        for queued in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            let mut starter = runs.starter();
+            let mut first = true;
+            app.runs = rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+                if ws.manifest.name == "Alpha" && first {
+                    first = false;
+                    return Err(craft_anything_engine::evidence::ToolError::invalid("First start refused."));
+                }
+                starter(hub, ws, opts)
+            }));
+            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, true, feed::for_display(&ws));
+            let old_job = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
+            let old_read = wait_for_job(&mut app, old_job);
+            // Exercise the locale-refresh route without changing the process-wide catalog
+            // while other tests are using it. The original worker completion stays withheld.
+            app.conversation_jobs.language = Some("previous test language".into());
+            app.poll_run();
+            assert_ne!(app.conversation_jobs.reading.as_ref().unwrap().job, Some(old_job));
+            app.handle_done(old_read);
+            settle_conversation(&mut app);
+            let count = |app: &CraftApp, text: &str| app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == text)).count();
+            assert_eq!(count(&app, "Make Alpha"), 1);
+            assert_eq!(count(&app, "Add search"), 1, "a replacement read preserves the unsaved follow-up");
+            assert_eq!(
+                app.state.feed.iter().filter(|item| matches!(item, FeedItem::Error { message, .. } if message == "First start refused.")).count(),
+                1,
+                "a replacement read preserves the local start error"
+            );
+
+            let other = queued.then(|| Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap());
+            if let Some(other) = &other {
+                app.runs.start(&app.hub, other.clone(), RunOptions::default()).unwrap();
+            }
+            app.read_conversation(&ws);
+            app.follow_up(Some("Add search".into()));
+            settle_conversation(&mut app);
+            assert_eq!(count(&app, "Add search"), 1, "an accepted run or queue replaces the unsaved copy");
+            if let Some(other) = other {
+                runs.finish(&other.root);
+                app.poll_run();
+                settle_conversation(&mut app);
+                assert_eq!(count(&app, "Add search"), 1, "the newly started run adopts the queued copy once");
+            }
+            app.runs.stop_all();
+        }
+    }
+
+    #[test]
+    fn pausing_a_queued_follow_up_does_not_restore_it_when_reopened() {
+        for previous_run in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let a = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+            let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            if previous_run {
+                app.runs.start(&app.hub, a.clone(), RunOptions::default()).unwrap();
+                runs.finish(&a.root);
+                app.poll_run();
+            }
+            app.runs.start(&app.hub, b.clone(), RunOptions::default()).unwrap();
+            app.open_workspace(a.clone());
+            settle_conversation(&mut app);
+            app.follow_up(Some("Cancel this follow-up".into()));
+            assert_eq!(app.queue_position(), Some(1));
+            app.read_conversation(&a);
+            settle_conversation(&mut app);
+            assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::User(user) if user.text() == "Cancel this follow-up")));
+            app.pause();
+            assert_eq!(app.queue_position(), None);
+            app.open_workspace(b.clone());
+            settle_conversation(&mut app);
+            app.open_workspace(a);
+            settle_conversation(&mut app);
+            assert!(
+                !app.state.feed.iter().any(|item| matches!(item, FeedItem::User(user) if user.text() == "Cancel this follow-up")),
+                "an explicitly unqueued follow-up cannot reappear from the display cache"
+            );
+            assert_eq!(app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == "Make Alpha")).count(), 1);
+            app.runs.stop_all();
+        }
+    }
+
+    #[test]
     fn an_answer_refresh_preserves_a_queued_message_until_a_run_adopts_it() {
         for fail_start in [false, true] {
             for pictures in [false, true] {
@@ -2973,25 +3068,40 @@ mod tests {
         runs.send(&ws.root, RunEvent::Ask(inbox.pending().pop().unwrap()));
         app.workspace = Some(ws.clone());
         app.poll_run();
-        let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(feed::FEED_LOCK), true).unwrap();
-        held.lock().unwrap();
-        app.answer_request(&id, Answer { text: Some("Blue".into()), ..Default::default() }, "Blue".into());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            if app.runs.get_mut(&ws.root).unwrap().try_snapshot().is_none() {
-                break;
+        std::thread::scope(|scope| {
+            let (locked, ready) = std::sync::mpsc::channel();
+            let (observed, release) = std::sync::mpsc::channel();
+            let lock_path = ws.root.join(feed::FEED_LOCK);
+            let holder = scope.spawn(move || {
+                let held = craft_anything_platform::fs::open_lock_file(&lock_path, true).unwrap();
+                held.lock().unwrap();
+                locked.send(()).unwrap();
+                // A blocking UI must not deadlock the test: release after the watchdog and
+                // report that the pending snapshot was never observed while the lock held.
+                let observed = release.recv_timeout(std::time::Duration::from_secs(10));
+                held.unlock().unwrap();
+                observed
+            });
+            ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            app.answer_request(&id, Answer { text: Some("Blue".into()), ..Default::default() }, "Blue".into());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if app.runs.get_mut(&ws.root).unwrap().try_snapshot().is_none() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the answer worker reached its save");
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            assert!(std::time::Instant::now() < deadline, "the answer worker reached its save");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        app.workspace = None;
-        let before = std::time::Instant::now();
-        app.open_workspace(ws.clone());
-        app.poll_run();
-        assert!(before.elapsed() < std::time::Duration::from_millis(500), "drawing cannot wait on the answer's file lock");
-        assert!(app.conversation_jobs.reading.as_ref().is_some_and(|read| read.job.is_none()), "a busy snapshot waits for another frame");
-        assert!(!inbox.dir().join(format!("{id}.answer.json")).exists());
-        held.unlock().unwrap();
+            app.workspace = None;
+            app.open_workspace(ws.clone());
+            app.poll_run();
+            let pending = app.conversation_jobs.reading.as_ref().is_some_and(|read| read.job.is_none());
+            let unpublished = !inbox.dir().join(format!("{id}.answer.json")).exists();
+            let _ = observed.send((pending, unpublished));
+            let (pending, unpublished) = holder.join().unwrap().expect("the UI must report its pending snapshot before the lock is released");
+            assert!(pending, "a busy snapshot waits for another frame");
+            assert!(unpublished, "the answer remains unpublished while its feed save is locked");
+        });
         settle_conversation(&mut app);
         assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(text), .. } if request.id == id && text == "Blue")));
         app.runs.stop_all();

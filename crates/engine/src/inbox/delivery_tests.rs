@@ -1,7 +1,7 @@
 use super::*;
 use crate::feed::{self, FeedItem};
 use crate::workspace::{TargetRef, Workspace};
-use std::sync::{Arc, Barrier, mpsc};
+use std::sync::mpsc;
 
 fn workspace() -> (tempfile::TempDir, Workspace, Inbox) {
     let dir = tempfile::tempdir().unwrap();
@@ -322,7 +322,45 @@ fn publication_reads_the_confirmed_receipt_after_an_answer_is_consumed() {
 }
 
 #[test]
+fn publication_pairs_a_changed_retry_with_its_current_submission() {
+    for changed_answer in [false, true] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Which colour?");
+        assert!(
+            inbox
+                .answer_with(&id, &reply("Blue"), "Earlier words", |request, submission| {
+                    feed::record_submission(&ws, request, "Earlier words", submission)?;
+                    Err(ToolError::new(ErrorCode::FileError, "The caller could not finish saving."))
+                })
+                .is_err()
+        );
+        let previous = saved_answer(&feed::load(&ws), &id).unwrap().1.unwrap();
+        let answer = reply(if changed_answer { "Green" } else { "Blue" });
+        let mut current = None;
+        let published = inbox
+            .published_using(&id, |path| {
+                if current.is_none() {
+                    // The observer has read the old staged receipt. The real writer now
+                    // replaces it and publishes, with either changed words or a changed Answer.
+                    current = Some(inbox.answer_recorded(&ws, &id, &answer, "Current words").unwrap());
+                }
+                read_answer(path)
+            })
+            .expect("a changed retry must not be paired with its earlier receipt");
+        let current = current.unwrap();
+        assert_ne!(current, previous);
+        assert_eq!(published, Some((delivery::answer_hash(&answer).unwrap(), Some(current.clone()))), "publication must carry the current submission identity");
+        assert!(!inbox.submission_delivered(&id, &previous).unwrap());
+        assert_eq!(saved_answer(&feed::for_display(&ws), &id), Some(("Current words".into(), Some(current))));
+    }
+}
+
+#[test]
 fn an_accepted_save_finishes_before_cancellation_or_allows_withdrawal_on_failure() {
+    enum WaitEvent {
+        Blocked,
+        Finished(Result<Option<Answer>, ToolError>),
+    }
     for succeeds in [true, false] {
         let (_dir, ws, inbox) = workspace();
         let id = question(&inbox, "Keep this reply?");
@@ -347,14 +385,24 @@ fn an_accepted_save_finishes_before_cancellation_or_allows_withdrawal_on_failure
             let other_handle = inbox.open_request_lock(&id).unwrap();
             let locked = matches!(other_handle.try_lock(), Err(std::fs::TryLockError::WouldBlock));
             drop(other_handle);
-            scope.spawn(|| finished.send(inbox.try_wait(&id, Duration::ZERO, &|| true)).unwrap());
-            let early = waited.recv_timeout(Duration::from_millis(50));
+            scope.spawn(|| {
+                let mut announced = false;
+                let result = inbox.try_wait_observing(&id, Duration::ZERO, &|| true, read_answer, delivery::sync_directory, || {
+                    if !announced {
+                        announced = true;
+                        finished.send(WaitEvent::Blocked).unwrap();
+                    }
+                });
+                finished.send(WaitEvent::Finished(result)).unwrap();
+            });
+            let observed = waited.recv_timeout(Duration::from_secs(3));
             release.send(()).unwrap();
             let written = writing.join().unwrap();
             assert!(locked, "the actual request coordination file is locked during persistence");
-            assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)), "cancellation must wait for the accepted save");
+            assert!(matches!(observed, Ok(WaitEvent::Blocked)), "the waiter must observe the held reservation before the writer is released");
             assert_eq!(written.is_ok(), succeeds);
-            assert_eq!(waited.recv_timeout(Duration::from_secs(3)).unwrap().unwrap(), succeeds.then(|| reply("Keep these words")));
+            let WaitEvent::Finished(answer) = waited.recv_timeout(Duration::from_secs(3)).unwrap() else { panic!("the waiter reported its reservation twice") };
+            assert_eq!(answer.unwrap(), succeeds.then(|| reply("Keep these words")));
         });
         assert!(!inbox.path(&id, "request").unwrap().exists());
         assert!(!inbox.path(&id, "answer").unwrap().exists());
@@ -392,29 +440,61 @@ fn competing_submitters_cannot_overwrite_an_accepted_answer() {
 
 #[test]
 fn separate_requests_keep_both_replies_when_their_writers_loaded_the_same_feed() {
+    #[derive(Debug)]
+    enum Progress {
+        Staged,
+        Finished(Result<(), String>),
+    }
     let (_dir, ws, inbox) = workspace();
     let first = question(&inbox, "Colour?");
     let second = question(&inbox, "Shape?");
     let mut first_feed = feed::load_for_write(&ws);
     let mut second_feed = first_feed.clone();
-    let staged = Arc::new(Barrier::new(2));
+    let (events, progress) = mpsc::channel();
+    let (release_one, ready_one) = mpsc::channel();
+    let (release_two, ready_two) = mpsc::channel();
     std::thread::scope(|scope| {
-        let one = scope.spawn(|| {
-            inbox.answer_with(&first, &reply("Blue"), "Blue", |_, submission| {
-                feed::submitted(&mut first_feed, &first, "Blue", submission);
-                staged.wait();
-                feed::save(&ws.root, &mut first_feed)
-            })
+        let (inbox, root, first, second) = (&inbox, &ws.root, &first, &second);
+        let one_events = events.clone();
+        let one = scope.spawn(move || {
+            let result = inbox.answer_with(first, &reply("Blue"), "Blue", |_, submission| {
+                feed::submitted(&mut first_feed, first, "Blue", submission);
+                one_events.send(Progress::Staged).unwrap();
+                ready_one.recv_timeout(Duration::from_secs(30)).map_err(|error| ToolError::internal(error.to_string()))?;
+                feed::save(root, &mut first_feed)
+            });
+            let _ = one_events.send(Progress::Finished(result.as_ref().map(|_| ()).map_err(ToolError::for_people)));
+            result
         });
-        let two = scope.spawn(|| {
-            inbox.answer_with(&second, &reply("Circle"), "Circle", |_, submission| {
-                feed::submitted(&mut second_feed, &second, "Circle", submission);
-                staged.wait();
-                feed::save(&ws.root, &mut second_feed)
-            })
+        let two = scope.spawn(move || {
+            let result = inbox.answer_with(second, &reply("Circle"), "Circle", |_, submission| {
+                feed::submitted(&mut second_feed, second, "Circle", submission);
+                events.send(Progress::Staged).unwrap();
+                ready_two.recv_timeout(Duration::from_secs(30)).map_err(|error| ToolError::internal(error.to_string()))?;
+                feed::save(root, &mut second_feed)
+            });
+            let _ = events.send(Progress::Finished(result.as_ref().map(|_| ()).map_err(ToolError::for_people)));
+            result
         });
-        one.join().unwrap().unwrap();
-        two.join().unwrap().unwrap();
+        let first_event = progress.recv_timeout(Duration::from_secs(10));
+        let second_event = if matches!(&first_event, Ok(Progress::Staged)) { Some(progress.recv_timeout(Duration::from_secs(10))) } else { None };
+        let both_staged = matches!(&first_event, Ok(Progress::Staged)) && matches!(&second_event, Some(Ok(Progress::Staged)));
+        if both_staged {
+            release_one.send(()).unwrap();
+            release_two.send(()).unwrap();
+        }
+        // An early failure closes both rendezvous channels, so the other callback exits
+        // without saving. Only the successful two-entry case releases both staged snapshots.
+        drop((release_one, release_two));
+        let first_result = one.join().unwrap();
+        let second_result = two.join().unwrap();
+        let early_error = [&first_event, second_event.as_ref().unwrap_or(&first_event)].into_iter().find_map(|event| match event {
+            Ok(Progress::Finished(Err(error))) => Some(error.as_str()),
+            _ => None,
+        });
+        assert!(both_staged, "both writers must stage before either saves: {first_event:?}, {second_event:?}, early error {early_error:?}");
+        first_result.unwrap();
+        second_result.unwrap();
     });
     let displayed = feed::for_display(&ws);
     assert_eq!(saved_answer(&displayed, &first).unwrap().0, "Blue");
@@ -447,18 +527,292 @@ fn a_new_receipt_does_not_confirm_an_older_reply_with_the_same_shown_text() {
 }
 
 #[test]
+fn a_transient_confirmation_sync_error_recovers_in_the_same_wait() {
+    for approval in [false, true] {
+        let (_dir, ws, inbox) = workspace();
+        let kind = if approval { RequestKind::Approval } else { RequestKind::Question };
+        let id = inbox.post(kind, "May I continue?", "", vec![], !approval, None).unwrap();
+        let answer = if approval { Answer { allow: Some(true), ..Default::default() } } else { reply("Yes") };
+        let submission = inbox.answer_recorded(&ws, &id, &answer, "Yes").unwrap();
+        let mut syncs = 0;
+        let received = inbox
+            .try_wait_using(&id, Duration::from_secs(30), &|| false, |dir| {
+                syncs += 1;
+                if syncs == 1 { Err(ToolError::new(ErrorCode::FileError, "Directory sync temporarily failed.")) } else { delivery::sync_directory(dir) }
+            })
+            .expect("a single wait must recover its published answer after a transient finalization failure");
+        assert_eq!(syncs, 2);
+        assert_eq!(received, Some(answer));
+        assert!(inbox.request_withdrawn(&id).unwrap());
+        assert!(inbox.submission_delivered(&id, &submission).unwrap());
+        assert!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap().is_none(), "the recovered answer is handed out only once");
+    }
+}
+
+#[test]
+fn persistent_confirmation_errors_stop_without_handing_out_an_answer() {
+    for code in [ErrorCode::FileError, ErrorCode::NoPermission] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Keep it?");
+        let submission = inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+        let request_path = inbox.path(&id, "request").unwrap();
+        let answer_path = inbox.path(&id, "answer").unwrap();
+        let receipt_path = inbox.path(&id, "delivery").unwrap();
+        let request_bytes = std::fs::read(&request_path).unwrap();
+        let answer_bytes = std::fs::read(&answer_path).unwrap();
+        let mut receipt_bytes = None;
+        let mut syncs = 0;
+        let error = inbox
+            .try_wait_using(&id, Duration::from_secs(30), &|| false, |_| {
+                syncs += 1;
+                // A healthy Published read between failures must not restart the short
+                // finalization budget and consume the question's full timeout.
+                assert!(syncs < 20, "persistent finalization failures must not use the question's full timeout");
+                let current = std::fs::read(&receipt_path).unwrap();
+                if let Some(previous) = &receipt_bytes {
+                    assert_eq!(&current, previous, "retries retain the same publication evidence");
+                } else {
+                    receipt_bytes = Some(current);
+                }
+                Err(ToolError::new(code, "Directory sync remains inaccessible."))
+            })
+            .expect_err("an uncompleted finalization must not hand out an answer");
+        assert!(syncs > 1, "the active waiter must attempt bounded recovery before returning the error");
+        assert_eq!(error.code, code);
+        let guidance = error.remediation.unwrap();
+        assert!(guidance.contains(&id), "persistent recovery errors must identify the original request");
+        assert!(guidance.contains("No answer was returned"));
+        assert!(guidance.contains("creates a new request"));
+        assert!(!inbox.request_withdrawn(&id).unwrap());
+        assert_eq!(std::fs::read(&request_path).unwrap(), request_bytes);
+        assert_eq!(std::fs::read(&answer_path).unwrap(), answer_bytes);
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_bytes.unwrap());
+        assert!(inbox.submission_delivered(&id, &submission).unwrap(), "publication evidence is retained without claiming a caller handoff");
+        assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(reply("Yes")));
+        assert!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap().is_none());
+    }
+}
+
+#[test]
+fn finalization_retries_recheck_the_published_answer() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Keep it?");
+    inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+    let answer_path = inbox.path(&id, "answer").unwrap();
+    let changed = serde_json::to_vec(&reply("Changed outside the inbox")).unwrap();
+    let mut syncs = 0;
+    let error = inbox
+        .try_wait_using(&id, Duration::from_secs(30), &|| false, |_| {
+            syncs += 1;
+            assert_eq!(syncs, 1, "a retry must re-read publication before finalizing it again");
+            std::fs::write(&answer_path, &changed).unwrap();
+            Err(ToolError::new(ErrorCode::FileError, "Directory sync temporarily failed."))
+        })
+        .expect_err("changed publication must not borrow the previously read answer");
+    assert_eq!(error.code, ErrorCode::GarbledOutput);
+    assert!(inbox.request_withdrawn(&id).unwrap());
+    assert_eq!(std::fs::read(&answer_path).unwrap(), changed);
+}
+
+#[test]
 fn a_failed_confirmation_sync_keeps_publication_evidence_for_retry() {
     let (_dir, ws, inbox) = workspace();
     let id = question(&inbox, "Keep it?");
     let submission = inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
-    let answer = inbox.try_wait_using(&id, Duration::ZERO, &|| false, |_| Err(ToolError::new(ErrorCode::FileError, "Directory sync failed."))).unwrap();
-    assert_eq!(answer, Some(reply("Yes")));
-    assert!(inbox.path(&id, "request").unwrap().is_file());
-    assert!(inbox.path(&id, "answer").unwrap().is_file());
+    let request_bytes = std::fs::read(inbox.path(&id, "request").unwrap()).unwrap();
+    let answer_bytes = std::fs::read(inbox.path(&id, "answer").unwrap()).unwrap();
+    let error = inbox
+        .try_wait_using(&id, Duration::ZERO, &|| false, |_| Err(ToolError::new(ErrorCode::FileError, "Directory sync failed.")))
+        .expect_err("confirmation failure must not hand the answer to its caller");
+    assert_eq!(error.code, ErrorCode::FileError, "failed confirmation is not an answer handoff");
+    assert_eq!(std::fs::read(inbox.path(&id, "request").unwrap()).unwrap(), request_bytes);
+    assert_eq!(std::fs::read(inbox.path(&id, "answer").unwrap()).unwrap(), answer_bytes);
+    let receipt_bytes = std::fs::read(inbox.path(&id, "delivery").unwrap()).unwrap();
     assert!(inbox.submission_delivered(&id, &submission).unwrap());
+    assert_eq!(inbox.answer_recorded(&ws, &id, &reply("Changed"), "Changed").unwrap_err().code, ErrorCode::NotFound);
     inbox.answer_with(&id, &reply("Yes"), "Yes", |_, _| panic!("ambiguous publication repeated persistence")).unwrap();
+    assert_eq!(std::fs::read(inbox.path(&id, "request").unwrap()).unwrap(), request_bytes);
+    assert_eq!(std::fs::read(inbox.path(&id, "answer").unwrap()).unwrap(), answer_bytes);
+    assert_eq!(std::fs::read(inbox.path(&id, "delivery").unwrap()).unwrap(), receipt_bytes);
     assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(reply("Yes")));
+    assert!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap().is_none(), "only the successful retry hands the answer to its caller");
     assert!(!inbox.path(&id, "answer").unwrap().exists());
+}
+
+#[test]
+fn a_failed_request_withdrawal_returns_no_answer_and_keeps_publication_for_retry() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Keep it?");
+    let submission = inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+    let request_path = inbox.path(&id, "request").unwrap();
+    let answer_path = inbox.path(&id, "answer").unwrap();
+    let receipt_path = inbox.path(&id, "delivery").unwrap();
+    let request_bytes = std::fs::read(&request_path).unwrap();
+    let answer_bytes = std::fs::read(&answer_path).unwrap();
+    assert_eq!(delivery::read(inbox.dir(), &id).unwrap().unwrap().state, delivery::State::Staged);
+    assert!(inbox.submission_delivered(&id, &submission).unwrap(), "a matching published answer is evidence before any waiter consumes it");
+    let (request, reservation) = inbox.open_request_files(&id, &request_path).unwrap();
+    reservation.try_lock().unwrap();
+    let error = inbox
+        .finish_wait_using(
+            &id,
+            &request,
+            read_answer(&answer_path).unwrap().unwrap(),
+            delivery::read(inbox.dir(), &id).unwrap(),
+            delivery::sync_directory,
+            |path, request| {
+                assert_eq!(path, request_path);
+                assert_eq!(request.metadata().unwrap().len(), request_bytes.len() as u64);
+                Err(ToolError::new(ErrorCode::NoPermission, "Request removal and tombstoning were refused."))
+            },
+        )
+        .expect_err("failed request withdrawal must not return an answer");
+    assert_eq!(error.code, ErrorCode::NoPermission);
+    assert!(error.remediation.unwrap().contains("No answer was returned."));
+    assert_eq!(std::fs::read(&request_path).unwrap(), request_bytes);
+    assert_eq!(std::fs::read(&answer_path).unwrap(), answer_bytes);
+    assert_eq!(
+        delivery::read(inbox.dir(), &id).unwrap().unwrap().state,
+        delivery::State::Delivered,
+        "confirmation retains publication, not caller acknowledgement"
+    );
+    let receipt_bytes = std::fs::read(&receipt_path).unwrap();
+    drop((request, reservation));
+    assert_eq!(inbox.answer_recorded(&ws, &id, &reply("Changed"), "Changed").unwrap_err().code, ErrorCode::NotFound);
+    inbox.answer_with(&id, &reply("Yes"), "Yes", |_, _| panic!("the published reply must not be persisted twice")).unwrap();
+    assert_eq!(std::fs::read(&request_path).unwrap(), request_bytes);
+    assert_eq!(std::fs::read(&answer_path).unwrap(), answer_bytes);
+    assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_bytes);
+    assert_eq!(inbox.try_wait(&id, Duration::from_secs(30), &|| false).unwrap(), Some(reply("Yes")));
+    assert!(inbox.try_wait(&id, Duration::from_secs(30), &|| false).unwrap().is_none(), "only the successful retry hands the answer to its caller");
+}
+
+#[test]
+fn a_request_tombstoned_before_withdrawal_error_still_hands_out_its_answer_once() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Keep it?");
+    let submission = inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+    let request_path = inbox.path(&id, "request").unwrap();
+    let answer_path = inbox.path(&id, "answer").unwrap();
+    let (request, reservation) = inbox.open_request_files(&id, &request_path).unwrap();
+    reservation.try_lock().unwrap();
+    let answer = inbox
+        .finish_wait_using(
+            &id,
+            &request,
+            read_answer(&answer_path).unwrap().unwrap(),
+            delivery::read(inbox.dir(), &id).unwrap(),
+            delivery::sync_directory,
+            |path, request| {
+                // The real tombstone write succeeds, then its sync reports an error. Refusing
+                // the handoff would lose it: later waits already see an ended request.
+                request.set_len(0).map_err(|error| ToolError::io(path.display(), error))?;
+                Err(ToolError::new(ErrorCode::FileError, "The tombstone sync failed after truncation."))
+            },
+        )
+        .expect("a request already terminal after a withdrawal error must hand out its answer once");
+    assert_eq!(answer, reply("Yes"));
+    assert!(inbox.request_withdrawn(&id).unwrap());
+    assert!(!inbox.request_lock_path(&id).unwrap().exists());
+    assert!(inbox.submission_delivered(&id, &submission).unwrap());
+    drop((request, reservation));
+    assert!(inbox.try_wait(&id, Duration::from_secs(30), &|| false).unwrap().is_none(), "an ended request must not hand the answer out again");
+    inbox.answer_with(&id, &reply("Yes"), "Yes", |_, _| panic!("the consumed reply must not be persisted twice")).unwrap();
+    assert_eq!(inbox.answer_recorded(&ws, &id, &reply("Changed"), "Changed").unwrap_err().code, ErrorCode::NotFound);
+}
+
+#[test]
+fn a_transient_wait_read_error_recovers_before_delivering_once() {
+    for code in [ErrorCode::FileError, ErrorCode::NoPermission] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Keep it?");
+        inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+        let mut reads = 0;
+        let answer = inbox
+            .try_wait_observing(
+                &id,
+                Duration::from_secs(10),
+                &|| false,
+                |path| {
+                    reads += 1;
+                    if reads == 1 { Err(ToolError::new(code, "The answer was temporarily unreadable.")) } else { read_answer(path) }
+                },
+                delivery::sync_directory,
+                || {},
+            )
+            .expect("a transient read failure must leave the waiter able to recover");
+        assert!(reads > 1);
+        assert_eq!(answer, Some(reply("Yes")));
+        assert!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap().is_none());
+    }
+}
+
+#[test]
+fn persistent_access_errors_stop_before_the_question_timeout() {
+    for code in [ErrorCode::FileError, ErrorCode::NoPermission] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Keep it?");
+        inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+        let answer_path = inbox.path(&id, "answer").unwrap();
+        let receipt_path = inbox.path(&id, "delivery").unwrap();
+        let answer_bytes = std::fs::read(&answer_path).unwrap();
+        let receipt_bytes = std::fs::read(&receipt_path).unwrap();
+        let mut reads = 0;
+        let error = inbox
+            .try_wait_observing(
+                &id,
+                Duration::from_secs(30),
+                &|| false,
+                |_| {
+                    reads += 1;
+                    // The guard makes a regression fail after repeated observations instead
+                    // of waiting for the ask deadline. No short wall-clock assertion is used.
+                    assert!(reads < 20, "persistent access failures must not use the question's full timeout");
+                    Err(ToolError::new(code, "The answer remains inaccessible."))
+                },
+                delivery::sync_directory,
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(error.code, code);
+        assert!(inbox.request_withdrawn(&id).unwrap());
+        assert_eq!(std::fs::read(&answer_path).unwrap(), answer_bytes);
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_bytes);
+    }
+}
+
+#[test]
+fn an_unreadable_wait_retires_its_question_without_changing_evidence() {
+    for unreadable_answer in [false, true] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Keep it?");
+        inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+        let answer_path = inbox.path(&id, "answer").unwrap();
+        let receipt_path = inbox.path(&id, "delivery").unwrap();
+        if !unreadable_answer {
+            std::fs::write(&receipt_path, b"unreadable delivery evidence").unwrap();
+        }
+        let answer_bytes = std::fs::read(&answer_path).unwrap();
+        let receipt_bytes = std::fs::read(&receipt_path).unwrap();
+        let error = inbox
+            .try_wait_observing(
+                &id,
+                Duration::ZERO,
+                &|| false,
+                |path| {
+                    if unreadable_answer { Err(ToolError::new(ErrorCode::FileError, "The answer could not be read.")) } else { read_answer(path) }
+                },
+                delivery::sync_directory,
+                || {},
+            )
+            .unwrap_err();
+        assert!(error.remediation.is_some());
+        assert!(inbox.request_withdrawn(&id).unwrap(), "an abandoned unreadable wait must not leave a question accepting replies");
+        assert!(!inbox.request_lock_path(&id).unwrap().exists());
+        assert_eq!(std::fs::read(&answer_path).unwrap(), answer_bytes);
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_bytes);
+        assert!(inbox.answer_recorded(&ws, &id, &reply("Changed"), "Changed").is_err());
+    }
 }
 
 #[test]
@@ -494,9 +848,86 @@ fn a_replaced_answer_cannot_borrow_a_different_submissions_receipt() {
     let path = inbox.path(&id, "answer").unwrap();
     let replacement = serde_json::to_vec(&reply("Changed externally")).unwrap();
     std::fs::write(&path, &replacement).unwrap();
-    assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap_err().code, ErrorCode::GarbledOutput);
+    let receipt_path = inbox.path(&id, "delivery").unwrap();
+    let receipt_bytes = std::fs::read(&receipt_path).unwrap();
+    let mut read_once = false;
+    let error = inbox
+        .try_wait_observing(
+            &id,
+            Duration::from_secs(30),
+            &|| false,
+            |path| {
+                assert!(!read_once, "a permanent answer mismatch must not poll again");
+                read_once = true;
+                read_answer(path)
+            },
+            delivery::sync_directory,
+            || {},
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::GarbledOutput);
+    assert!(inbox.request_withdrawn(&id).unwrap());
     assert_eq!(std::fs::read(&path).unwrap(), replacement);
+    assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_bytes);
     assert!(saved_answer(&feed::for_display(&ws), &id).is_none());
+}
+
+#[test]
+fn invalid_receipts_fail_without_polling_a_real_wait() {
+    #[derive(Debug, PartialEq)]
+    enum ReceiptFault {
+        Malformed,
+        Newer,
+        Oversized,
+        Nonregular,
+    }
+
+    for (kind, code) in [
+        (ReceiptFault::Malformed, ErrorCode::GarbledOutput),
+        (ReceiptFault::Newer, ErrorCode::NotSupported),
+        (ReceiptFault::Oversized, ErrorCode::OverLimit),
+        (ReceiptFault::Nonregular, ErrorCode::BadInput),
+    ] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Keep it?");
+        inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
+        let answer_path = inbox.path(&id, "answer").unwrap();
+        let receipt_path = inbox.path(&id, "delivery").unwrap();
+        match kind {
+            ReceiptFault::Malformed => std::fs::write(&receipt_path, b"not a delivery record").unwrap(),
+            ReceiptFault::Newer => std::fs::write(&receipt_path, br#"{"format":"craft-anything-inbox-delivery","version":2}"#).unwrap(),
+            ReceiptFault::Oversized => std::fs::write(&receipt_path, vec![b' '; 4097]).unwrap(),
+            ReceiptFault::Nonregular => {
+                std::fs::remove_file(&receipt_path).unwrap();
+                std::fs::create_dir(&receipt_path).unwrap();
+            }
+        }
+        let answer_bytes = std::fs::read(&answer_path).unwrap();
+        let receipt_bytes = if kind == ReceiptFault::Nonregular { None } else { Some(std::fs::read(&receipt_path).unwrap()) };
+        let mut read_once = false;
+        let error = inbox
+            .try_wait_observing(
+                &id,
+                Duration::from_secs(30),
+                &|| false,
+                |path| {
+                    assert!(!read_once, "a permanent delivery-record error must not poll again: {kind:?}");
+                    read_once = true;
+                    read_answer(path)
+                },
+                delivery::sync_directory,
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(error.code, code, "{kind:?}");
+        assert!(inbox.request_withdrawn(&id).unwrap(), "{kind:?}");
+        assert_eq!(std::fs::read(&answer_path).unwrap(), answer_bytes);
+        if let Some(bytes) = receipt_bytes {
+            assert_eq!(std::fs::read(&receipt_path).unwrap(), bytes);
+        } else {
+            assert!(receipt_path.is_dir());
+        }
+    }
 }
 
 #[test]
@@ -538,7 +969,8 @@ fn oversized_answers_are_bounded_on_read_and_rejected_before_staging_on_write() 
     drop(file);
     assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap_err().code, ErrorCode::OverLimit);
     assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_ANSWER_BYTES + 1, "the unreadable original stays unchanged");
-    assert!(inbox.path(&id, "request").unwrap().is_file());
+    assert!(inbox.request_withdrawn(&id).unwrap(), "an expired unreadable wait no longer accepts replies");
+    assert!(!inbox.request_lock_path(&id).unwrap().exists());
     let next = question(&inbox, "A new reply?");
     let large = Answer { text: Some("x".repeat(MAX_ANSWER_BYTES as usize + 1)), ..Default::default() };
     let error = inbox.answer_with(&next, &large, "Keep my short shown words", |_, _| panic!("oversized answer reached persistence")).unwrap_err();
