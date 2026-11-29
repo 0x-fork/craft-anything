@@ -15,7 +15,7 @@ is `crates/engine/src/versioned.rs`.
 | `<project>/transcript.json` | `ai::context` (the API builder's conversation) | `TRANSCRIPT_VERSION` = 2 (`{version, deep, history}`; a version-1 transcript counts as Deep) | read as before; one without `deep` is resumed only in Deep | skipped when resuming (see [Newer files](#newer-files)) |
 | `<project>/app/mechanics.json` | `engine::mechanics` (written by the builder, read by `MechanicsCheck`) | `MECHANICS_VERSION` = 1 (`version`; missing = 1) | — | the check fails and says so |
 | `<project>/checks/round-N/self-test.json` | `engine::self_test` (written by the built game's `--self-test`, read by `SelfTestCheck`) | 1 (`version`; missing = 1) | — | the check fails and says so |
-| `<project>/usage.json` | `engine::workspace` (`ProjectUsage`; written by builds and questions) | `USAGE_VERSION` = 1 (`version`; missing = 0) | read as before, saved as current; absent `tokens_incomplete` means no missing token counts were recorded | read as far as its fields are known, never written over |
+| `<project>/usage.json` | `engine::workspace` (`ProjectUsage`; written by builds and questions) | `USAGE_VERSION` = 2 (`version`; missing = 0; 2 adds `restarted`, so a build that reads up to 1 refuses a restarted record instead of saving it without the mark) | brought forward, saved as current; a version-1 record without `restarted` migrates as `false`, one that has it keeps it; absent `tokens_incomplete` means no missing token counts were recorded | read as far as its fields are known, never written over |
 | `<project>/questions.json` | `engine::questions` (`AskedQuestion`, written by `rebuild_question_ask`) | `QUESTIONS_VERSION` = 1 (`{version, items}`) | read as before | read as far as its fields are known |
 | `<project>/pinned/<n>/pin.json` | `engine::pins` (`Pin`) | `PIN_VERSION` = 3 (`version`; missing = 1, any other value that is not a whole number is refused; 2 records the selected program for a copied direct launch; 3 marks a website's pin, `site`) | brought forward | read as far as its fields are known, never written over (renaming is refused) |
 | `<folder>/standin.json` | `engine::tools::standin_tools` (`analysis::standin::StandIn`; written only by `web_standin_build`) | `STANDIN_VERSION` = 2 (`version`, required; 2 adds each sample's place in the recording, `order`, and `write` for an answer to a write; a version-1 file has neither: its answers replay in turn, and a write gets each one once) | brought forward | refused, with "update Craft Anything", and never written over |
@@ -65,6 +65,21 @@ A missing file counts as unfinished even when a call's writing budget is zero.
 The state must be a regular file of at most 256 MiB. Broken, unrecognised and newer states are
 refused before files are written. The generated schema is
 [`pseudocode-export.schema.json`](schemas/pseudocode-export.schema.json).
+
+## Damaged project conversations
+
+`feed.json` reads accept regular files up to 64 MiB. Missing files use the project's manifest
+history. An unreadable, oversized or newer file stays untouched: the writer keeps that failed
+read and cannot save fallback history over it, even if the file becomes readable during a run.
+Reopening the project starts a new read.
+
+Readable bytes that are not a supported feed use the manifest history with a notice. Before
+replacing them, a save creates a new file in the project's `feed-recovery/` folder, writes the
+exact original bytes and syncs the copy (and, on Unix, its parent folders). It neither replaces
+nor deletes existing recovery files. The saved notice names the complete copy; a failed copy
+leaves `feed.json` unchanged and reports the failure. If those damaged bytes changed since the
+writer loaded them, saving asks the person to reopen instead. Ordinary later saves do not make
+new copies. These changes keep feed version 5 and its existing item shape.
 
 ## Newer files
 
