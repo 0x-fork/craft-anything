@@ -13,6 +13,45 @@ fn generic_specialization_symbols_from_the_corpus_decode() {
     assert_eq!(dm("_$ss12_ArrayBufferV5countSivsSi_Tg5"), "generic specialization <Swift.Int> of Swift._ArrayBuffer.count.setter : Swift.Int");
 }
 
+/// `TB<n>` is the other specialization kind letter `swift-demangle` accepts where `Tg<n>` is
+/// written; it prints the same text, for the same operand layout, so a construct the mangler
+/// emitted as `TB` must read as the `Tg` spelling of the same symbol does.
+#[test]
+fn generic_specialization_b_kind_prints_like_the_g_kind() {
+    for (b, g) in [
+        ("_$s4main3fooyxxFSi_TB5", "_$s4main3fooyxxFSi_Tg5"),
+        ("_$s4main3fooyxxFSd_TB5", "_$s4main3fooyxxFSd_Tg5"),
+        ("_$sSa5countSivgs5UInt8V_TB5", "_$sSa5countSivgs5UInt8V_Tg5"),
+        ("_$ss12_ArrayBufferV5countSivsSi_TB5", "_$ss12_ArrayBufferV5countSivsSi_Tg5"),
+    ] {
+        assert_eq!(dm(b), dm(g), "{b}");
+    }
+}
+
+#[test]
+fn generic_specialization_symbols_with_the_b_kind_from_the_corpus_decode() {
+    assert_eq!(
+        dm("_$s12_RegexParser13_ASTPrintablePAAE5_dumpSSyFAA3ASTV11AlternationV_TB5"),
+        "generic specialization <_RegexParser.AST.Alternation> of (extension in _RegexParser):_RegexParser._ASTPrintable._dump() -> Swift.String"
+    );
+    assert_eq!(
+        dm("_$s12_Backtracing12MemoryReaderPAAE11fetchString4fromSSSgs6UInt64V_tKFAA09MemserverbC0V_TB5"),
+        "generic specialization <_Backtracing.MemserverMemoryReader> of (extension in _Backtracing):_Backtracing.MemoryReader.fetchString(from: Swift.UInt64) throws -> Swift.String?"
+    );
+    // The same symbol with the `Tm` merged-thunk prefix in front of it.
+    assert_eq!(
+        dm("_$s12_Backtracing12MemoryReaderPAAE11fetchString4fromSSSgs6UInt64V_tKFAA05LocalbC0V_TB5Tm"),
+        "merged generic specialization <_Backtracing.LocalMemoryReader> of (extension in _Backtracing):_Backtracing.MemoryReader.fetchString(from: Swift.UInt64) throws -> Swift.String?"
+    );
+}
+
+#[test]
+fn malformed_generic_specialization_with_the_b_kind_is_invalid() {
+    for symbol in ["_$sSa5countSivgs5UInt8V_TB", "_$sSa5countSivgs5UInt8V_TBx", "_$sSa5countSivg_TB5", "_$s4main3fooyyFSiN_TB5", "_$s4main3fooyxxFSiNSg_TB5"] {
+        assert_eq!(demangle(symbol).status, Status::Invalid, "{symbol}");
+    }
+}
+
 #[test]
 fn constructed_generic_specialization_symbols_decode() {
     assert_eq!(dm("_$s4main3fooyxxFSi_Tg5"), "generic specialization <Swift.Int> of main.foo(A) -> A");
