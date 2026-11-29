@@ -1012,7 +1012,7 @@ mod tests {
         let busy = engine.session();
         app.handle_done(crate::jobs::Finished {
             job: 0,
-            result: Ok(crate::Done::Opened { path: path.clone(), result: Ok(json!({"path": path, "name": "notes.jar"})) }),
+            result: Ok(crate::Done::Opened { path: path.clone(), result: Ok(json!({"path": path, "name": "notes.jar"})), detach_workspace: false }),
         });
         // No toast, spinner, job or user event should be needed to wake the empty view.
         app.state.toasts.clear();

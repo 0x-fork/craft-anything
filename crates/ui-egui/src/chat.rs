@@ -197,7 +197,7 @@ fn target_card(app: &mut CraftApp, ui: &mut Ui) {
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
             for q in suggestions(kind) {
                 if widgets::suggestion(ui, q).clicked() {
-                    app.send(&tr(q));
+                    app.send(&tr(q), true);
                 }
             }
         });
@@ -368,7 +368,7 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, dense: bool) {
         // Enter can request a send even when the prompt box's Send button is hidden.
         if out.send && !answering && !disabled {
             let text = std::mem::take(&mut app.state.input);
-            app.send(&text);
+            app.send(&text, !dense);
         }
     });
 }
