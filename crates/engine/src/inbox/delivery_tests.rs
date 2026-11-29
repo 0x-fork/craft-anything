@@ -786,26 +786,36 @@ fn a_replaced_answer_cannot_borrow_a_different_submissions_receipt() {
 
 #[test]
 fn invalid_receipts_fail_without_polling_a_real_wait() {
-    for (kind, code) in
-        [("malformed", ErrorCode::GarbledOutput), ("newer", ErrorCode::NotSupported), ("oversized", ErrorCode::OverLimit), ("nonregular", ErrorCode::BadInput)]
-    {
+    #[derive(Debug, PartialEq)]
+    enum ReceiptFault {
+        Malformed,
+        Newer,
+        Oversized,
+        Nonregular,
+    }
+
+    for (kind, code) in [
+        (ReceiptFault::Malformed, ErrorCode::GarbledOutput),
+        (ReceiptFault::Newer, ErrorCode::NotSupported),
+        (ReceiptFault::Oversized, ErrorCode::OverLimit),
+        (ReceiptFault::Nonregular, ErrorCode::BadInput),
+    ] {
         let (_dir, ws, inbox) = workspace();
         let id = question(&inbox, "Keep it?");
         inbox.answer_recorded(&ws, &id, &reply("Yes"), "Yes").unwrap();
         let answer_path = inbox.path(&id, "answer").unwrap();
         let receipt_path = inbox.path(&id, "delivery").unwrap();
         match kind {
-            "malformed" => std::fs::write(&receipt_path, b"not a delivery record").unwrap(),
-            "newer" => std::fs::write(&receipt_path, br#"{"format":"craft-anything-inbox-delivery","version":2}"#).unwrap(),
-            "oversized" => std::fs::write(&receipt_path, vec![b' '; 4097]).unwrap(),
-            "nonregular" => {
+            ReceiptFault::Malformed => std::fs::write(&receipt_path, b"not a delivery record").unwrap(),
+            ReceiptFault::Newer => std::fs::write(&receipt_path, br#"{"format":"craft-anything-inbox-delivery","version":2}"#).unwrap(),
+            ReceiptFault::Oversized => std::fs::write(&receipt_path, vec![b' '; 4097]).unwrap(),
+            ReceiptFault::Nonregular => {
                 std::fs::remove_file(&receipt_path).unwrap();
                 std::fs::create_dir(&receipt_path).unwrap();
             }
-            _ => unreachable!(),
         }
         let answer_bytes = std::fs::read(&answer_path).unwrap();
-        let receipt_bytes = if kind == "nonregular" { None } else { Some(std::fs::read(&receipt_path).unwrap()) };
+        let receipt_bytes = if kind == ReceiptFault::Nonregular { None } else { Some(std::fs::read(&receipt_path).unwrap()) };
         let mut read_once = false;
         let error = inbox
             .try_wait_observing(
@@ -813,7 +823,7 @@ fn invalid_receipts_fail_without_polling_a_real_wait() {
                 Duration::from_secs(30),
                 &|| false,
                 |path| {
-                    assert!(!read_once, "a permanent delivery-record error must not poll again: {kind}");
+                    assert!(!read_once, "a permanent delivery-record error must not poll again: {kind:?}");
                     read_once = true;
                     read_answer(path)
                 },
@@ -821,8 +831,8 @@ fn invalid_receipts_fail_without_polling_a_real_wait() {
                 || {},
             )
             .unwrap_err();
-        assert_eq!(error.code, code, "{kind}");
-        assert!(inbox.request_withdrawn(&id).unwrap(), "{kind}");
+        assert_eq!(error.code, code, "{kind:?}");
+        assert!(inbox.request_withdrawn(&id).unwrap(), "{kind:?}");
         assert_eq!(std::fs::read(&answer_path).unwrap(), answer_bytes);
         if let Some(bytes) = receipt_bytes {
             assert_eq!(std::fs::read(&receipt_path).unwrap(), bytes);
