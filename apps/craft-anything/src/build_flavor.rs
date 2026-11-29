@@ -160,6 +160,19 @@ mod tests {
     }
 
     #[test]
+    fn a_non_directory_profile_stops_startup_without_installing_a_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap().join("ordinary-file");
+        std::fs::write(&root, b"existing file").unwrap();
+        let argv = craft_nightly::launch_arguments(&root, &[]);
+        assert!(craft_nightly::current().is_none());
+        let result = craft_nightly::prepare_launch(BuildFlavor::NightlyV1, &profile_spec(), argv, &StartupOptions::new());
+        assert!(matches!(result, Err(ProfileError::NotADirectory(_))));
+        assert!(craft_nightly::current().is_none());
+        assert_eq!(std::fs::read(root).unwrap(), b"existing file");
+    }
+
+    #[test]
     fn profile_spec_preserves_craft_anything_fences() {
         let spec = profile_spec();
         assert_eq!(nightly_flatpak_id(spec.app_id), "ai.storyteller.craft_anything.nightly");
@@ -179,6 +192,9 @@ mod tests {
             std::fs::create_dir(private.join(name)).unwrap();
         }
         assert_eq!(validate_and_prepare_root(&private, &spec).unwrap(), private);
+        for name in ["app.ron", "config.toml", "desktop.log", "starting"] {
+            assert_eq!(std::fs::read(private.join(name)).unwrap(), b"saved profile data", "{name} changed when reopening");
+        }
 
         for name in ["logs", "engines"] {
             let path = private.join(name);
