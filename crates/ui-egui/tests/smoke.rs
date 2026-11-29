@@ -19,6 +19,45 @@ fn harness_sized(size: egui::Vec2, make: impl FnOnce() -> CraftApp + 'static) ->
     })
 }
 
+fn painted_draft(h: &Harness<'static, CraftApp>, draft: &str) -> (egui::Rect, egui::Rect) {
+    h.output()
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == draft => Some((text.galley.rect.translate(text.pos.to_vec2()), shape.clip_rect)),
+            _ => None,
+        })
+        .expect("the draft is painted")
+}
+
+#[test]
+fn make_and_ask_show_more_of_a_long_draft_in_a_taller_window() {
+    let draft = ["A line of the draft."; 60].join("\n");
+    for ask in [false, true] {
+        let visible_height = |height| {
+            let text = draft.clone();
+            let mut h = harness_sized(egui::vec2(1280.0, height), move || {
+                let mut app = demo::app(demo::engine(Mode::Beginner, true));
+                if ask {
+                    demo::fill_ask(&mut app);
+                    app.state.input = text.clone();
+                } else {
+                    app.state.screen = Screen::Home;
+                    app.state.make.request = text.clone();
+                }
+                app
+            });
+            h.run_steps(6);
+            let (text, viewport) = painted_draft(&h, &draft);
+            assert!(text.height() > viewport.height(), "the long draft scrolls within the editor");
+            viewport.height()
+        };
+        let shorter = visible_height(950.0);
+        let taller = visible_height(1450.0);
+        assert!(taller > shorter + 100.0, "a taller window shows more of the draft: {shorter} then {taller}, Ask={ask}");
+    }
+}
+
 /// Step until `done` holds (workers run on threads), or give up after a few seconds.
 fn wait(h: &mut Harness<'static, CraftApp>, done: impl Fn(&CraftApp) -> bool) -> bool {
     let start = Instant::now();
@@ -45,6 +84,8 @@ fn first_run_walks_through_four_screens() {
     h.run_steps(3);
     assert_eq!(h.state().state.first_run, FirstRunStep::Brain);
     assert_eq!(h.state().settings.mode, Mode::Beginner);
+    h.get_by_label("No AI for now").scroll_to_me();
+    h.run_steps(3);
     h.get_by_label("No AI for now").click();
     h.run_steps(3);
     assert_eq!(h.state().state.first_run, FirstRunStep::Purpose);
@@ -88,18 +129,20 @@ fn first_run_shows_messages() {
     let _ = h.get_by_label("Couldn't reach the server");
 }
 
-/// #231: at the smallest window the app allows, Purpose's Continue was below the window with
-/// nothing to scroll; it scrolls into view above the footer and works.
+/// #231: at the smallest window the app allows, Purpose's footer navigation is already in
+/// view, without scrolling the step, and Continue still advances the guide.
 #[test]
 fn first_run_continue_is_reachable_at_the_smallest_window() {
     let (w, hgt) = (760.0, 520.0);
     let mut h = harness_sized(egui::vec2(w, hgt), || demo::app(demo::engine(Mode::Beginner, false)));
     h.state_mut().state.first_run = FirstRunStep::Purpose;
     h.run_steps(3);
-    h.get_by_label("Continue").scroll_to_me();
-    h.run_steps(3);
-    let r = h.get_by_label("Continue").rect();
-    assert!(r.top() >= 0.0 && r.bottom() <= hgt - 48.0, "Continue at {r:?} isn't in view above the footer");
+    let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, hgt));
+    let back = h.get_by_label("Back").rect();
+    let next = h.get_by_label("Continue").rect();
+    assert!(viewport.contains_rect(back), "Back is clipped by the viewport: {back:?}");
+    assert!(viewport.contains_rect(next), "Continue is clipped by the viewport: {next:?}");
+    assert!(back.right() < next.left(), "Back and Continue overlap");
     h.get_by_label("Continue").click();
     h.run_steps(3);
     assert_eq!(h.state().state.first_run, FirstRunStep::Done);
@@ -403,12 +446,15 @@ fn a_projects_conversation_and_place_come_back_after_a_restart() {
 
     // One session: a conversation on the project, then the app closes.
     let mut first = demo::app(demo::engine(Mode::Beginner, true));
-    first.open_workspace(ws);
+    first.open_workspace(ws.clone());
     first.state.feed.push(FeedItem::User(UserItem::Text("Make it faster".into())));
     first.state.feed.push(FeedItem::Agent { text: "Done: the snake moves faster now.".into(), streaming: true });
     // A run keeps the feed in the project folder (here, as one would have).
     let root = first.workspace.as_ref().unwrap().root.clone();
-    craft_anything_ai::rebuild::feed::save(&root, &first.state.feed).unwrap();
+    let mut saved = craft_anything_ai::rebuild::feed::load_for_write(&ws);
+    saved.clear();
+    saved.extend(first.state.feed.clone());
+    craft_anything_ai::rebuild::feed::save(&root, &mut saved).unwrap();
     let mut storage = Mem(Default::default());
     eframe::App::save(&mut first, &mut storage);
 
@@ -1726,17 +1772,25 @@ fn the_agent_console_prompt_box_starts_tall_and_grows_inside_the_window() {
     assert!(empty >= 50.0, "room for three lines, got {empty}");
     let hint = "Enter to send · Shift+Enter for a new line";
 
-    // Eight lines fit: the field isn't scrolled, so its rect is what's on screen.
-    h.state_mut().state.input = ["a line"; 8].join("\n");
+    // Four lines fit before the compact console starts scrolling.
+    h.state_mut().state.input = ["a line"; 4].join("\n");
     h.run_steps(6);
-    let field = h.get_by_label("Ask a question").rect();
+    let (field, four_lines) = painted_draft(&h, &h.state().state.input);
+    let four_line_height = field.height();
     let (tabs, below) = (h.get_by_label("Agent").rect(), h.get_by_label(hint).rect());
-    assert!(field.height() > empty * 2.0, "it grows as lines are added: {} after {empty}", field.height());
-    assert!(field.top() >= tabs.bottom() && field.bottom() <= below.top(), "all eight lines show: tabs={tabs:?}, field={field:?}, hint={below:?}");
+    assert!(field.height() > empty, "it grows as lines are added: {} after {empty}", field.height());
+    assert!(four_lines.contains_rect(field), "all four lines show: {field:?} inside {four_lines:?}");
+    assert!(field.top() >= tabs.bottom() && field.bottom() <= below.top(), "the field stays between the tabs and send row");
 
     // Past what fits it scrolls, and the console settles with its tabs and send row in the window.
     h.state_mut().state.input = ["a line"; 60].join("\n");
     h.run_steps(6);
+    let (field, long_draft) = painted_draft(&h, &h.state().state.input);
+    assert!(field.height() > long_draft.height(), "the long draft scrolls");
+    assert!(
+        (four_line_height..four_line_height * 1.125).contains(&long_draft.height()),
+        "four lines plus padding fit, while a fifth line needs scrolling: {four_line_height} of text, {long_draft:?}"
+    );
     let (tabs, below) = (h.get_by_label("Agent").rect(), h.get_by_label(hint).rect());
     h.run_steps(20);
     assert_eq!(h.get_by_label("Agent").rect(), tabs, "the console settles");
@@ -2863,8 +2917,13 @@ fn the_prompt_box_is_laid_out_with_its_new_height_in_the_frame_it_grows() {
     h.run_steps(2);
     h.state_mut().open_workspace(a);
     h.run_steps(3);
-    let bottom = |h: &Harness<'static, CraftApp>| h.get_by_label("Ask for a change").rect().max.y;
-    let before = bottom(&h);
+    let field = |h: &Harness<'static, CraftApp>| h.get_by_label("Ask for a change").rect();
+    let bottom = |h: &Harness<'static, CraftApp>| field(h).bottom();
+    let draft_rects = |h: &Harness<'static, CraftApp>| painted_draft(h, &h.state().state.project_input);
+    let send_bottom = |h: &Harness<'static, CraftApp>| h.get_by_label("Send (Enter)").rect().bottom();
+    let compact = field(&h);
+    let before = compact.bottom();
+    let before_send = send_bottom(&h);
     // Five more lines at once: the very next frame shown already has the taller box in place,
     // not one laid out with last frame's height (which pushed it off the bottom, then back).
     h.state_mut().state.project_input = "one
@@ -2876,9 +2935,40 @@ six"
     .into();
     h.step();
     let after = bottom(&h);
+    let (draft, clip) = draft_rects(&h);
+    assert!(draft.top() >= clip.top() && draft.bottom() <= clip.bottom(), "all six lines should be visible: draft {draft:?}, clip {clip:?}");
     h.run_steps(3);
     assert!((after - bottom(&h)).abs() < 0.5, "the box didn't move after the frame it grew in: {after} then {}", bottom(&h));
     assert!((after - before).abs() < 0.5, "it grows upwards, keeping its bottom edge: {before} then {after}");
+
+    h.state_mut().state.project_input = "A long prompt wraps without hard line breaks. ".repeat(100);
+    h.run_steps(3);
+    let (draft, clip) = draft_rects(&h);
+    assert!(draft.height() > clip.height() && clip.height() > 180.0, "soft wraps fill the box and scroll at the cap: draft {draft:?}, clip {clip:?}");
+    assert!((send_bottom(&h) - before_send).abs() < 0.5, "overflow leaves Send in place");
+
+    h.state_mut().state.project_input.clear();
+    h.run_steps(3);
+    assert!((field(&h).height() - compact.height()).abs() < 0.5, "clearing restores the compact box");
+}
+
+#[test]
+fn a_long_draft_leaves_send_visible_below_the_plan_in_a_short_window() {
+    use craft_anything_ui_egui::state::{FeedItem, PlanStatus, PlanStep};
+    let mut h = harness_sized(egui::vec2(760.0, 650.0), || {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut app);
+        let steps = (1..=40).map(|n| PlanStep { text: format!("Step {n}"), doing: String::new(), status: PlanStatus::Todo }).collect();
+        app.state.feed.push(FeedItem::Plan(steps));
+        app
+    });
+    h.run_steps(6);
+    let before = h.get_by_label("Send (Enter)").rect();
+    assert!(before.bottom() <= 650.0, "Send starts in the window: {before:?}");
+    h.state_mut().state.project_input = ["A long draft in a short pane."; 60].join("\n");
+    h.run_steps(6);
+    let after = h.get_by_label("Send (Enter)").rect();
+    assert!(after.bottom() <= 650.0, "Send stays in the window: {after:?}");
 }
 
 #[test]
@@ -3041,6 +3131,34 @@ fn a_big_cost_doesnt_paint_over_its_caption() {
     let caption = h.get_by_label("AI cost (estimate)").rect();
     let value = h.get_by_label("about $13021.36").rect();
     assert!(!caption.intersects(value), "{caption:?} and {value:?}");
+}
+
+/// R5.3: an unreadable usage record stops every count; the project says so and sets it aside.
+#[test]
+fn an_unreadable_usage_record_is_set_aside_from_the_project_and_counted_again() {
+    use craft_anything_engine::workspace::{TargetRef, USAGE_FILE, USAGE_SET_ASIDE, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    // A real project folder: the tool opens it.
+    let root = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap().root;
+    std::fs::write(root.join(USAGE_FILE), b"{ not json").unwrap();
+    let r = root.clone();
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut a);
+        if let Some(ws) = a.workspace.as_mut() {
+            ws.root = r.clone();
+        }
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Builds aren't counted while this record can't be read.");
+    h.get_by_label("Set it aside and count again").click();
+    assert!(wait(&mut h, |a| a.usage.get(&root).is_some_and(|u| !u.unreadable)));
+    assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json");
+    h.run_steps(2);
+    assert!(h.query_by_label("Set it aside and count again").is_none());
+    h.get_by_label("Time spent");
+    assert!(h.get_all_by_label("Unknown").count() >= 2, "what came before isn't known");
 }
 
 #[test]
@@ -3786,6 +3904,81 @@ fn with_nothing_to_build_with_start_offers_what_was_found_instead_of_a_dead_end(
     h.get_by_label("Use an API key…");
     assert!(h.state().can_build(), "an agent app that was found can build: one rule for the warning and Start");
     h.get_by_label("Build with Claude Code");
+}
+
+/// #2470: at 1366 x 768 a start dialog with several detected agents was taller than the window,
+/// leaving its choices and buttons below the bottom edge with no way to scroll to them.
+#[test]
+fn a_tall_start_dialog_scrolls_at_1366_by_768() {
+    use craft_anything_ai::{BackendConfig, BackendKind, Detected};
+    use craft_anything_ui_egui::state::Modal;
+    let mut h = harness_sized(egui::vec2(1366.0, 768.0), || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.detected = Some(
+            (0..10)
+                .map(|i| Detected {
+                    suggestion: BackendConfig {
+                        name: format!("Agent {i}"),
+                        kind: BackendKind::AgentCli,
+                        model: "claude-code".into(),
+                        base_url: None,
+                        ssh_host: None,
+                        enabled: true,
+                    },
+                    reason: String::new(),
+                    needs_key: false,
+                })
+                .collect(),
+        );
+        a.state.modal = Some(Modal::NeedBuilder { start: true });
+        a
+    });
+    h.run_steps(5);
+    h.get_by_label("Build with Agent 9").scroll_to_me();
+    h.run_steps(3);
+    // The dialog's own viewport, not the window: an agent clipped by the scroll area must fail.
+    let viewport = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("craft-modal-clip"))).expect("the dialog viewport was recorded");
+    let agent = h.get_by_label("Build with Agent 9").rect();
+    assert!(viewport.contains_rect(agent), "the last agent at {agent:?} is outside the dialog viewport {viewport:?}");
+    h.get_by_label("Cancel").scroll_to_me();
+    h.run_steps(3);
+    let viewport = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("craft-modal-clip"))).expect("the dialog viewport was recorded");
+    let cancel = h.get_by_label("Cancel").rect();
+    assert!(viewport.contains_rect(cancel), "Cancel at {cancel:?} is outside the dialog viewport {viewport:?}");
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    assert_eq!(h.state().state.modal, None);
+}
+
+/// The engine dialog opens while its inventory is still being looked up. When the inventory
+/// arrives, the same dialog must use the new room instead of the short first frame's viewport.
+#[test]
+fn an_engine_dialog_uses_the_room_that_arrives_with_its_inventory() {
+    use craft_anything_engines::game::Builder;
+    use craft_anything_ui_egui::state::Modal;
+    let mut h = harness_sized(egui::vec2(1366.0, 768.0), || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.game_engines = None;
+        a.state.modal = Some(Modal::Engine(Builder::Unreal));
+        a
+    });
+    h.run_steps(3);
+    assert_eq!(h.state().state.modal, Some(Modal::Engine(Builder::Unreal)));
+    h.state_mut().game_engines = Some(Default::default());
+    h.run_steps(4);
+    h.get_by_label("Get Unreal Engine");
+    assert_eq!(h.state().state.modal, Some(Modal::Engine(Builder::Unreal)), "the same dialog grew");
+    let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("craft-modal-clip"))).expect("the dialog viewport was recorded");
+    assert!(clip.height() >= 300.0, "the grown dialog's viewport is only {} points tall", clip.height());
+    let close = h.query_all_by_label("Close").max_by(|a, b| a.rect().bottom().total_cmp(&b.rect().bottom())).expect("a Close button");
+    close.scroll_to_me();
+    h.run_steps(3);
+    let close = h.query_all_by_label("Close").max_by(|a, b| a.rect().bottom().total_cmp(&b.rect().bottom())).expect("a Close button");
+    let rect = close.rect();
+    assert!(clip.contains_rect(rect), "the dialog's Close at {rect:?} is outside its viewport {clip:?}");
+    close.click();
+    h.run_steps(2);
+    assert_eq!(h.state().state.modal, None);
 }
 
 /// #259: with only the Claude desktop app installed, the dialog says that building needs Claude
