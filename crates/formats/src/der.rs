@@ -289,12 +289,38 @@ pub fn name(data: &[u8], seq: &Tlv) -> String {
     parts.join(", ")
 }
 
+/// The contents of a DER INTEGER as a signed hexadecimal value: sign octets are dropped, and a
+/// negative value is shown with `-` and its two's-complement magnitude. At most 64 octets are
+/// rendered, matching the previous bound on this field.
+fn serial_hex(content: &[u8]) -> String {
+    const MAX: usize = 64;
+    let Some(&first) = content.first() else { return String::new() };
+    let mut out = String::new();
+    if first & 0x80 == 0 {
+        let start = content.iter().position(|&b| b != 0).unwrap_or(content.len() - 1);
+        for b in content[start..].iter().take(MAX) {
+            out.push_str(&format!("{b:02x}"));
+        }
+        return out;
+    }
+    out.push('-');
+    // The magnitude is the two's complement: every octet inverted, plus the carry. The carry
+    // starts at the least significant non-zero octet and turns the zero octets below it into zero.
+    let carry = content.iter().rposition(|&b| b != 0).unwrap_or(0);
+    let start = content.iter().enumerate().position(|(i, &b)| i == carry || b != 0xff).unwrap_or(carry);
+    for (i, &b) in content.iter().enumerate().skip(start).take(MAX) {
+        let magnitude = (!b).wrapping_add(u8::from(i >= carry));
+        out.push_str(&format!("{magnitude:02x}"));
+    }
+    out
+}
+
 /// Facts read from one X.509 certificate.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CertInfo {
     pub subject: String,
     pub issuer: String,
-    /// Serial number, hex.
+    /// Serial number as a signed hexadecimal integer: a negative value keeps its `-`.
     pub serial: String,
     pub not_before: String,
     pub not_after: String,
@@ -341,7 +367,7 @@ pub fn certificate(data: &[u8]) -> Option<CertInfo> {
         }
     }
     let serial = f.get(i).filter(|t| t.tag == 0x02)?;
-    info.serial = serial.bytes(data).unwrap_or(&[]).iter().take(64).map(|b| format!("{b:02x}")).collect();
+    info.serial = serial_hex(serial.bytes(data).unwrap_or(&[]));
     if let Some(issuer) = f.get(i + 2) {
         info.issuer = name(data, issuer);
     }
@@ -558,6 +584,22 @@ mod tests {
         der(0x30, &fields)
     }
 
+    fn certificate_with_serial(serial: &[u8]) -> Vec<u8> {
+        use craft_anything_testkit::android::{certificate_der, der};
+        let cert = certificate_der("Serial Fixture", "Fixture Org");
+        let outer = children(&cert, &read(&cert, 0).unwrap());
+        let tbs = children(&cert, &outer[0]);
+        let mut tbs_content = Vec::new();
+        for (i, field) in tbs.iter().enumerate() {
+            let bytes = if i == 1 { der(0x02, serial) } else { field.whole(&cert).unwrap().to_vec() };
+            tbs_content.extend_from_slice(&bytes);
+        }
+        let mut content = der(0x30, &tbs_content);
+        content.extend_from_slice(outer[1].whole(&cert).unwrap());
+        content.extend_from_slice(outer[2].whole(&cert).unwrap());
+        der(0x30, &content)
+    }
+
     fn signed_certificate_with_algorithms(inner: &[u8], outer: &[u8], versioned: bool) -> Vec<u8> {
         use craft_anything_testkit::{android::der, crypto};
         let original = crypto::self_signed_rsa("Algorithm Fixture", "Fixture Org");
@@ -662,6 +704,29 @@ mod tests {
         // One RDN containing a common name and an organization.
         let data = b"\x30\x16\x31\x14\x30\x08\x06\x03\x55\x04\x03\x0c\x01a\x30\x08\x06\x03\x55\x04\x0a\x0c\x01b";
         assert_eq!(name(data, &read(data, 0).unwrap()), "CN=a+O=b");
+    }
+
+    #[test]
+    fn serial_numbers_are_decoded_as_signed_integers() {
+        for (content, hex) in [
+            (&[0x00][..], "00"),
+            (&[0x01], "01"),
+            (&[0x00, 0x80], "80"),
+            (&[0x00, 0xff], "ff"),
+            (&[0x00, 0x00, 0x80], "80"),
+            (&[0x01, 0x02], "0102"),
+            (&[0xff], "-01"),
+            (&[0xee], "-12"),
+            (&[0x80], "-80"),
+            (&[0xff, 0x01], "-ff"),
+            (&[0xff, 0x7f], "-81"),
+            (&[0x80, 0x01], "-7fff"),
+            (&[0xff, 0x00], "-0100"),
+            (&[0xff, 0xff, 0x00, 0x00], "-010000"),
+        ] {
+            let cert = certificate_with_serial(content);
+            assert_eq!(certificate(&cert).unwrap().serial, hex, "{content:02x?}");
+        }
     }
 
     #[test]

@@ -158,7 +158,7 @@ pub fn probe_local(label: &str, base: &str) -> Option<Detected> {
     Some(Detected { suggestion: c, reason, needs_key: false })
 }
 
-/// Agent CLIs on PATH.
+/// Agent CLIs on PATH, found with one listing of each folder for all of them.
 pub fn agent_clis() -> Vec<Detected> {
     detect_agent_clis(|_| true, None)
 }
@@ -166,15 +166,13 @@ pub fn agent_clis() -> Vec<Detected> {
 /// Detect agent CLIs matching `include`; an optional `probe_timeout` bounds multi-candidate
 /// OpenCode version probes during discovery so one slow probe fits inside [`TOTAL`].
 fn detect_agent_clis(include: impl Fn(&str) -> bool, probe_timeout: Option<Duration>) -> Vec<Detected> {
+    let mut lookup = craft_anything_platform::which::Lookup::new(craft_anything_platform::which::search_path());
+    let probe_budget = probe_timeout.unwrap_or(crate::cli_agents::OPENCODE_PROBE_BUDGET);
     crate::cli_agents::KNOWN
         .iter()
         .filter(|(id, _, _)| include(id))
         .filter_map(|(id, prog, display)| {
-            let found = match probe_timeout {
-                Some(limit) => crate::cli_agents::find_program_within(prog, limit),
-                None => crate::cli_agents::find_program(prog),
-            };
-            found.map(|p| Detected {
+            crate::cli_agents::find_program_scan(prog, &mut lookup, probe_budget).map(|p| Detected {
                 suggestion: cfg(display, BackendKind::AgentCli, id),
                 reason: format!("Found {display} at {}", p.display()),
                 needs_key: false,
