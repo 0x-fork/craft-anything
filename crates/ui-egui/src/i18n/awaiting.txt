@@ -84,6 +84,19 @@ Sending your answer…
 UI scale
 UI scale percentage
 Reset UI scale
+Copy this entry
+Longer than shown here: Copy takes all of it.
+Nothing here with these filters.
+Nothing recorded yet
+Show the Raw tab
+What an AI is sent and sends back shows here as it happens: messages, tool calls with their JSON, tool results and summaries. Secrets are hidden. It stays on this computer.
+cut to fit
+failed
+showing the newest {n}
+streaming
+succeeded
+{n} entries, {kb} KB kept
+{n} older ones let go
 Free models have their own daily request limits and can be busy.
 This model can't call tools, so builds ask it in plain text, which works less well.
 Its context window is only {tokens} tokens, so long builds may not fit.

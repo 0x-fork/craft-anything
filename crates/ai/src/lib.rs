@@ -26,6 +26,7 @@ mod pace;
 pub mod price;
 pub mod prompt;
 pub mod providers;
+pub mod raw;
 pub mod rebuild;
 pub mod ssh;
 pub mod window;
@@ -503,6 +504,14 @@ pub enum AgentEvent {
         remediation: Option<String>,
         /// A log with everything known about the failure, to open and inspect.
         log: Option<std::path::PathBuf>,
+    },
+    /// Text for the raw stream only ([`raw`]), already redacted: what a tool gave the agent in
+    /// full, or the summary that replaced older context. Nothing else shows it.
+    Raw {
+        kind: raw::RawKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        text: String,
     },
 }
 

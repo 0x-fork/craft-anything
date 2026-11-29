@@ -1064,14 +1064,19 @@ fn bottom(app: &mut CraftApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let n_jobs = app.jobs.running().filter(|j| j.visible).count();
         let jobs_title = if n_jobs > 0 { crate::i18n::trf("Jobs ({n})", &[("n", &n_jobs.to_string())]) } else { tr("Jobs") };
-        let tabs = [("bot", "Agent"), ("activity", jobs_title.as_str()), ("terminal", "Log")];
-        let sel = match app.state.bottom {
-            BottomTab::Agent => 0,
-            BottomTab::Jobs => 1,
-            BottomTab::Log => 2,
-        };
+        // The Raw tab shows only when Settings turns it on (#547).
+        if !app.state.show_raw && app.state.bottom == BottomTab::Raw {
+            app.state.bottom = BottomTab::Agent;
+        }
+        let mut tabs = vec![("bot", "Agent"), ("activity", jobs_title.as_str()), ("terminal", "Log")];
+        let mut kinds = vec![BottomTab::Agent, BottomTab::Jobs, BottomTab::Log];
+        if app.state.show_raw {
+            tabs.push(("braces", "Raw"));
+            kinds.push(BottomTab::Raw);
+        }
+        let sel = kinds.iter().position(|k| *k == app.state.bottom).unwrap_or(0);
         if let Some(i) = tab_strip(ui, &tabs, sel) {
-            app.state.bottom = [BottomTab::Agent, BottomTab::Jobs, BottomTab::Log].get(i).copied().unwrap_or_default();
+            app.state.bottom = kinds.get(i).copied().unwrap_or_default();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::button(ui, "chevron-down", theme::ControlSize::Small, false, "Hide the console").clicked() {
@@ -1086,6 +1091,7 @@ fn bottom(app: &mut CraftApp, ui: &mut Ui) {
         BottomTab::Agent => chat::conversation(app, ui, true),
         BottomTab::Jobs => jobs(app, ui),
         BottomTab::Log => log_view(app, ui),
+        BottomTab::Raw => crate::raw_view::show(app, ui),
     }
 }
 

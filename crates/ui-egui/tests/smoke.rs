@@ -2137,6 +2137,40 @@ fn workbench_lists_fall_back_gracefully() {
     }
 }
 
+/// #547: the console's Raw tab is there only once Settings turns it on, and shows what an agent
+/// was sent and sent back, with a secret in it hidden.
+#[test]
+fn the_raw_tab_shows_only_when_turned_on_and_hides_secrets() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+        demo::fill_workbench(&mut a);
+        a.raw.record_sent("Claude", "What does main do?");
+        a.raw.record(
+            "Claude",
+            &[craft_anything_ai::AgentEvent::ToolStarted {
+                call_id: "c1".into(),
+                tool: "native_function_pseudocode".into(),
+                input: serde_json::json!({"function": "main", "api_key": "plain-value-123"}),
+            }],
+        );
+        a
+    });
+    h.run_steps(4);
+    assert!(h.query_by_label("Raw").is_none(), "no Raw tab until it's turned on");
+    h.state_mut().state.show_raw = true;
+    h.run_steps(2);
+    h.get_by_label("Raw").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("What does main do?").is_some(), "the message sent is shown");
+    assert!(h.query_by_label_contains("native_function_pseudocode").is_some(), "the tool call is shown");
+    assert!(h.query_by_label_contains("plain-value-123").is_none(), "the secret is hidden");
+    // Turning it off again leaves the tab, and the console goes back to the agent.
+    h.state_mut().state.show_raw = false;
+    h.run_steps(2);
+    assert!(h.query_by_label("Raw").is_none());
+    assert_eq!(h.state().state.bottom, craft_anything_ui_egui::state::BottomTab::Agent);
+}
+
 #[test]
 fn the_agent_console_status_stays_clear_of_its_tabs_when_narrow() {
     let mut h = harness_sized(egui::vec2(1000.0, 500.0), || {

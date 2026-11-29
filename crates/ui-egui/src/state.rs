@@ -346,6 +346,8 @@ pub enum BottomTab {
     Agent,
     Jobs,
     Log,
+    /// Each agent's raw stream (#547), when Settings shows it.
+    Raw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -517,6 +519,15 @@ pub struct UiState {
     /// The Game files screen.
     #[serde(default)]
     pub game: GameFiles,
+    /// The console has a Raw tab with each agent's raw stream (#547). Off until turned on.
+    #[serde(default)]
+    pub show_raw: bool,
+    /// The Raw tab's kinds of entry the person turned off.
+    #[serde(default)]
+    pub raw_hidden: std::collections::BTreeSet<craft_anything_ai::raw::RawFilter>,
+    /// The agent whose raw stream is showing; `None`: the newest.
+    #[serde(skip)]
+    pub raw_agent: Option<String>,
 }
 
 /// The Game files screen: a game's folder, its archives, the one open and its rows.
@@ -722,6 +733,9 @@ impl Default for UiState {
             plugin_form: PluginForm::default(),
             remote_commands: BTreeMap::new(),
             game: GameFiles::default(),
+            show_raw: false,
+            raw_hidden: Default::default(),
+            raw_agent: None,
         }
     }
 }
