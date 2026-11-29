@@ -257,6 +257,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             awaiting_check: false,
             not_working_checks: 0,
             decompiled: false,
+            website_language: None,
         },
     }
 }
@@ -317,6 +318,7 @@ pub fn fill_project(app: &mut CraftApp) {
         FeedItem::Ask {
             request: Request { id: "1-1-0".into(), kind: RequestKind::Question, title: "Is example.com your site, or should I use placeholder text?".into(), detail: "If it's yours, I can keep the original wording.".into(), choices: vec!["It's mine — keep the text".into(), "Use placeholder text".into()], allow_text: true, action: None, created_ms: 0 },
             answer: Some("Use placeholder text".into()),
+            submission: None,
         },
         FeedItem::Step { step: Step::Check, text: "Checking the build against the original…".into() },
         FeedItem::Check(check),
@@ -324,6 +326,7 @@ pub fn fill_project(app: &mut CraftApp) {
         FeedItem::Ask {
             request: Request { id: "1-1-1".into(), kind: RequestKind::Approval, title: "Run a command: `curl https://example.com/robots.txt`".into(), detail: "{\n  \"command\": \"curl https://example.com/robots.txt\"\n}".into(), choices: vec![], allow_text: false, action: Some("bash:curl".into()), created_ms: 0 },
             answer: None,
+            submission: None,
         },
     ];
     app.facts = crate::project::Facts {
