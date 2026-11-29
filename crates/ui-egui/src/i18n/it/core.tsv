@@ -1526,6 +1526,19 @@ e.g. http://192.168.1.20:8080/v1	es. http://192.168.1.20:8080/v1
 if it needs one	se serve
 model name	nome del modello
 {n} models found	{n} modelli trovati
+1 checkpoint found	1 checkpoint trovato
+API-format workflow JSON, optional	JSON del workflow in formato API, facoltativo
+Checkpoint	Checkpoint
+ComfyUI address	Indirizzo di ComfyUI
+ComfyUI workflow	Workflow di ComfyUI
+Looking for checkpoints…	Cerco i checkpoint…
+No key needed; pictures are made on your server.	Nessuna chiave necessaria; le immagini si fanno sul tuo server.
+Test ComfyUI	Prova ComfyUI
+Workflow	Workflow
+e.g. http://192.168.1.20:8188	es. http://192.168.1.20:8188
+on your server	sul tuo server
+{n} checkpoints found	{n} checkpoint trovati
+Needs a ComfyUI address and checkpoint in Settings → Builds. Until then the game is built without them.	Servono un indirizzo ComfyUI e un checkpoint in Impostazioni → Costruzioni. Fino ad allora il gioco si costruisce senza.
 Forget a website sign-in	Dimentica l'accesso a un sito web
 Sign in to a website	Accedi a un sito web
 Some shared files could not be hard-linked and were copied instead ({size}).	Alcuni file condivisi non hanno potuto essere collegati fisicamente e sono stati copiati ({size}).

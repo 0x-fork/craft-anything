@@ -1524,6 +1524,19 @@ Gemini API	Gemini API
 Coding agent	編碼代理
 Nothing found yet. We look for API keys, local model servers (llama.cpp, LM Studio) and agent apps you already have. One on another port or computer can be added on the Custom endpoint tab.	尚未找到。我們會尋找 API 金鑰、本機模型伺服器(llama.cpp、LM Studio)以及你已有的代理應用程式。其他連接埠或其他電腦上的伺服器可在「自訂端點」分頁新增。
 You can add a Claude, ChatGPT or OpenRouter key, a local model (llama.cpp, LM Studio) or an agent you already use, later in Settings → AI. A server by its address goes on the Custom endpoint tab.	你可以稍後在 設定 → AI 中新增 Claude、ChatGPT 或 OpenRouter 金鑰、本機模型(llama.cpp、LM Studio)或你已在用的代理。依位址新增的伺服器放在「自訂端點」分頁。
+Checkpoint	檢查點
+Workflow	工作流程
+ComfyUI address	ComfyUI 位址
+ComfyUI workflow	ComfyUI 工作流程
+e.g. http://192.168.1.20:8188	例如: http://192.168.1.20:8188
+API-format workflow JSON, optional	API 格式的工作流程 JSON,選填
+on your server	在你的伺服器上
+No key needed; pictures are made on your server.	不需要金鑰;圖片在你的伺服器上產生。
+Test ComfyUI	測試 ComfyUI
+Looking for checkpoints…	正在尋找檢查點…
+{n} checkpoints found	找到 {n} 個檢查點
+1 checkpoint found	找到 1 個檢查點
+Needs a ComfyUI address and checkpoint in Settings → Builds. Until then the game is built without them.	需要在 設定 → 建置 中填寫 ComfyUI 位址和檢查點。填寫之前，建置遊戲時不會產生這些素材。
 Forget a website sign-in	忘記網站登入
 Sign in to a website	登入網站
 Some shared files could not be hard-linked and were copied instead ({size}).	部分共用檔案無法建立硬連結，已改為複製（{size}）。

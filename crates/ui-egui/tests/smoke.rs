@@ -252,6 +252,30 @@ fn turning_on_generated_assets_without_a_fal_key_asks_for_one() {
     h.get_by_label("Generate custom pictures and models").click();
     h.run_steps(3);
     assert!(h.state().state.make.generate_assets && h.state().state.modal.is_none());
+    // ComfyUI chosen but with no checkpoint: Settings → Builds opens, not the fal.ai key.
+    h.get_by_label("Generate custom pictures and models").click();
+    h.run_steps(2);
+    {
+        let a = &mut h.state_mut().settings.assets;
+        a.image_model = Some(craft_anything_engines::assets::comfyui::ID.into());
+        a.comfyui.address = "http://127.0.0.1:9".into();
+    }
+    h.state_mut().asset_keys = Some(fal_key(false));
+    h.get_by_label("Generate custom pictures and models").click();
+    h.run_steps(3);
+    assert!(h.state().state.modal.is_none(), "a fal.ai key wouldn't fill in ComfyUI");
+    assert!(h.state().state.settings_open && h.state().state.settings_tab == craft_anything_ui_egui::state::SettingsTab::Builds);
+    h.get_by_label("Needs a ComfyUI address and checkpoint in Settings → Builds. Until then the game is built without them.");
+    h.state_mut().state.settings_open = false;
+    // No key, but a ComfyUI server makes the pictures: nothing is asked, and the note says so.
+    h.get_by_label("Generate custom pictures and models").click();
+    h.run_steps(2);
+    h.state_mut().settings.assets.comfyui.checkpoint = "a.safetensors".into();
+    h.get_by_label("Generate custom pictures and models").click();
+    h.run_steps(3);
+    assert!(h.state().state.make.generate_assets && h.state().state.modal.is_none(), "a ComfyUI server needs no key");
+    h.get_by_label("No key needed; pictures are made on your server.");
+    assert!(h.query_by_label_contains("Needs a fal.ai key").is_none());
 }
 
 #[test]
@@ -4888,6 +4912,75 @@ fn the_first_run_form_caption_is_left_aligned() {
     let service = h.get_by_label("Service").rect();
     assert!(caption.left() < service.left() - 40.0, "caption {caption:?} vs fields {service:?}");
     assert!((service.left() - field.left()).abs() < 0.5 && (service.right() - field.right()).abs() < 0.5);
+}
+
+/// A stand-in ComfyUI server: its version and card, and two checkpoints. Its address.
+fn comfy_server() -> String {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut s in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = if head.starts_with("GET /system_stats") {
+                r#"{"system":{"comfyui_version":"0.3.10"},"devices":[{"name":"cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync"}]}"#
+            } else {
+                r#"{"CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[["flux.safetensors","sdxl.safetensors"],{}]}}}}"#
+            };
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    url
+}
+
+/// Choosing ComfyUI for pictures shows its address, checkpoint and workflow, lined up with each
+/// other, and connects only when Test is pressed, which then lists the server's checkpoints.
+#[test]
+fn picking_comfyui_shows_its_settings_lined_up_and_tests_the_server() {
+    let url = comfy_server();
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.state.settings_open = true;
+        a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Builds;
+        a
+    });
+    h.run_steps(3);
+    assert!(h.query_by_label("ComfyUI address").is_none(), "only when ComfyUI is the picture model");
+    let seq = h.state().model_seq;
+    h.state_mut().settings.assets.image_model = Some("comfyui".into());
+    h.state_mut().settings.assets.comfyui.address = url;
+    h.run_steps(3);
+    h.get_by_label("ComfyUI address").scroll_to_me();
+    h.run_steps(3);
+    let now = h.input_mut().time.unwrap_or_default();
+    h.input_mut().time = Some(now + 2.0);
+    h.run_steps(3);
+    assert_eq!(h.state().model_seq, seq, "opening or editing Settings alone starts no connection check");
+    assert!(h.state().comfy_form.choice.models.is_empty(), "no checkpoint list before Test");
+    h.get_by_label("Model").scroll_to_me();
+    h.run_steps(3);
+    let edges = ["ComfyUI address", "Model", "ComfyUI workflow"].map(|l| {
+        let r = h.get_by_label(l).rect();
+        (l, r.left(), r.right())
+    });
+    for (l, left, right) in edges {
+        assert!((left - edges[0].1).abs() < 0.5, "{l} starts at {left}, the address at {}", edges[0].1);
+        assert!((right - edges[0].2).abs() < 0.5, "{l} ends at {right}, the address at {}", edges[0].2);
+    }
+    let _ = h.get_by_label("No key needed; pictures are made on your server.");
+    h.get_by_label("Test").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("Test").click();
+    let start = Instant::now();
+    while h.query_by_label("ComfyUI 0.3.10 · NVIDIA GeForce RTX 3060 · 2 checkpoints").is_none() && start.elapsed() < Duration::from_secs(10) {
+        h.run_steps(2);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = h.get_by_label("ComfyUI 0.3.10 · NVIDIA GeForce RTX 3060 · 2 checkpoints");
+    assert_eq!(h.state().comfy_form.choice.models.len(), 2, "Test fills the checkpoint picker");
+    assert_eq!(h.state().settings.assets.comfyui.checkpoint, "flux.safetensors", "the first checkpoint is chosen and kept");
 }
 
 /// #1300: the app's version can be seen on every system, under Settings → About at the bottom of
