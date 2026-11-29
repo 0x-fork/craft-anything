@@ -1227,10 +1227,11 @@ impl<'a> D<'a> {
         self.push(N::Global { prefix: "protocol requirements base descriptor for".into(), inner: Box::new(proto), suffix: String::new() })
     }
 
-    /// `Tg` and one digit: a generic specialization of the declaration before the digit, such as
-    /// `generic specialization <Swift.UInt8> of Swift.Array.count.getter : Swift.Int`. The operand is
-    /// an underscore (popped as `FirstMarker`), then the declaration it specializes, then the type it
-    /// is specialized for, in that order. The digit is consumed and not printed.
+    /// `Tg` or `TB` and one digit: a generic specialization of the declaration before the digit, such
+    /// as `generic specialization <Swift.UInt8> of Swift.Array.count.getter : Swift.Int`. Both kind
+    /// letters print as a generic specialization with the same operands in `swift-demangle`. The
+    /// operand is an underscore (popped as `FirstMarker`), then the declaration it specializes, then
+    /// the type it is specialized for, in that order. The digit is consumed and not printed.
     fn generic_specialization(&mut self) -> R<()> {
         let kind = self.next()?;
         if !kind.is_ascii_digit() {
@@ -2124,7 +2125,7 @@ impl<'a> D<'a> {
                         return self.generic_pre_specialization();
                     }
                     b'L' => return self.protocol_requirements_base_descriptor(),
-                    b'g' => return self.generic_specialization(),
+                    b'g' | b'B' => return self.generic_specialization(),
                     b'x' => "dynamically replaceable key for",
                     b'X' => "dynamically replaceable variable for",
                     b'I' => "dynamically replaceable thunk for",
