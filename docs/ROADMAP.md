@@ -2629,7 +2629,7 @@ Gaps found while using the app for real projects.
       their JSON, tool results, summaries), capped and redacted as the journal redacts, in a Raw tab
       of the Advanced console (one tab per agent, filters) that is off by default, and from the CLI
       (`chat --raw`)
-      — claimed: ilijachrchev, branch feature/547-raw-agent-stream
+      - claimed: ilijachrchev, branch feature/547-raw-agent-stream
 - [ ] Coding agents in the raw stream: their tool results in full and their own compactions. Today
       it gets what their events carry (text, tool calls with input, a result's one-line summary);
       only the built-in API loop sends full results and summaries. Part of #547.
