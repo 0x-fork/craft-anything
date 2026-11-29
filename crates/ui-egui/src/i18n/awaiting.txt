@@ -96,3 +96,13 @@ The builder gets videos as files, not as pictures of their frames.
 ({n} pictures and 1 video attached)
 (1 picture and {n} videos attached)
 ({p} pictures and {v} videos attached)
+Extracted by
+No separate AI
+The builder takes what it needs itself.
+After the study, this AI takes the game's own files out for the builder. For everything you make, like Extracts in Settings → AI.
+unknown version
+the folder set in Settings → Engines
+the engine store
+a standard install folder
+an unpacked copy
+Ghidra {version}: {path}, from {source}.

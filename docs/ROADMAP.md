@@ -1712,6 +1712,20 @@ Owner: open · Status: in progress
       profile is not left behind. Verified with adapter, model-list and overlay tests and live turns
       on the desktop profile's own providers (DSH 0.2.2-rc.5).
       — claimed: Walker-HK, branch feature/r2.2-dsh-model-choice
+- [x] #1781: ZCode as a coding agent: its desktop app runs `resources/glm/zcode.cjs` headless with
+      `ELECTRON_RUN_AS_NODE=1` (`-p`, `--mode build|plan`), found under `%LOCALAPPDATA%\Programs\ZCode`
+      only with that script, its output read as text, an over-long message refused before it starts,
+      and "Select a model" turned into the fix. Clean room runs refused; only `ZCode.exe` with the
+      exact `resources\glm\zcode.cjs` beneath it is run as Node; stderr capped. Stand-in tests only
+      - claimed: ilijachrchev, branch `feature/1781-zcode-agent`
+- [ ] ZCode: every line of its stderr still reaches the feed as output, so a long stack fills it; cap
+      what a turn shows there (for every agent, in `run_cli`), not only what the run keeps
+- [ ] ZCode: support the macOS app bundle once its layout is seen on a real install (refused today)
+- [ ] ZCode: run the real app on Windows (detection, a chat, a build); read a sample of `--json`
+      events and parse them; take the message on stdin or from a file if ZCode adds a way (a build's
+      brief is usually longer than its command line holds); pass a model once it has a `--model`
+      flag or variable; hand it our tool server per run and resume with `--resume`, both once a run
+      shows how; find where the app lives on macOS and Linux
 - [x] Apply repeated client selections and aliases once, preserving their first selection order.
       — claimed: Plastic-time, branch rrfz/bugfix-r2.2-deduplicate-clients
 - [ ] `setup` writes the plain `mcp` command, so it drops an `--all-tools` an entry already has, and
@@ -1927,6 +1941,9 @@ Gaps found while using the app for real projects.
       Read receipt projections and send answers on UI workers. Second part split from PR
       #2183; project create/copy/delete coordination remains the separate third part
       — claimed: Afloat16, branch bugfix/r2.9-inbox-delivery-receipts-20261129
+- [ ] Keep saved replies consistent through changed retries, failed waits and conversation
+      refreshes (follow-up to #2516).
+      — claimed: Afloat16, branch bugfix/r2.9-inbox-retry-refresh-20261129
 - [x] The headless app the UI tests use builds its engine with `Session::new` (`ui-egui`'s
       `demo::engine`), not the isolated test session, so a UI test that reaches a tool which
       saves, or looks for an installed program, touches the real config folder and finds what
@@ -2587,6 +2604,11 @@ Gaps found while using the app for real projects.
       A maintainer's call, made by merging: Simple's larger text was there for people who find
       small text hard to read, and this leaves that to zoom
       — claimed: jgt87, branch feature/r2.9-one-size-both-modes — PR #1236
+- [x] Make offers "Extracted by" beside the game's other choices: in Deep mode an AI with an API key
+      can take a game's own files out after the study, but it could only be chosen in Settings → AI,
+      so on Make only the builder could be picked. It sets the app's one extractor and says so
+      (choosing one per project would need the run to take it from the project; not in this change)
+      — claimed: jgt87, branch feature/r2.9-make-extracted-by — PR #1290
 - [x] On Windows the build check said "npm.cmd isn't installed or isn't on your PATH" although a
       terminal found npm (#2178): programs are looked up in a PATH whose `%VAR%` entries are
       expanded (`which::expand_vars`), and in Node.js's own install folder after it

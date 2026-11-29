@@ -435,14 +435,15 @@ fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result
             .with_remediation("Reopen the project to read the current conversation. Nothing was written."));
     }
     let mut items = feed.items.clone();
-    if let Some(bytes) = &previous
-        && let Some(saved) = decode(bytes)?
-    {
-        merge_submissions(root, &mut items, saved)?;
-    }
     let damaged = match previous {
-        Some(bytes) if decode(&bytes)?.is_none() => Some(bytes),
-        _ => None,
+        Some(bytes) => match decode(&bytes)? {
+            Some(saved) => {
+                merge_submissions(root, &mut items, saved)?;
+                None
+            }
+            None => Some(bytes),
+        },
+        None => None,
     };
     let backup = damaged.as_ref().map(|_| unused_backup_path(root)).transpose()?;
     if let Some(backup) = &backup {
@@ -597,12 +598,10 @@ fn merge_submissions(root: &Path, items: &mut Vec<FeedItem>, saved: Vec<FeedItem
         if current == *local_id {
             continue;
         }
-        if current.as_deref() == Some(saved_id.as_str()) {
-            *local = item;
-            continue;
-        }
-        return Err(ToolError::new(ErrorCode::FileChanged, "A saved reply no longer matches this conversation's delivery record.")
-            .with_remediation("Nothing was written. Reopen the project to keep its current replies, then retry."));
+        // A different staged receipt can belong to a retry whose feed save failed. It does
+        // not supersede the reply already on disk. Keep that reply while retaining this
+        // writer's other events, rather than making every later save fail on its stale row.
+        *local = item;
     }
     Ok(())
 }
@@ -616,6 +615,44 @@ mod tests {
     // Existing format fixtures seed a writable value directly. Production writers retain load state.
     fn save(root: &Path, items: &[FeedItem]) -> Result<(), ToolError> {
         super::save(root, &mut LoadedFeed { items: items.to_vec(), not_loaded: None, damaged: None })
+    }
+
+    #[test]
+    fn a_failed_new_retry_does_not_block_a_stale_runs_later_events() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep the conversation", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let id = inbox.post(RequestKind::Question, "Which colour?", "", Vec::new(), true, None).unwrap();
+        let answer = |text: &str| crate::inbox::Answer { text: Some(text.into()), ..Default::default() };
+        let stage_saved = |text: &str| {
+            inbox.answer_with(&id, &answer(text), text, |request, submission| {
+                record_submission(&ws, request, text, submission)?;
+                Err(ToolError::invalid("Publication was interrupted."))
+            })
+        };
+        assert!(stage_saved("Blue").is_err());
+        let mut live = load_for_write(&ws);
+        assert!(stage_saved("Green").is_err());
+        let saved_reply = load(&ws).into_iter().find(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == id)).unwrap();
+        assert!(matches!(&saved_reply, FeedItem::Ask { answer: Some(shown), .. } if shown == "Green"));
+        assert!(inbox.answer_with(&id, &answer("Red"), "Red", |_, _| Err(ToolError::invalid("The new reply could not be saved."))).is_err());
+
+        let event = FeedItem::Agent { text: "The run continued while the retry was pending.".into(), streaming: false };
+        live.push(event.clone());
+        super::save(&ws.root, &mut live).expect("a failed newer retry must not block later run events");
+        for items in [&live.items, &load(&ws)] {
+            assert!(items.contains(&saved_reply), "the already saved reply survives the stale writer");
+            assert!(items.contains(&event), "unsaved run events are reconciled with the saved reply");
+        }
+        let mut displayed = live.items.clone();
+        project_deliveries(&ws.root, &mut displayed);
+        assert!(displayed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id)));
+        assert!(displayed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("Green"))));
+
+        inbox.answer_recorded(&ws, &id, &answer("Red"), "Red").unwrap();
+        let saved = load(&ws);
+        assert!(saved.contains(&event));
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(shown), .. } if request.id == id && shown == "Red")));
     }
 
     #[test]
