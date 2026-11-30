@@ -220,6 +220,60 @@ pub struct RawCode {
     qualname: Option<Rc<Object>>,
 }
 
+/// Decode bytes as UTF-8, permitting lone surrogate code points (ED A0 80..ED BF BF) and
+/// writing them as `\uXXXX` escapes. Returns `None` on genuinely invalid UTF-8.
+fn decode_utf8_surrogatepass(bytes: &[u8]) -> Option<String> {
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else if b >> 5 == 0b110 {
+            if i + 1 >= bytes.len() || bytes[i + 1] >> 6 != 0b10 {
+                return None;
+            }
+            let cp = ((b & 0x1f) as u32) << 6 | (bytes[i + 1] & 0x3f) as u32;
+            if cp < 0x80 {
+                return None; // overlong
+            }
+            let c = char::from_u32(cp)?;
+            out.push(c);
+            i += 2;
+        } else if b >> 4 == 0b1110 {
+            if i + 2 >= bytes.len() || bytes[i + 1] >> 6 != 0b10 || bytes[i + 2] >> 6 != 0b10 {
+                return None;
+            }
+            let cp = ((b & 0x0f) as u32) << 12 | ((bytes[i + 1] & 0x3f) as u32) << 6 | (bytes[i + 2] & 0x3f) as u32;
+            if cp < 0x800 {
+                return None; // overlong
+            }
+            if (0xd800..=0xdfff).contains(&cp) {
+                out.push_str(&format!("\\u{:04x}", cp));
+            } else {
+                let c = char::from_u32(cp)?;
+                out.push(c);
+            }
+            i += 3;
+        } else if b >> 3 == 0b11110 {
+            if i + 3 >= bytes.len() || bytes[i + 1] >> 6 != 0b10 || bytes[i + 2] >> 6 != 0b10 || bytes[i + 3] >> 6 != 0b10 {
+                return None;
+            }
+            let cp = ((b & 0x07) as u32) << 18 | ((bytes[i + 1] & 0x3f) as u32) << 12 | ((bytes[i + 2] & 0x3f) as u32) << 6 | (bytes[i + 3] & 0x3f) as u32;
+            if !(0x10000..=0x10ffff).contains(&cp) {
+                return None; // overlong or out of range
+            }
+            let c = char::from_u32(cp)?;
+            out.push(c);
+            i += 4;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 struct Marshal<'a> {
     data: &'a [u8],
     pos: usize,
@@ -269,7 +323,15 @@ impl<'a> Marshal<'a> {
     }
 
     fn text(&mut self, n: usize) -> Result<Value, FormatError> {
-        Ok(Value::Str(String::from_utf8_lossy(self.take(n)?).into_owned()))
+        let bytes = self.take(n)?;
+        // CPython decodes TYPE_UNICODE with PyUnicode_DecodeUTF8(..., "surrogatepass"): a
+        // lone UTF-16 surrogate (ED A0..ED BF) is legal and is kept as a code point, rather
+        // than being replaced with U+FFFD. Rust strings can't hold a surrogate, so such a
+        // code point is written here as its \\uXXXX escape; truly invalid UTF-8 is an error.
+        match decode_utf8_surrogatepass(bytes) {
+            Some(s) => Ok(Value::Str(s)),
+            None => Err(bad("invalid UTF-8 in marshal text")),
+        }
     }
 
     /// Keep a slot in the reference table for a value about to be read, as CPython does for
@@ -387,8 +449,16 @@ impl<'a> Marshal<'a> {
                 self.sequence(n, slot, depth)
             }
             b':' => {
+                // TYPE_SLICE (Python 3.14+): a slice(start, stop, step), not a sequence,
+                // even though its three children are read exactly like one.
                 let slot = self.reserve(flagged);
-                self.sequence(3, slot, depth)
+                let mut height = 0u16;
+                for _ in 0..3 {
+                    let child = self.object(depth + 1)?;
+                    height = height.max(child.height);
+                }
+                let object = container(Value::Other, height)?;
+                Ok(self.finish(slot, object))
             }
             b'{' | b'}' => self.dict(flagged, depth),
             b'c' => self.code(flagged, depth),
@@ -1196,6 +1266,16 @@ mod tests {
             wide.extend(pair.to_le_bytes());
         }
         assert_eq!(read_value(&wide, None).unwrap().value, Value::Other);
+    }
+
+    #[test]
+    fn python_slices_are_not_exposed_as_sequences() {
+        let bytes = b"\xba\xe9\x01\x00\x00\x00\xe9\x02\x00\x00\x00\xe9\x03\x00\x00\x00";
+        let value = read_value(bytes, None).unwrap();
+        assert_eq!(value.value, Value::Other);
+        let bytes = b"\xbaNN\xe9\xff\xff\xff\xff";
+        let value = read_value(bytes, None).unwrap();
+        assert_eq!(value.value, Value::Other);
     }
 
     #[test]
