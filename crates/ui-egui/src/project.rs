@@ -954,7 +954,8 @@ fn plan_divider(ui: &mut Ui, t: &Tokens, height: &mut Option<f32>, shown: f32) {
         *height = None;
     } else if by != 0.0 {
         let most = (ui.ctx().content_rect().height() * 0.6).max(PLAN_MIN);
-        *height = Some((height.unwrap_or(shown) + by).clamp(PLAN_MIN, most));
+        // From the height shown: a small window may cap a taller saved one (#2597).
+        *height = Some((height.unwrap_or(shown).min(shown) + by).clamp(PLAN_MIN, most));
     }
 }
 

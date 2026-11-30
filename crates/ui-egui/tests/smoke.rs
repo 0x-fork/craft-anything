@@ -3630,6 +3630,29 @@ fn a_tall_plan_leaves_the_project_controls_in_sight_in_the_smallest_window() {
     }
 }
 
+/// A plan dragged tall, then capped by a small window, shrinks with the first Down on its divider.
+#[test]
+fn a_capped_plan_shrinks_with_the_first_step_of_its_divider() {
+    use craft_anything_ui_egui::state::{FeedItem, PlanStatus, PlanStep};
+    const DIVIDER: &str = "Drag to give the plan more or less room; double-click to reset";
+    let mut h = harness_sized(egui::vec2(760.0, 520.0), || {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut app);
+        let steps = (1..=40).map(|n| PlanStep { text: format!("Step {n}"), doing: String::new(), status: PlanStatus::Todo }).collect();
+        app.state.feed.push(FeedItem::Plan(steps));
+        app.state.plan_height = Some(300.0);
+        app
+    });
+    h.run_steps(8);
+    let before = h.get_by_label(DIVIDER).rect().top();
+    h.get_by_label(DIVIDER).focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(4);
+    let after = h.get_by_label(DIVIDER).rect().top();
+    assert!(after > before + 10.0, "the plan didn't shrink: its divider stayed at {after} from {before}");
+}
+
 #[test]
 fn nothing_blinks_over_the_text_while_typing() {
     use craft_anything_engine::workspace::{TargetRef, Workspace};
