@@ -380,8 +380,16 @@ impl<'a> Marshal<'a> {
                 self.sequence(n, slot, depth)
             }
             b':' => {
+                // TYPE_SLICE (Python 3.14+): a slice(start, stop, step), not a sequence,
+                // even though its three children are read exactly like one.
                 let slot = self.reserve(flagged);
-                self.sequence(3, slot, depth)
+                let mut height = 0u16;
+                for _ in 0..3 {
+                    let child = self.object(depth + 1)?;
+                    height = height.max(child.height);
+                }
+                let object = container(Value::Other, height)?;
+                Ok(self.finish(slot, object))
             }
             b'{' | b'}' => self.dict(flagged, depth),
             b'c' => self.code(flagged, depth),
@@ -1177,6 +1185,16 @@ mod tests {
             wide.extend(pair.to_le_bytes());
         }
         assert_eq!(read_value(&wide, None).unwrap().value, Value::Other);
+    }
+
+    #[test]
+    fn python_slices_are_not_exposed_as_sequences() {
+        let bytes = b"\xba\xe9\x01\x00\x00\x00\xe9\x02\x00\x00\x00\xe9\x03\x00\x00\x00";
+        let value = read_value(bytes, None).unwrap();
+        assert_eq!(value.value, Value::Other);
+        let bytes = b"\xbaNN\xe9\xff\xff\xff\xff";
+        let value = read_value(bytes, None).unwrap();
+        assert_eq!(value.value, Value::Other);
     }
 
     #[test]
