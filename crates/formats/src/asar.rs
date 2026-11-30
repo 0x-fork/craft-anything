@@ -96,7 +96,11 @@ pub fn parse(data: &[u8], max_entries: usize) -> Result<AsarArchive, AsarError> 
     if json.first() != Some(&b'{') {
         return Err(AsarError::NotAsar("header is not a JSON object"));
     }
-    let v: Value = serde_json::from_slice(json).map_err(|e| AsarError::BadJson(e.to_string()))?;
+    // The pickle's JSON is a byte string, not necessarily a UTF-8 document: Electron decodes it
+    // with `Buffer.toString("utf8")`, which replaces invalid bytes with U+FFFD. Decode the same
+    // way so archives written with non-UTF-8 filenames (e.g. surrogateescape names) still parse.
+    let json = String::from_utf8_lossy(json);
+    let v: Value = serde_json::from_str(&json).map_err(|e| AsarError::BadJson(e.to_string()))?;
     let mut out = AsarArchive { json_bytes: json_len, data_offset: 8 + header_pickle as u64, ..Default::default() };
     let files = v.get("files").ok_or_else(|| AsarError::BadJson("no \"files\" object".into()))?;
     let mut remaining = MAX_PATH_BYTES;
