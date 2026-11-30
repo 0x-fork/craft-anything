@@ -116,6 +116,23 @@ pub fn parse(data: &[u8], max_entries: usize) -> Result<AsarArchive, AsarError> 
     Ok(out)
 }
 
+fn parse_unsigned_size(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    let f = value.as_f64()?;
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    if f.fract() != 0.0 {
+        return None;
+    }
+    if f > u64::MAX as f64 {
+        return None;
+    }
+    Some(f as u64)
+}
+
 fn max_json_nesting(json: &[u8]) -> usize {
     let mut depth = 0usize;
     let mut max = 0usize;
@@ -210,7 +227,7 @@ fn walk(files: &Value, prefix: &str, depth: usize, max: usize, remaining: &mut u
                 integrity: None,
             });
         } else {
-            let size = node.get("size").and_then(Value::as_u64).ok_or_else(|| AsarError::BadJson(format!("file at {path:?} has no unsigned size")))?;
+            let size = node.get("size").and_then(parse_unsigned_size).ok_or_else(|| AsarError::BadJson(format!("file at {path:?} has no unsigned size")))?;
             let unpacked = match node.get("unpacked") {
                 None => false,
                 Some(value) => value.as_bool().ok_or_else(|| AsarError::BadJson(format!("unpacked at {path:?} is not a boolean")))?,
@@ -222,7 +239,7 @@ fn walk(files: &Value, prefix: &str, depth: usize, max: usize, remaining: &mut u
             let integrity = node.get("integrity").map(|i| AsarIntegrity {
                 algorithm: i.get("algorithm").and_then(Value::as_str).unwrap_or_default().to_string(),
                 hash: i.get("hash").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase(),
-                block_size: i.get("blockSize").and_then(Value::as_u64),
+                block_size: i.get("blockSize").and_then(parse_unsigned_size),
                 blocks: i.get("blocks").and_then(Value::as_array).map_or(0, Vec::len),
             });
             out.entries.push(AsarEntry {
