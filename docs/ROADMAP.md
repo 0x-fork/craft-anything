@@ -1968,6 +1968,11 @@ Owner: open · Status: in progress
       selects, leave another target's out, and cover the active and inactive cases (review of
       #2602); commit `c92da2c4`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-deps
+- [ ] A Cargo library declared only for the build's target ABI (`[target.'cfg(target_abi = "")'.dependencies]`,
+      or `eabihf`/`macabi`) is dropped from the Rust stack: `cfg_value` reads the other target keys but
+      not `target_abi`. Read Cargo's ABI values, including the empty one, and cover the active and
+      inactive cases.
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-abi
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
