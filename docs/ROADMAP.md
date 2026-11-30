@@ -1968,11 +1968,16 @@ Owner: open · Status: in progress
       selects, leave another target's out, and cover the active and inactive cases (review of
       #2602); commit `c92da2c4`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-deps
-- [ ] A Cargo library declared only for the build's target ABI (`[target.'cfg(target_abi = "")'.dependencies]`,
+- [x] A Cargo library declared only for the build's target ABI (`[target.'cfg(target_abi = "")'.dependencies]`,
       or `eabihf`/`macabi`) is dropped from the Rust stack: `cfg_value` reads the other target keys but
       not `target_abi`. Read Cargo's ABI values, including the empty one, and cover the active and
-      inactive cases.
+      inactive cases; commit `8a797cd3`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-abi
+- [ ] `cfg_value` still treats current Cargo target values it doesn't list as unreadable:
+      `target_env` has `sim`, `macabi`, `relibc`, `ohos`, `mlibc`, `p1`–`p3`, `nto*` and `v5`;
+      `target_vendor` has `espressif`, `uwp`, `win7`, `kmc`, `nintendo`, `mti`, `vex`, `unikraft`,
+      `risc0`, `openwrt`, `ibm` and `amd`. Read every value rustc reports for those keys, as
+      `target_abi` now does, and cover the active and inactive cases.
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
