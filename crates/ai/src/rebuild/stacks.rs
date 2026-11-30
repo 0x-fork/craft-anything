@@ -305,6 +305,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_bevy_keeps_the_kind_of_a_rust_game() {
+        use super::super::{KindRegistry, TargetRef, Workspace};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(root.path(), "Falling Blocks", "Make Falling Blocks", TargetRef::None).unwrap();
+        ws.manifest.stack = "Rust + macroquad".into();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("Cargo.toml"), "[package]\nname = \"falling-blocks\"\nversion = \"0.1.0\"\n\n[dependencies]\nbevy = \"0.15\"\n")
+            .unwrap();
+
+        let kinds = KindRegistry::built_in();
+        let classify = |w: &Workspace| {
+            let m = &w.manifest;
+            let kind = kinds.detect(&m.request, &m.target, &m.stack).unwrap();
+            (kind.id(), kind.words().button)
+        };
+        let before = classify(&ws);
+        assert_eq!(before, ("game", "Play the game"));
+        let stack = recorded_after_build(&ws.manifest.stack, &ws.app_dir()).unwrap();
+        assert_eq!(stack.name, "Bevy");
+        ws.manifest.stack = stack.name.clone();
+        ws.save().unwrap();
+        let reopened = Workspace::open(&ws.root).unwrap();
+        let after = classify(&reopened);
+        let with_game_word = kinds.detect("Make a falling blocks game", &reopened.manifest.target, "Bevy").unwrap();
+        assert_eq!(with_game_word.id(), "game");
+        assert_eq!(after, before);
+    }
+
+    #[test]
     fn a_folder_says_what_it_is_built_with() {
         // Each case in a folder of its own.
         let found = |files: &[(&str, &str)]| {
