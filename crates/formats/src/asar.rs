@@ -99,10 +99,14 @@ pub fn parse(data: &[u8], max_entries: usize) -> Result<AsarArchive, AsarError> 
     if json.first() != Some(&b'{') {
         return Err(AsarError::NotAsar("header is not a JSON object"));
     }
-    if max_json_nesting(json) > MAX_JSON_NESTING {
+    // The pickle's JSON is a byte string, not necessarily a UTF-8 document: Electron decodes it
+    // with `Buffer.toString("utf8")`, which replaces invalid bytes with U+FFFD. Decode the same
+    // way so archives written with non-UTF-8 filenames (e.g. surrogateescape names) still parse.
+    let json = String::from_utf8_lossy(json);
+    if max_json_nesting(json.as_bytes()) > MAX_JSON_NESTING {
         return Err(AsarError::BadJson("ASAR header JSON is too deeply nested".into()));
     }
-    let mut deserializer = serde_json::Deserializer::from_slice(json);
+    let mut deserializer = serde_json::Deserializer::from_str(&json);
     deserializer.disable_recursion_limit();
     let v: Value = serde::Deserialize::deserialize(&mut deserializer).map_err(|e| AsarError::BadJson(e.to_string()))?;
     let mut out = AsarArchive { json_bytes: json_len, data_offset: 8 + header_pickle as u64, ..Default::default() };

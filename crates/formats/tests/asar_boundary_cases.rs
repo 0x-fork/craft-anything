@@ -92,3 +92,18 @@ fn deeply_nested_archive_parses_instead_of_rejecting_json() {
     // 62 directory entries plus the leaf file.
     assert_eq!(archive.entries.len(), 63);
 }
+
+#[test]
+fn invalid_utf8_header_bytes_decode_lossily_like_electron() {
+    // Invalid UTF-8 byte (0xFF) inside the filename becomes U+FFFD, matching
+    // Electron's Buffer.toString("utf8").
+    let json: &[u8] = b"{\"files\":{\"a\xffb.txt\":{\"size\":5,\"offset\":\"0\"}}}";
+    let mut bytes = archive_with_json(json);
+    bytes.extend_from_slice(b"hello");
+    let archive = asar::parse(&bytes, 10).unwrap();
+    let name = "a\u{fffd}b.txt";
+    let entry = archive.get(name).unwrap();
+    assert_eq!(entry.kind, AsarKind::File);
+    assert_eq!(asar::file_bytes(&bytes, &archive, entry), Some(b"hello".as_slice()));
+    assert_eq!(archive.entries.len(), 1);
+}
