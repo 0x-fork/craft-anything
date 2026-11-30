@@ -150,6 +150,27 @@ pub fn used_in(app: &std::path::Path) -> Option<&'static Stack> {
     catalogue().iter().find(|s| s.uses.iter().any(|d| deps.contains(d)))
 }
 
+/// The stack to record once a build shows what it uses. The Rust game default names only an
+/// engine (`--build-with rust`), so a build that wrote another Rust library (eframe, Bevy) is
+/// recorded under that library. Other game engines keep their stack (their editor is found for
+/// it), and a stack whose non-Node language's files are still in `app` keeps its name (a
+/// Cargo.toml left before a move, #1837). Everything else is read from package.json, as before.
+/// Rust dependencies are read only for the Rust game default: a named stack's Cargo.toml may be
+/// left from before a move to another language, so it never replaces that stack.
+pub fn recorded_after_build(recorded: &str, app: &std::path::Path) -> Option<&'static Stack> {
+    use craft_anything_engines::game::Builder;
+    let game = Builder::from_stack(recorded);
+    if game == Some(Builder::Rust) {
+        let deps = craft_anything_engine::outputs::cargo_dependencies(app);
+        let rust = |s: &&Stack| s.toolchains.iter().any(|t| t.as_str() == "Rust");
+        return catalogue().iter().find(|s| rust(s) && s.uses.iter().any(|d| deps.contains(d)) && s.needs.iter().all(|d| deps.contains(d)));
+    }
+    if game.is_some() || holds_its_language(recorded, app) {
+        return None;
+    }
+    used_in(app)
+}
+
 /// The toolchains `stack` can be written with whose files are in `app` (a manifest, or a launch
 /// file such as `main.py` for a script with none), in the table's order.
 fn own_toolchains(stack: &str, app: &std::path::Path) -> Vec<&'static Toolchain> {
@@ -383,6 +404,33 @@ mod tests {
         std::fs::write(d.path().join("package.json"), r#"{"dependencies": {"astro": "5"}}"#).unwrap();
         assert!(used_in(d.path()).is_none(), "a stack the table doesn't know stays the builder's choice");
         assert_eq!(libraries_for("use shadcn", BUILDERS_CHOICE).len(), 1, "a library works with the builder's choice too");
+    }
+
+    /// #1398: the Rust game default names only an engine (`--build-with rust`), so a build that
+    /// wrote eframe instead is recorded as eframe. A macroquad game with an egui overlay stays
+    /// macroquad, and another engine with an editor keeps its stack.
+    #[test]
+    fn a_rust_game_default_is_recorded_under_the_library_it_used() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path();
+        let recorded = |stack: &str| recorded_after_build(stack, app).map(|s| s.name.as_str());
+        assert_eq!(recorded("Rust + macroquad"), None, "nothing built yet: the recorded stack stays");
+        std::fs::write(app.join("Cargo.toml"), "[dependencies]\neframe = \"0.37\"\negui_extras = \"0.37\"\n").unwrap();
+        assert_eq!(recorded("Rust + macroquad"), Some("Rust + egui (eframe)"), "the build wrote eframe");
+        assert_eq!(recorded("Unity"), None, "an engine with an editor keeps its stack");
+        assert_eq!(recorded("Unreal Engine"), None);
+        assert_eq!(recorded("Godot"), None);
+        assert_eq!(recorded("Rust (console)"), None, "a stack the request named keeps its name");
+        std::fs::write(app.join("Cargo.toml"), "[dependencies]\nmacroquad = \"0.4\"\negui = \"0.37\"\n").unwrap();
+        assert_eq!(recorded("Rust + macroquad"), Some("Rust + macroquad"), "a game with an egui overlay stays one");
+        std::fs::write(app.join("Cargo.toml"), "[dependencies]\nbevy = \"0.15\"\n").unwrap();
+        assert_eq!(recorded("Rust + macroquad"), Some("Bevy"), "another Rust library is recorded");
+        std::fs::write(app.join("Cargo.toml"), "[dependencies]\nphaser = \"0.1\"\n").unwrap();
+        assert_eq!(recorded("Rust + macroquad"), None, "a Rust crate named phaser isn't a Phaser build");
+        std::fs::write(app.join("Cargo.toml"), "not [ toml").unwrap();
+        assert_eq!(recorded("Rust + macroquad"), None, "a broken Cargo.toml is no stack, not a crash");
+        std::fs::remove_file(app.join("Cargo.toml")).unwrap();
+        assert_eq!(recorded("Rust + macroquad"), None, "no Cargo.toml: nothing to change");
     }
 
     /// #1837: a Rust project rewritten in Python still holds its Cargo.toml until it's moved out.
