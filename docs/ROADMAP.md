@@ -3118,8 +3118,13 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-zip64-prefix-recovery-20261111
 - [x] Preserve fractional seconds when projecting binary plist dates and keyed-archive NSDate values, including dates before the reference epoch and rounding across a day boundary.
       — claimed: Afloat16, branch bugfix/r3.12-plist-fractional-dates-20261111
+- [x] Round a binary plist date's microseconds to the even one on an exact tie, as `datetime.timedelta` and
+      python3 `plistlib` do, so 2.5e-6 seconds reads `2001-01-01T00:00:00.000002Z` instead of `…000003Z`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-round-binary-plist-date-microseconds-half-to
 - [x] Mark Python code inventories as cut short whenever a name or constant is shortened, and count truncation markers in the retained-text budget.
       — claimed: Afloat16, branch bugfix/r3.12-pyc-truncated-text-evidence-20261110
+- [x] Read the marshal integer `-2**63` (`i64::MIN`) as `Value::Int(-9223372036854775808)` instead of dropping it as `Value::Other`, by accumulating its magnitude as `u128` and checking it fits `i64` (for example the marshal encoding `l\xfb\xff\xff\xff\x00\x00\x00\x00\x08\x00`).
+      — claimed: Chr0mium24, branch bugfix/r3.12-the-integer-2-63-i64-min-is-dropped-as-value
 - [x] Keep worker, service-worker and utility-process entry modules in their own execution role instead of inheriting the parent role through spawn edges.
       — claimed: Afloat16, branch bugfix/r3.12-worker-role-boundaries
 - [x] Point `js_ledger` `storage`, methodless `endpoint`, and listed `.node` expectations at their actual `AppGraph` `source_node` IDs, deduplicate candidate expectations by `expectation_id`, and aggregate all `Binding` records from the same owner without dropping later cases or hiding a failing verifier.
@@ -3131,8 +3136,14 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-node-sea-module-format-20261110
 - [x] Decode Swift concrete protocol conformances (`HC`) used as hidden generic arguments in types such as Coherence.CRRegister (the H operator), so symbols like PaperKit.Image.$bounds.getter decode.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-op-H
+- [x] Decode Swift generic specializations with the serialized kind `q`, so symbols such as `$sSmsE11removeFirstyySiFSS_Tgq5` read as `generic specialization <serialized, Swift.String> of (extension in Swift):Swift.RangeReplaceableCollection.removeFirst(Swift.Int) -> ()`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-specialization-expected-a-generi
 - [x] Decode Swift protocol metatypes (`pm`) as `P.Protocol` instead of `P.Type`; a metatype of an existential from `p` is a protocol metatype.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-metatype-protocol
+- [x] Decode Swift generic types whose generic signature follows the base type by attaching the trailing signature (`u`), so init symbols like `$sSBsEyxqd__cSBRd__lufC` render `(extension in Swift):Swift.BinaryFloatingPoint.init<A where A1: Swift.BinaryFloatingPoint>(A1) -> A`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-extension-in-expected-a-type
+- [x] Decode generic requirements on Swift protocol conformances (`TW`, and the conformance references used by descriptors), so symbols like `RangeReplaceableCollection.init() -> A in conformance < where A: Swift.RangeReplaceableCollection> Swift.Slice<A> : Swift.RangeReplaceableCollection in Swift` decode instead of failing with "expected a context".
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-protocol-witness-for-expected-a-context
 - [x] Deduplicate modules before queueing role propagation, so repeated imports do not exhaust the application graph's traversal limit before reachable modules receive their roles.
       — claimed: Afloat16, branch bugfix/r3.12-module-role-queue
 - [x] Resolve webpack module-loader calls by the wrapper parameter's binding, so nested parameters and local variables with the same name do not create dependency edges.
@@ -3160,6 +3171,8 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-js-eval-param-renaming-1115
 - [x] Decode Swift same-type generic requirements as `A == B` / `A.X == B` instead of rejecting them as unsupported requirement kinds.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-same-type-req
+- [x] Read nested-depth generic parameters (`d`) in Swift associated-type references (`Qy`), so symbols such as the `_poiy` infix generic specialization over a RangeReplaceableCollection decode instead of failing with "expected an index".
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-specialization-expected-an-index
 - [x] Read a Swift conformance requirement whose protocol is spelled out as a module and a name instead of a protocol kind letter, so `$sSJ5write2toyxz_ts16TextOutputStreamRzlF` reads `Swift.Character.write<A where A: Swift.TextOutputStream>(to: inout A) -> ()`; a plain generic signature now lists the one parameter it declares (`<A where A1: Swift.Error>`), and a local variable's accessor reads `getter of x #1 : Swift.Bool in …`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-function-signature-specialization-expect
 - [x] Preserve void zero expressions when a with statement can dynamically resolve undefined.
@@ -3184,6 +3197,8 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-js-cts-commonjs
 - [x] Swift extensions with a generic signature print their constraints on the extended type: `…rlE` as `Type< where A: P>` (`r` was rejected as unsupported) and `…lE` as `Type<A where A: P>` (the constraints were dropped).
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-constrained-ext
+- [x] Swift function signature specializations decode. A symbol ending `Tf` reads as `function signature specialization <Arg[1] = Dead> of …` around the function before it, one entry per argument and one for the return, so `$sSS8_copyingyS2SFZTf4nd_n` reads `function signature specialization <Arg[1] = Dead> of static Swift.String._copying(Swift.String) -> Swift.String` instead of reporting an unsupported thunk. The function such a symbol names now prints as `swift-demangle` prints it: a local variable's accessor before its name (`getter of x #1 : Swift.Int`) and one declared parameter for a generic signature that spells out no parameter count (`merge<A where A1: Swift.Sequence, …>`).
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-function-signature-specialization-unsupp
 - [x] Reject physical line breaks in regular GraphQL strings, including after a backslash.
       — claimed: Plastic-time, branch bugfix/r3.12-graphql-string-line-breaks
 - [x] Keep escaped triple quotes inside GraphQL block strings when reading operations.
@@ -3370,12 +3385,18 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-der-verification-fields
 - [x] Reject certificates whose signed signature-algorithm OID conflicts with the outer algorithm before reporting a verified signature.
       — claimed: Afloat16, branch bugfix/r3.12-certificate-signature-oids-20261110
+- [x] Print certificate serial numbers as signed integers, dropping a leading `00` sign octet and keeping the `-` of a negative value (`00 80` reads `80`, `ee` reads `-12`).
+      — claimed: Chr0mium24, branch bugfix/r3.12-certificate-serial-is-printed-as-raw-integer
 - [x] Decode complete BMPString and UniversalString values, legacy TeletexString as Latin-1 and the supported ASCII name strings; retain malformed or unknown values as hexadecimal DER instead of lossy text.
       — claimed: Afloat16, branch bugfix/r3.12-certificate-name-identity
 - [x] Distinguish literal punctuation and multi-valued attributes in the displayed X.509 issuer and subject.
       — claimed: Afloat16, branch bugfix/r3.12-certificate-name-rendering
+- [x] Decode DER OBJECT IDENTIFIER arcs larger than u64 (e.g. 2.25.<UUID>) as decimal strings instead of reporting "invalid".
+      — claimed: Chr0mium24, branch bugfix/r3.12-oids-with-an-arc-above-u64-are-reported-as-in
 - [x] Match CMS signer certificates by issuer and serial number or subject key identifier; leave absent matches unknown instead of selecting an unrelated certificate and chain.
       — claimed: Afloat16, branch bugfix/r3.12-cms-signer-identities-20261110
+- [x] Resolve CMS signer certificates when the SignerInfo issuer Name is a case-insensitive, string-type-equivalent re-encoding (different ASN.1 string tag or letter case), such as a UTF8String CN re-encoded as PrintableString or a lower-cased common name, instead of requiring byte-identical DER.
+      — claimed: Chr0mium24, branch bugfix/r3.12-signer-certificate-lookup-compares-issuer-nam
 - [x] Read HTTP Host fields only from the header section.
       — claimed: Afloat16, branch bugfix/r3.12-http-host-boundary-20261105
 - [x] Select certificate issuers by successful signature verification among matching names, follow self-issued key rollover, and report interrupted chains as incomplete.
@@ -3589,6 +3610,10 @@ Owner: open · Status: in progress
       "lazy cache variable for type metadata for RealityKit.__RKEntityTriggerSpecification" where
       `swift-demangle` prints `type metadata singleton initialization cache for …`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-singleton-cache
+- [x] Swift metadata instantiation caches for nested generic types decode. A symbol such as
+      `$sSD4KeysVyxq__GSlsMcMK` reads "metadata instantiation cache for protocol conformance
+      descriptor for [A : B].Keys : Swift.Collection in Swift" instead of "expected a type".
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-metadata-instantiation-cache-expected-a-
 - [x] Swift one-time initialization symbols name the variable. `WZ` and `Wz` were invalid; they now
       read "one-time initialization function for" and "one-time initialization token for" followed
       by the variable's name, as `swift-demangle` prints them. For example
@@ -3869,6 +3894,8 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-squashfs-table-bounds
 - [x] Require each raw or decoded file block to cover exactly its logical range, including the partial final block, so short blocks cannot shift later contents and long blocks cannot be hidden by truncation.
       — claimed: Afloat16, branch bugfix/r3.12-squashfs-block-output-size-20261110
+- [x] Keep a SquashFS entry's declared file size even when its bytes are not recovered within the byte budget, so a 300 MiB file skipped by the 256 MiB `max_file_bytes` limit is still listed as 314572800 bytes.
+      — claimed: Chr0mium24, branch bugfix/r3.12-squashfs-entry-size-comes-from-recovered-byte
 - [x] The firmware scan gave a squashfs 2.x or 3.x region the block size read at offset 12, which
       is the uid table's start in those versions (`block_size` is there only in version 4): it
       reads the 32-bit `block_size` they keep at offset 51, in either byte order, and leaves it
@@ -3905,8 +3932,12 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-filesystem-page-visits-20261110
 - [x] Read JFFS2 node, inode and directory integers in the filesystem byte order, including images with erased leading space, and disclose mixed byte orders.
       — claimed: Afloat16, branch feature/r3.12-jffs2-big-endian-20261110
+- [x] Resynchronise the JFFS2 node scan past unrecognised bytes instead of stopping at the first non-magic, non-padding byte, so a damaged erase block no longer hides later blocks; report the damage and mark recovery incomplete.
+      — claimed: Chr0mium24, branch bugfix/r3.12-jffs2-node-scan-stops-at-the-first-unrecognis
 - [x] Read ROMFS names at the configured name-length limit.
       — claimed: Plastic-time, branch rrfz/bugfix-r3.12-romfs-name-20261110
+- [x] Report ROMFS hard-link entries (type 0) as the target file by resolving spec_info to the target header (bounded, cycle-checked), so every extra link keeps the file kind, size (for example 12 bytes) and data.
+      — claimed: Chr0mium24, branch bugfix/r3.12-romfs-hard-link-entries-type-0-are-reported-a
 - [x] Read regular ext4 inline files up to the 60-byte inode payload while preserving byte budgets; unsupported inline continuations and directory layouts remain explicitly unrecovered.
       — claimed: Afloat16, branch feature/r3.12-ext4-small-inline-files-20261110
 - [x] Read big-endian cramfs inode fields and block pointers so files and links recover like little-endian images.
@@ -3974,6 +4005,8 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-java-descriptor-boundary
 - [x] Report incomplete Java class attribute tables while keeping readable attributes.
       — claimed: Plastic-time, branch bugfix/r3.12-java-truncated-attributes
+- [x] Return exception type names (a method's declared `throws` list and each `Code` exception-table catch type) as dotted names (e.g. `java.io.IOException`), instead of internal slashed names.
+      — claimed: Chr0mium24, branch bugfix/r3.12-exception-type-names-are-returned-as-internal
 - [x] Validate complete JVM switch payloads before reserving pairs, and reject duplicate or descending lookup keys instead of emitting invalid control-flow facts.
       — claimed: Afloat16, branch bugfix/r3.12-java-switch-tables-20261110
 - [x] Stop JVM bytecode decoding on invalid primitive array type codes or zero-dimensional multidimensional allocations while retaining valid allocations.
@@ -4202,6 +4235,18 @@ Owner: open · Status: in progress
       `_$sSa5countSivgs5UInt8V_Tg5` (`generic specialization <Swift.UInt8> of Swift.Array.count.getter : Swift.Int`)
       decode. Other rendering (no `(extension in …)` prefix, unsupported manglings reported invalid) is unchanged.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-spec
+- [x] Decode Swift generic specializations that use the other kind letter: a symbol ending `TB<n>` reads
+      as `generic specialization <T> of …`, the same text `swift-demangle` prints for the `Tg<n>`
+      spelling of the same symbol, instead of `unsupported thunk or specialization`. For example
+      `_$s12_RegexParser13_ASTPrintablePAAE5_dumpSSyFAA3ASTV11AlternationV_TB5` reads
+      `generic specialization <_RegexParser.AST.Alternation> of (extension in _RegexParser):_RegexParser._ASTPrintable._dump() -> Swift.String`.
+      Other rendering (multi-argument specializations, the `q` serialized flag, `Tt<n>` thunk
+      spellings, no `(extension in …)` prefix) is unchanged.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-specialization-unsupported-thunk
+- [x] Decode Swift generic specializations with more than one type argument: a symbol such as
+      `_$sSDyq_SgxcisSS_ypTg5` reads `generic specialization <Swift.String, Any> of Swift.Dictionary.subscript.setter : (A) -> B?`
+      instead of `invalid`, with the operands swift-demangle prints, joined by commas.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-specialization-generic-specializ
 
 - [x] `fD` on a non-class Swift type now reads `deinit` instead of `__deallocating_deinit`: non-class contexts (structs, enums, protocols and their extensions) use `deinit`, while classes keep `__deallocating_deinit`. Example: `_$s13HomeDataModel8StreamedVfD` -> `HomeDataModel.Streamed.deinit`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-struct-deinit
