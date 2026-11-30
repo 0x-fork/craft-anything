@@ -79,3 +79,26 @@ fn empty_dot_backslash_and_nul_names_are_rejected() {
     assert!(archive.get("ok").is_some());
     assert_eq!(archive.rejected_names.len(), 4);
 }
+
+#[test]
+fn integral_float_size_spellings_are_accepted() {
+    for (spelling, expected) in
+        [(serde_json::json!(5.0), 5u64), (serde_json::json!(5e0), 5), (serde_json::json!(50e-1), 5), (serde_json::json!(1e1), 10), (serde_json::json!(-0), 0)]
+    {
+        let bytes = archive_from_value(json!({
+            "a.txt": { "size": spelling, "offset": "0" }
+        }));
+        let archive = asar::parse(&bytes, 10).unwrap();
+        assert_eq!(archive.get("a.txt").unwrap().size, expected, "{spelling}");
+    }
+}
+
+#[test]
+fn non_integral_size_spellings_are_rejected() {
+    for spelling in [serde_json::json!(5.5), serde_json::json!(1.5e0)] {
+        let bytes = archive_from_value(json!({
+            "a.txt": { "size": spelling, "offset": "0" }
+        }));
+        assert!(matches!(asar::parse(&bytes, 10), Err(AsarError::BadJson(_))), "{spelling}");
+    }
+}
