@@ -138,13 +138,17 @@ fn walk(files: &Value, prefix: &str, depth: usize, max: usize, remaining: &mut u
             return Err(AsarError::BadJson(format!("node at {path:?} is both a directory and a link")));
         }
         if let Some(children) = node.get("files") {
+            let unpacked = match node.get("unpacked") {
+                None => false,
+                Some(value) => value.as_bool().ok_or_else(|| AsarError::BadJson(format!("unpacked at {path:?} is not a boolean")))?,
+            };
             out.entries.push(AsarEntry {
                 path: path.clone(),
                 kind: AsarKind::Directory,
                 size: 0,
                 offset: None,
-                unpacked: false,
-                executable: false,
+                unpacked,
+                executable: node.get("executable").and_then(Value::as_bool).unwrap_or(false),
                 link: None,
                 integrity: None,
             });
@@ -291,6 +295,7 @@ mod tests {
             serde_json::json!({"size": 0, "offset": "-1"}),
             serde_json::json!({"size": 0, "offset": "18446744073709551616"}),
             serde_json::json!({"size": 0, "offset": "0", "unpacked": "false"}),
+            serde_json::json!({"files": {}, "unpacked": "false"}),
         ] {
             let data = archive_header(serde_json::json!({"files": {"bad": node}}));
             assert!(matches!(parse(&data, 10), Err(AsarError::BadJson(_))), "{node}");
@@ -314,6 +319,16 @@ mod tests {
         assert_eq!(file_bytes(&data, &archive, archive.get("numeric").unwrap()), Some(&b""[..]));
         assert!(archive.get("external").unwrap().unpacked);
         assert_eq!(file_bytes(&data, &archive, archive.get("external").unwrap()), None);
+    }
+
+    #[test]
+    fn directory_nodes_read_unpacked_flag() {
+        let data = archive_header(serde_json::json!({"files": {
+            "nat": {"unpacked": true, "files": {"native.node": {"size": 4, "offset": "0", "unpacked": true}}}
+        }}));
+        let archive = parse(&data, 10).unwrap();
+        assert!(archive.get("nat").unwrap().unpacked);
+        assert!(archive.get("nat/native.node").unwrap().unpacked);
     }
 
     #[test]
