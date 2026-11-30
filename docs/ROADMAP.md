@@ -564,10 +564,11 @@ Every round spends the person's money or quota. One that can't do anything shoul
       count, a stop and a failed turn are never taken for one. Why Claude Code returned the empty
       turn was not found: no stale stop, result or consumed note in our code explains it
       - claimed: ilijachrchev, branch bugfix/2431-empty-builder-turn
-- [x] An empty builder turn (#2431) writes a failure log with the run's output, so the next
-      report carries Claude Code's `result` line (`subtype`, `num_turns`, `result`), and the feed
-      names the log. Not when the process lingers past its result and is stopped: no output is
-      kept then
+- [x] An empty builder turn (#2431) writes a failure log with the stream line that ended it, so
+      the next report carries Claude Code's `result` line (`subtype`, `num_turns`, `result`), and
+      the feed names the log. Only that line of stdout is kept: an agent may echo the person's
+      message earlier in its stream. Not when the process lingers past its result and is
+      stopped: the run has no output then
 - [ ] Find why Claude Code 2.1.322 (`-p --resume`, Windows) answered #2431's turns with zero
       usage, from a failure log of an empty turn (ask the reporter for one)
 - [x] #2429: a builder step that runs unusually long (`find /`, an endless ffmpeg, 30-90 minutes

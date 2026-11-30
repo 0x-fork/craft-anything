@@ -79,7 +79,9 @@ fn builder_turn(ws: &mut Workspace, cli: &mut crate::cli_agents::CliConversation
 #[test]
 fn an_empty_builder_turn_is_sent_once_more_with_the_same_message() {
     let (_dir, mut ws) = project();
-    let mut cli = stand_in(&ws, &format!("if [ \"$n\" = 1 ]; then\n{}else\n{}fi", say(EMPTY), say(WORKED)));
+    // An agent may echo the message in its stream (Gemini CLI does); the log must not keep it.
+    let echo = r#"{"type":"echo","prompt":"Make the buttons blue"}"#;
+    let mut cli = stand_in(&ws, &format!("if [ \"$n\" = 1 ]; then\n{}{}else\n{}fi", say(echo), say(EMPTY), say(WORKED)));
     let (result, events) = builder_turn(&mut ws, &mut cli);
     assert_eq!(result.unwrap(), "Built it.");
     assert_eq!(attempts(&ws), 2);
@@ -91,7 +93,7 @@ fn an_empty_builder_turn_is_sent_once_more_with_the_same_message() {
     // turn that worked leaves no log.
     let logs: Vec<String> = std::fs::read_dir(ws.root.join("logs")).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
     assert_eq!(logs.len(), 1, "{logs:?}");
-    assert!(logs[0].contains(EMPTY), "{}", logs[0]);
+    assert!(logs[0].contains(EMPTY) && !logs[0].contains("buttons blue"), "{}", logs[0]);
 }
 
 /// Empty twice: exactly one retry, then the run's error says the message didn't reach the

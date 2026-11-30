@@ -831,6 +831,9 @@ pub struct StreamParser {
     pub did_work: bool,
     /// The stream (stdout or stderr) said something went wrong.
     pub said_error: bool,
+    /// The stream line that ended the turn ([`Self::saw_result`]), as printed: an empty turn's log
+    /// keeps it, and not the rest of the stream, which may echo the person's message (#2431).
+    pub result_line: Option<String>,
 }
 
 fn short_tool(name: &str) -> String {
@@ -881,6 +884,7 @@ impl StreamParser {
             usage_reported: false,
             did_work: false,
             said_error: false,
+            result_line: None,
         }
     }
 
@@ -1503,6 +1507,9 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 }
             }
             if p.saw_result {
+                if p.result_line.is_none() {
+                    p.result_line = Some(l.to_string());
+                }
                 let mut seen = result_seen2.lock().unwrap_or_else(PoisonError::into_inner);
                 if seen.is_none() {
                     *seen = Some(std::time::Instant::now());
@@ -1605,14 +1612,19 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 let _ = tx.send(AgentEvent::Status { text: format!("The details are in {}", path.display()) });
             }
         }
-        // #2431: why an agent answers a turn with nothing isn't known, so its output (Claude Code's
-        // `result` line: subtype, num_turns, result) is kept for the next report.
+        // #2431: why an agent answers a turn with nothing isn't known, so the line that ended it
+        // (Claude Code's `result`: subtype, num_turns, result) is kept for the next report.
         Ok(out) if did_nothing => {
-            if let Some(path) = shown
-                .save(&agent, Some(&out), Some("The turn ended at once: the agent's own count was 0 tokens in and 0 out, with no text, tool call or error."))
-                .0
-            {
-                let _ = tx.send(AgentEvent::Status { text: format!("The details are in {}", path.display()) });
+            let kept = craft_anything_platform::Output {
+                stdout: p.result_line.clone().unwrap_or_default().into_bytes(),
+                stdout_tail: Vec::new(),
+                stdout_truncated: false,
+                ..out
+            };
+            let why = "The turn ended at once: the agent's own count was 0 tokens in and 0 out, with no text, tool call or error.";
+            let (path, unsaved) = shown.save(&agent, Some(&kept), Some(why));
+            if let Some(text) = path.map(|path| format!("The details are in {}", path.display())).or(unsaved) {
+                let _ = tx.send(AgentEvent::Status { text });
             }
         }
         Ok(_) => {}
