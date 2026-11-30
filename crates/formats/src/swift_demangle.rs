@@ -1887,9 +1887,20 @@ impl<'a> D<'a> {
             b'N' => self.global("type metadata for"),
             b'Q' => match self.next()? {
                 b'z' => {
-                    let name = self.pop_name()?;
+                    let (qual, name) = if matches!(self.stack.last(), Some(N::Nominal { kind: 'P', .. })) {
+                        let q = self.pop()?;
+                        let n = self.pop_name()?;
+                        (Some(q), n)
+                    } else {
+                        let n = self.pop_name()?;
+                        (None, n)
+                    };
                     self.note_param(0);
-                    let n = N::Member { base: Box::new(N::Param(0, 0)), name };
+                    let full_name = match qual {
+                        Some(proto) => format!("{}.{}", path(&proto, 0), name),
+                        None => name,
+                    };
+                    let n = N::Member { base: Box::new(N::Param(0, 0)), name: full_name };
                     self.add_sub(&n)?;
                     self.push(n)
                 }
