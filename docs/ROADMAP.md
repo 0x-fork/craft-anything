@@ -3325,6 +3325,12 @@ Owner: open · Status: in progress
       integer text keeps integer formatting. The quoted text is coerced to an INTEGER or REAL
       before affinity, and TEXT's REAL value uses SQLite's REAL text form.
       — claimed: AlexJoaquimPereira, branch bugfix/r3.12-sqlite-signed-quoted
+- [x] Apply SQLite's numeric coercion to a bare signed blob default: `DEFAULT -X'41'` (the bytes
+      "A") fills an old row with 0 instead of NULL, `DEFAULT -X'32'` with -2, and
+      `DEFAULT -X'2d33'` with 3 because the bytes "-3" are negated. The blob's bytes are read as
+      text, their leading number (zero when none starts them) is negated, and the column's
+      affinity applied, so a REAL column reads 0.0 and a TEXT column '0'.
+      — claimed: Chr0mium24, branch bugfix/r3.12-apply-numeric-coercion-to-a-bare-signed-blob
 - [x] Keep the integer result of a signed quoted DEFAULT whose text is an integral float:
       `DEFAULT -'1e3'` on a BLOB or untyped column fills an old (pre-ALTER) row with INTEGER -1000
       instead of REAL -1000.0, TEXT keeps '-1000', and REAL keeps -1000.0; an integral float only
