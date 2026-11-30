@@ -4729,6 +4729,83 @@ fn only_the_claude_desktop_app_is_named_when_nothing_can_build() {
     assert!(h.query_by_label("The Claude desktop app is installed, but building needs Claude Code, its separate command-line tool. Install Claude Code, sign in to it once in a terminal, then look again.").is_none());
 }
 
+/// What the left-out line says, if it is on screen. It must be a polite live region wherever it is.
+fn left_out_text(h: &Harness<'_, CraftApp>) -> Option<String> {
+    use egui_kittest::kittest::NodeT;
+    h.query_by_label_contains("Some searches didn't finish, so something may be missing:").map(|line| {
+        let node = line.accesskit_node();
+        assert_eq!(node.live(), egui::accesskit::Live::Polite);
+        node.label().or_else(|| node.value()).unwrap_or_default()
+    })
+}
+
+/// A scan that left a part out says so where that part's results would be listed, so the list isn't
+/// taken for all there is. The builder dialog and the coding agents' tab name agent searches, the
+/// providers' tab names servers, and a missed agent search keeps the coding agents' tab in front.
+#[test]
+fn a_search_that_was_left_out_is_named_beside_the_list() {
+    use craft_anything_ai::Detected;
+    use craft_anything_ai::detect::{LeftOut, Part, Why};
+    use craft_anything_ui_egui::detect_tabs::DetectTab;
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.backends.clear();
+        a.detected = Some(Vec::new());
+        a
+    });
+    h.run_steps(3);
+    h.state_mut().state.make.request = "A notes app".into();
+    h.state_mut().start_make();
+    // The dialog looks on this computer when it opens; let that finish before standing in for it.
+    assert!(wait(&mut h, |a| !a.detecting));
+    let server = LeftOut { part: Part::LocalServer { label: "A".into(), base: "http://127.0.0.1:1/v1".into() }, why: Why::TimedOut };
+    let agent = LeftOut { part: Part::OpenCodeSearch, why: Why::TimedOut };
+    let names_the_agent_only = |text: Option<String>| text.is_some_and(|t| t.contains("OpenCode") && !t.contains("127.0.0.1"));
+    let names_the_server_only = |text: Option<String>| text.is_some_and(|t| t.contains("http://127.0.0.1:1/v1") && !t.contains("OpenCode"));
+    let show = |h: &mut Harness<'_, CraftApp>, tab: Option<DetectTab>, left_out: &[&LeftOut]| {
+        h.state_mut().state.detect_tab = tab;
+        h.state_mut().detect_left_out = left_out.iter().map(|l| (*l).clone()).collect();
+        h.run_steps(3);
+        left_out_text(h)
+    };
+
+    h.state_mut().detected = Some(Vec::new());
+    assert_eq!(show(&mut h, None, &[&server]), None, "a local server isn't a coding agent");
+    assert!(names_the_agent_only(show(&mut h, None, &[&server, &agent])));
+
+    // Settings → AI: each tab names its own searches.
+    h.state_mut().state.modal = None;
+    h.state_mut().state.settings_open = true;
+    h.state_mut().state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+    assert!(names_the_agent_only(show(&mut h, None, &[&server, &agent])));
+    assert!(names_the_server_only(show(&mut h, Some(DetectTab::Providers), &[&server, &agent])));
+    assert_eq!(show(&mut h, Some(DetectTab::Harnesses), &[&server]), None, "the coding agents' list is complete");
+
+    // With only a provider found, the providers' tab opens first, unless an agent may be missing.
+    let provider = Detected {
+        suggestion: BackendConfig {
+            name: "Fixture provider".into(),
+            kind: BackendKind::Openai,
+            model: "m".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        reason: "Fixture".into(),
+        needs_key: false,
+    };
+    h.state_mut().detected = Some(vec![provider]);
+    assert!(names_the_agent_only(show(&mut h, None, &[&agent])));
+    assert!(names_the_server_only(show(&mut h, None, &[&server])));
+
+    // The first-run screen follows the same rules.
+    h.state_mut().state.settings_open = false;
+    h.state_mut().settings.first_run_done = false;
+    h.state_mut().state.first_run = FirstRunStep::Brain;
+    assert!(names_the_agent_only(show(&mut h, None, &[&server, &agent])));
+    assert!(names_the_server_only(show(&mut h, Some(DetectTab::Providers), &[&server, &agent])));
+}
+
 /// The discovery tabs and Detect action stay separate and evenly spaced in Settings → AI.
 #[test]
 fn ai_discovery_controls_have_even_spacing() {
