@@ -748,6 +748,9 @@ been run live.
 - [x] Find LM Studio on another port (#73): the port in its settings file (when it is there) and
       the ports 1235-1239 are probed like the usual servers; OpenCode's own `baseURL`s were already
       read (#83)
+- [x] Find Lemonade on its usual port (#2462): `http://127.0.0.1:13305/api/v1` is probed with the
+      other usual servers
+      — claimed: bflatastic, branch bugfix/r5.4-lemonade-port
 - [ ] Check live that LM Studio on `--port 1235` is offered, and where its settings file is on
       Windows, macOS and Linux (`LM_STUDIO_SETTINGS` is from memory of its folders, not verified)
 - [x] "Look for AI" (`detect::probe_local`) saved the first chat model a local server lists; LM
