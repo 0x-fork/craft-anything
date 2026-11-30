@@ -1440,6 +1440,28 @@ fn column_default(rest: &str, affinity: Affinity) -> (CellValue, bool) {
     (CellValue::Null, true)
 }
 
+/// The bytes of a blob literal whose quoted text is `quoted` (`X'00ff'`), or `None` when the
+/// quotes are unmatched or the hex digits are not an even number of pairs.
+fn hex_blob_bytes(quoted: &str) -> Option<Vec<u8>> {
+    if !quoted.starts_with('\'') || !quoted.ends_with('\'') || quoted.len() < 2 {
+        return None;
+    }
+    let hex = quoted.get(1..quoted.len().checked_sub(1)?)?;
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let high = char::from(*pair.first()?).to_digit(16)?;
+            let low = char::from(*pair.get(1)?).to_digit(16)?;
+            Some((high * 16 + low) as u8)
+        })
+        .collect()
+}
+
 /// A literal DEFAULT as SQLite reads it into a column of this affinity: `NULL`, booleans, quoted
 /// or bare words, `X'…'`, numbers (with optional digit separators), hex integers and one
 /// parenthesized literal; anything else (an expression, a keyword) stays unknown. A TEXT column
@@ -1478,25 +1500,7 @@ fn literal_value(tokens: &[&str], affinity: Affinity, allow_words: bool) -> Opti
     if token.eq_ignore_ascii_case("X") {
         // `X'…'` is a blob; a bare `x` is just a word, so only a quoted next token starts one.
         if let Some(quoted) = tokens.get(1).filter(|quoted| quoted.starts_with('\'')) {
-            if !quoted.ends_with('\'') || quoted.len() < 2 {
-                return None;
-            }
-            let hex = quoted.get(1..quoted.len().checked_sub(1)?)?;
-            if !hex.len().is_multiple_of(2) {
-                return None;
-            }
-            let bytes: Option<Vec<u8>> = hex
-                .as_bytes()
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| {
-                    let high = char::from(*pair.first()?).to_digit(16)?;
-                    let low = char::from(*pair.get(1)?).to_digit(16)?;
-                    Some((high * 16 + low) as u8)
-                })
-                .collect();
-            let bytes = bytes?;
+            let bytes = hex_blob_bytes(quoted)?;
             return Some(blob_value(&bytes, bytes.len()));
         }
     }
@@ -1508,6 +1512,10 @@ fn literal_value(tokens: &[&str], affinity: Affinity, allow_words: bool) -> Opti
         // SQLite drops a unary plus before a literal, so `+X'41'` is still the blob.
         if token == "+" && value.eq_ignore_ascii_case("X") && tokens.get(2).is_some_and(|quoted| quoted.starts_with('\'')) {
             return literal_value(tokens.get(1..)?, affinity, false);
+        }
+        // Unary minus reads a blob as a number, so `-X'32'` is -2 and `-X'41'` is 0.
+        if token == "-" && value.eq_ignore_ascii_case("X") && tokens.get(2).is_some_and(|quoted| quoted.starts_with('\'')) {
+            return negated_blob_default(&hex_blob_bytes(tokens.get(2)?)?, affinity);
         }
         if let Some(text) = single_quoted(value) {
             if token == "+" {
@@ -1537,14 +1545,11 @@ fn literal_value(tokens: &[&str], affinity: Affinity, allow_words: bool) -> Opti
             })
         }
         // An integer literal that fits in 64 bits is written plainly (`007` reads '7', and
-        // `-9223372036854775808` keeps its sign); any other number is written in SQLite's REAL
-        // text form, since the schema's text is not the REAL it reads.
+        // `-9223372036854775808` keeps its sign); any other number keeps its source spelling
+        // when it fills a pre-ALTER row of a TEXT column.
         Affinity::Text => Some(match clean.parse::<i64>() {
             Ok(n) if integer => integer_default(n, affinity),
-            _ => {
-                let real = clean.parse::<f64>().ok()?;
-                text_value(real_text(real).as_bytes())
-            }
+            _ => text_value(clean.strip_prefix('+').unwrap_or(&clean).as_bytes()),
         }),
         Affinity::Numeric | Affinity::Real => numeric_value(&clean).and_then(finite),
         Affinity::Blob => match clean.parse::<i64>() {
@@ -1614,8 +1619,9 @@ fn signed_quoted_default(text: &str, affinity: Affinity) -> Option<CellValue> {
             None => text_value(real_text(neg).as_bytes()),
         }),
         Affinity::Numeric | Affinity::Real => {
-            let negated = if let Some(rest) = text.strip_prefix('-') { rest.to_string() } else { format!("-{}", text.strip_prefix('+').unwrap_or(text)) };
-            numeric_value(&negated).and_then(finite)
+            // Negate the REAL SQLite read (`neg`), not the text: folding the negated spelling
+            // back through the integer parse would wrap a magnitude of 2**63 onto i64::MIN.
+            finite(real_value(neg))
         }
         Affinity::Blob => match integral {
             Some(n) => Some(CellValue::Int(n.checked_neg()?)),
@@ -1731,6 +1737,70 @@ fn number_kind(text: &str) -> Option<bool> {
     (numeric && text.parse::<f64>().is_ok()).then(|| !text.contains(['.', 'e', 'E']))
 }
 
+/// A `-X'…'` default: SQLite reads the blob's bytes as text, takes the number at their start
+/// (zero when none starts them), negates it, and reads it with the column's affinity.
+fn negated_blob_default(bytes: &[u8], affinity: Affinity) -> Option<CellValue> {
+    let text = String::from_utf8_lossy(bytes);
+    let prefix = numeric_prefix(&text);
+    let number = if prefix.is_empty() { CellValue::Int(0) } else { numeric_value(prefix)? };
+    let negated = match number {
+        CellValue::Int(n) => n.checked_neg().map_or_else(|| CellValue::Real(-(n as f64)), CellValue::Int),
+        CellValue::Real(real) => CellValue::Real(-real),
+        _ => return None,
+    };
+    match (affinity, negated) {
+        (Affinity::Text, CellValue::Int(n)) => Some(text_value(n.to_string().as_bytes())),
+        (Affinity::Text, CellValue::Real(real)) => Some(text_value(real_text(real).as_bytes())),
+        (Affinity::Real, CellValue::Int(n)) => Some(CellValue::Real(n as f64)),
+        (_, value) => finite(value),
+    }
+}
+
+/// The longest number at the start of `text` as SQLite reads text into a number: leading ASCII
+/// whitespace, an optional sign, digits with one decimal point, and an exponent whose digits
+/// follow. A byte that cannot continue the number ends it, and no digit at all gives an empty
+/// slice, which SQLite reads as zero.
+fn numeric_prefix(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while bytes.get(i).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')) {
+        i = i.saturating_add(1);
+    }
+    let start = i;
+    if bytes.get(i).is_some_and(|b| matches!(b, b'+' | b'-')) {
+        i = i.saturating_add(1);
+    }
+    let mut digits = 0usize;
+    while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+        i = i.saturating_add(1);
+        digits = digits.saturating_add(1);
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i = i.saturating_add(1);
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i = i.saturating_add(1);
+            digits = digits.saturating_add(1);
+        }
+    }
+    if digits == 0 {
+        return "";
+    }
+    if bytes.get(i).is_some_and(|b| matches!(b, b'e' | b'E')) {
+        let mut end = i.saturating_add(1);
+        if bytes.get(end).is_some_and(|b| matches!(b, b'+' | b'-')) {
+            end = end.saturating_add(1);
+        }
+        let exponent = end;
+        while bytes.get(end).is_some_and(|b| b.is_ascii_digit()) {
+            end = end.saturating_add(1);
+        }
+        if end > exponent {
+            i = end;
+        }
+    }
+    text.get(start..i).unwrap_or("")
+}
+
 /// What a NUMERIC or REAL column makes of text that is a number, spaces around it allowed: an
 /// INTEGER when its value is whole and fits in 64 bits, else a REAL. `None` when the text isn't
 /// a number, so it stays text.
@@ -1741,8 +1811,14 @@ fn numeric_value(text: &str) -> Option<CellValue> {
         return Some(CellValue::Int(n));
     }
     let real = number.parse::<f64>().ok()?;
+    Some(real_value(real))
+}
+
+/// What a NUMERIC or REAL column makes of a REAL: an INTEGER when its value is whole and fits in
+/// 64 bits, else a REAL.
+fn real_value(real: f64) -> CellValue {
     // SQLite keeps a whole REAL as an integer only strictly inside the 64-bit range.
-    Some(if real.fract() == 0.0 && real > i64::MIN as f64 && real < i64::MAX as f64 { CellValue::Int(real as i64) } else { CellValue::Real(real) })
+    if real.fract() == 0.0 && real > i64::MIN as f64 && real < i64::MAX as f64 { CellValue::Int(real as i64) } else { CellValue::Real(real) }
 }
 
 /// SQLite reads a number too large for a REAL as infinity, which isn't shown; such a default
@@ -2218,6 +2294,29 @@ mod tests {
         }
         assert_eq!(blob_value(&[0, 255], 2), CellValue::Blob { len: 2, sha256_prefix: "06eb7d6a69ee19e5".into() });
         assert_eq!(literal_default(&sql_tokens("x''"), Affinity::Blob), Some(blob_value(&[], 0)));
+    }
+
+    #[test]
+    fn added_columns_negated_blob_defaults_coerce_like_sqlite() {
+        for (declaration, value) in [
+            ("x INT DEFAULT -X'41'", CellValue::Int(0)),
+            ("x NUMERIC DEFAULT -X'3227'", CellValue::Int(-2)),
+            ("x REAL DEFAULT -X'32'", CellValue::Real(-2.0)),
+            ("x TEXT DEFAULT -X'41'", text_value(b"0")),
+            ("x TEXT DEFAULT -X'302e3130'", text_value(b"-0.1")),
+            ("x BLOB DEFAULT -X'316533'", CellValue::Int(-1000)),
+            ("x DEFAULT -X''", CellValue::Int(0)),
+            ("x INT DEFAULT -X'2e35'", CellValue::Real(-0.5)),
+            ("x INT DEFAULT -X'2d33'", CellValue::Int(3)),
+            ("x INT DEFAULT -X'314535'", CellValue::Int(-100000)),
+            ("x INT DEFAULT -X'2b33'", CellValue::Int(-3)),
+            ("x INT DEFAULT -X'202031'", CellValue::Int(-1)),
+            ("x INT DEFAULT -X'313233616263'", CellValue::Int(-123)),
+            ("x INT DEFAULT -x'3227'", CellValue::Int(-2)),
+            ("x INT DEFAULT -X'FF'", CellValue::Int(0)),
+        ] {
+            short_record_case(declaration, vec![value], false);
+        }
     }
 
     #[test]
@@ -2819,20 +2918,20 @@ mod tests {
             ("x VARCHAR(10) DEFAULT -5.0", text("-5.0")),
             ("x TEXT DEFAULT 007", text("7")),
             ("x TEXT DEFAULT - 007", text("-7")),
-            ("x CLOB DEFAULT +1e3", text("1000.0")),
-            ("x TEXT DEFAULT 5.", text("5.0")),
-            ("x TEXT DEFAULT 0.10", text("0.1")),
-            ("x TEXT DEFAULT 1.50", text("1.5")),
-            ("x TEXT DEFAULT 0001.5", text("1.5")),
-            ("x TEXT DEFAULT 1e-7", text("1.0e-07")),
-            ("x TEXT DEFAULT 1e16", text("1.0e+16")),
-            ("x TEXT DEFAULT -0.0", text("0.0")),
-            ("x TEXT DEFAULT 99999999999999999999", text("1.0e+20")),
+            ("x CLOB DEFAULT +1e3", text("1e3")),
+            ("x TEXT DEFAULT 5.", text("5.")),
+            ("x TEXT DEFAULT 0.10", text("0.10")),
+            ("x TEXT DEFAULT 1.50", text("1.50")),
+            ("x TEXT DEFAULT 0001.5", text("0001.5")),
+            ("x TEXT DEFAULT 1e-7", text("1e-7")),
+            ("x TEXT DEFAULT 1e16", text("1e16")),
+            ("x TEXT DEFAULT -0.0", text("-0.0")),
+            ("x TEXT DEFAULT 99999999999999999999", text("99999999999999999999")),
             ("x TEXT DEFAULT -9223372036854775808", text("-9223372036854775808")),
-            ("x TEXT DEFAULT 9223372036854775808", text("9.22337203685478e+18")),
-            ("x TEXT DEFAULT -9223372036854775809", text("-9.22337203685478e+18")),
-            ("x TEXT DEFAULT 1e400", text("Inf")),
-            ("x TEXT DEFAULT -1e400", text("-Inf")),
+            ("x TEXT DEFAULT 9223372036854775808", text("9223372036854775808")),
+            ("x TEXT DEFAULT -9223372036854775809", text("-9223372036854775809")),
+            ("x TEXT DEFAULT 1e400", text("1e400")),
+            ("x TEXT DEFAULT -1e400", text("-1e400")),
             ("x TEXT DEFAULT TRUE", text("1")),
             // INTEGER and NUMERIC: text that is a number becomes one; a whole REAL an INTEGER.
             ("x INTEGER DEFAULT '7'", CellValue::Int(7)),
@@ -2864,6 +2963,32 @@ mod tests {
         }
         // SQLite reads a number too large for a REAL as infinity; that stays unsupported.
         short_record_case("x INTEGER DEFAULT '1e400'", vec![CellValue::Null], true);
+    }
+
+    /// A row written before `ALTER TABLE … ADD COLUMN b TEXT DEFAULT …` is filled from the
+    /// stored default expression, and SQLite keeps a non-integer numeric literal's own spelling
+    /// there (`1e3`, not its REAL text `1000.0`); a literal too large for an i64 is kept the same
+    /// way, while an integer that fits still reads plainly.
+    #[test]
+    fn added_text_default_keeps_a_numeric_literal_spelling_before_the_alter() {
+        use craft_anything_testkit::sqlite::{Val, table_db};
+        for (literal, spelling) in [
+            ("1e3", "1e3"),
+            (".5", ".5"),
+            ("5.", "5."),
+            ("0.10", "0.10"),
+            ("-0.0", "-0.0"),
+            ("1e-5", "1e-5"),
+            ("0.5e1", "0.5e1"),
+            ("1e400", "1e400"),
+            ("9223372036854775808", "9223372036854775808"),
+            ("007", "7"),
+        ] {
+            let bytes = table_db(&format!("CREATE TABLE t(a TEXT, b TEXT DEFAULT {literal})"), &[(1, vec![Val::Text("old".into())])]);
+            let page = SqliteDb::parse(&bytes).expect("fixture parses").read_rows(2, 0, 10);
+            assert_eq!(page.rows[0].values, vec![text("old"), text(spelling)], "DEFAULT {literal}");
+            assert!(page.notes.is_empty(), "DEFAULT {literal}: {:?}", page.notes);
+        }
     }
 
     /// Bare and double-quoted words, signed strings and digit separators take the column's
@@ -2966,9 +3091,9 @@ mod tests {
             ("x TEXT DEFAULT 0x10", text("16")),
             ("x TEXT DEFAULT -0xFFFFFFFFFFFFFFFF", text("1")),
             ("x TEXT DEFAULT (5.0)", text("5.0")),
-            ("x TEXT DEFAULT (1e3)", text("1000.0")),
-            ("x TEXT DEFAULT (5.)", text("5.0")),
-            ("x TEXT DEFAULT (1e400)", text("Inf")),
+            ("x TEXT DEFAULT (1e3)", text("1e3")),
+            ("x TEXT DEFAULT (5.)", text("5.")),
+            ("x TEXT DEFAULT (1e400)", text("1e400")),
             ("x TEXT DEFAULT (- 007)", text("-7")),
             ("x TEXT DEFAULT (TRUE)", text("1")),
             ("x INTEGER DEFAULT ('7')", CellValue::Int(7)),
