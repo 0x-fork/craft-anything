@@ -140,7 +140,10 @@ impl Serialize for CellValue {
         match self {
             CellValue::Null => s.serialize_none(),
             CellValue::Int(v) => s.serialize_i64(*v),
-            CellValue::Real(v) => s.serialize_f64(*v),
+            CellValue::Real(v) if v.is_finite() => s.serialize_f64(*v),
+            // JSON has no infinity or NaN literal, and serde_json writes one as `null`, which a
+            // reader can't tell from a SQL NULL. Use SQLite's own text form instead.
+            CellValue::Real(v) => s.serialize_str(nonfinite_real_text(*v)),
             CellValue::Text { text, truncated } => {
                 if *truncated {
                     let mut m = s.serialize_map(Some(2))?;
@@ -1621,11 +1624,23 @@ fn signed_quoted_default(text: &str, affinity: Affinity) -> Option<CellValue> {
     }
 }
 
+/// A non-finite REAL in SQLite's own text form: `Inf`, `-Inf` or `NaN`. JSON cannot carry
+/// these as numbers (serde_json would write `null`), so they are serialized as this text.
+fn nonfinite_real_text(n: f64) -> &'static str {
+    if n.is_nan() {
+        "NaN"
+    } else if n.is_sign_negative() {
+        "-Inf"
+    } else {
+        "Inf"
+    }
+}
+
 /// A REAL as SQLite writes it into a TEXT column (`%!.15g`): 15 significant digits, a decimal
 /// point always present, scientific notation outside 1e-4..1e15, and `Inf`/`-Inf` for infinity.
 fn real_text(n: f64) -> String {
-    if n.is_infinite() {
-        return if n.is_sign_negative() { "-Inf".to_string() } else { "Inf".to_string() };
+    if !n.is_finite() {
+        return nonfinite_real_text(n).to_string();
     }
     let scientific = format!("{n:.14e}");
     let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
@@ -2749,6 +2764,32 @@ mod tests {
                 text("x"),
             ]
         );
+    }
+
+    /// JSON has no infinity or NaN literal, so serde_json would write a non-finite REAL as
+    /// `null`, the same JSON a SQL NULL gets. A non-finite REAL keeps SQLite's own text form
+    /// instead, while finite REALs stay JSON numbers. SQLite turns NaN into NULL when it stores
+    /// a value, but a hostile record can still hold those eight bytes, so decode that too.
+    #[test]
+    fn nonfinite_real_cells_serialize_as_text_not_null() {
+        use craft_anything_testkit::sqlite::{Val, table_db};
+        let bytes = table_db(
+            "CREATE TABLE t(a REAL)",
+            &[
+                (1, vec![Val::Real(f64::INFINITY)]),
+                (2, vec![Val::Real(f64::NEG_INFINITY)]),
+                (3, vec![Val::Real(f64::NAN)]),
+                (4, vec![Val::Null]),
+                (5, vec![Val::Real(1.5)]),
+            ],
+        );
+        let page = SqliteDb::parse(&bytes).expect("fixture parses").read_rows(2, 0, 10);
+        let values: Vec<serde_json::Value> = page.rows.iter().map(|row| serde_json::to_value(&row.values[0]).expect("serializes")).collect();
+        assert_eq!(
+            values,
+            vec![serde_json::json!("Inf"), serde_json::json!("-Inf"), serde_json::json!("NaN"), serde_json::Value::Null, serde_json::json!(1.5)]
+        );
+        assert_ne!(values[0], values[3], "an infinity is not a SQL NULL");
     }
 
     /// The same holds for a WITHOUT ROWID key and for the default of a REAL column added later.
