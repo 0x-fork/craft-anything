@@ -616,6 +616,30 @@ fn cfg_value(key: &str, value: &str) -> Option<bool> {
             "newlib" => cfg!(target_env = "newlib"),
             _ => return None,
         }),
+        "target_abi" => Some(match value {
+            // Most desktop and server targets have no ABI suffix; embedded and Apple targets
+            // name theirs here, and Cargo selects target tables by this key too.
+            "" => cfg!(target_abi = ""),
+            "abi64" => cfg!(target_abi = "abi64"),
+            "abiv2" => cfg!(target_abi = "abiv2"),
+            "abiv2hf" => cfg!(target_abi = "abiv2hf"),
+            "eabi" => cfg!(target_abi = "eabi"),
+            "eabihf" => cfg!(target_abi = "eabihf"),
+            "elfv1" => cfg!(target_abi = "elfv1"),
+            "elfv2" => cfg!(target_abi = "elfv2"),
+            "fortanix" => cfg!(target_abi = "fortanix"),
+            "ilp32" => cfg!(target_abi = "ilp32"),
+            "ilp32e" => cfg!(target_abi = "ilp32e"),
+            "llvm" => cfg!(target_abi = "llvm"),
+            "macabi" => cfg!(target_abi = "macabi"),
+            "pauthtest" => cfg!(target_abi = "pauthtest"),
+            "sim" => cfg!(target_abi = "sim"),
+            "softfloat" => cfg!(target_abi = "softfloat"),
+            "spe" => cfg!(target_abi = "spe"),
+            "uwp" => cfg!(target_abi = "uwp"),
+            "x32" => cfg!(target_abi = "x32"),
+            _ => return None,
+        }),
         "target_vendor" => Some(match value {
             "apple" => cfg!(target_vendor = "apple"),
             "pc" => cfg!(target_vendor = "pc"),
@@ -766,6 +790,21 @@ eframe = "0.37"
         assert_eq!(cargo_dependencies(d.path()), [expected]);
     }
 
+    /// Cargo selects a target table by the build's ABI as well as by `target_env`; most targets
+    /// report an empty ABI, while embedded targets report `eabi`/`eabihf` and Mac Catalyst
+    /// `macabi`. The empty value is a known ABI, not an unreadable predicate.
+    #[test]
+    fn cargo_dependencies_follow_target_abi_predicates() {
+        let d = app(r#"
+[target.'cfg(target_abi = "")'.dependencies]
+bevy = "0.15"
+[target.'cfg(not(target_abi = ""))'.dependencies]
+eframe = "0.37"
+"#);
+        let expected = if cfg!(target_abi = "") { "bevy" } else { "eframe" };
+        assert_eq!(cargo_dependencies(d.path()), [expected]);
+    }
+
     #[test]
     fn cfg_target_tables_follow_rusts_predicates() {
         assert_eq!(cargo_target_matches("cfg(windows)"), cfg!(windows));
@@ -774,6 +813,10 @@ eframe = "0.37"
         assert_eq!(cargo_target_matches("cfg(not(windows))"), !cfg!(windows));
         assert_eq!(cargo_target_matches("cfg(not (windows))"), !cfg!(windows), "a space before the parenthesis");
         assert_eq!(cargo_target_matches("cfg(all(windows, target_env = \"msvc\"))"), cfg!(all(windows, target_env = "msvc")));
+        assert_eq!(cargo_target_matches("cfg(target_abi = \"\")"), cfg!(target_abi = ""));
+        assert_eq!(cargo_target_matches("cfg(not(target_abi = \"\"))"), !cfg!(target_abi = ""));
+        assert_eq!(cargo_target_matches("cfg(target_abi = \"eabihf\")"), cfg!(target_abi = "eabihf"));
+        assert!(!cargo_target_matches("cfg(target_abi = \"future-abi\")"), "an ABI this code can't read stays out");
         assert!(!cargo_target_matches("cfg(target_os = \"none\")"));
         assert!(!cargo_target_matches("cfg(feature = \"x\")"));
         assert!(!cargo_target_matches("cfg(target_feature = \"sse2\")"));
