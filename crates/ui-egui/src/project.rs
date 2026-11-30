@@ -954,8 +954,11 @@ fn plan_divider(ui: &mut Ui, t: &Tokens, height: &mut Option<f32>, shown: f32) {
         *height = None;
     } else if by != 0.0 {
         let most = (ui.ctx().content_rect().height() * 0.6).max(PLAN_MIN);
-        // From the height shown: a small window may cap a taller saved one (#2597).
-        *height = Some((height.unwrap_or(shown).min(shown) + by).clamp(PLAN_MIN, most));
+        // Shrinking starts from the height shown, since a small window may cap a taller saved
+        // one (#2597); growing keeps that saved height for when the window grows.
+        let from = height.unwrap_or(shown);
+        let from = if by < 0.0 { from.min(shown) } else { from };
+        *height = Some((from + by).clamp(PLAN_MIN, most));
     }
 }
 

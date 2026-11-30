@@ -3647,6 +3647,11 @@ fn a_capped_plan_shrinks_with_the_first_step_of_its_divider() {
     let before = h.get_by_label(DIVIDER).rect().top();
     h.get_by_label(DIVIDER).focus();
     h.run_steps(2);
+    // Up can't grow it here, and keeps the taller height for a bigger window.
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(4);
+    let kept = h.state().state.plan_height.unwrap_or_default();
+    assert!(kept >= 300.0, "Up lowered the saved height to {kept}");
     h.key_press(egui::Key::ArrowDown);
     h.run_steps(4);
     let after = h.get_by_label(DIVIDER).rect().top();
