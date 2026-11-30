@@ -1534,14 +1534,11 @@ fn literal_value(tokens: &[&str], affinity: Affinity, allow_words: bool) -> Opti
             })
         }
         // An integer literal that fits in 64 bits is written plainly (`007` reads '7', and
-        // `-9223372036854775808` keeps its sign); any other number is written in SQLite's REAL
-        // text form, since the schema's text is not the REAL it reads.
+        // `-9223372036854775808` keeps its sign); any other number keeps its source spelling
+        // when it fills a pre-ALTER row of a TEXT column.
         Affinity::Text => Some(match clean.parse::<i64>() {
             Ok(n) if integer => integer_default(n, affinity),
-            _ => {
-                let real = clean.parse::<f64>().ok()?;
-                text_value(real_text(real).as_bytes())
-            }
+            _ => text_value(clean.strip_prefix('+').unwrap_or(&clean).as_bytes()),
         }),
         Affinity::Numeric | Affinity::Real => numeric_value(&clean).and_then(finite),
         Affinity::Blob => match clean.parse::<i64>() {
@@ -2778,20 +2775,20 @@ mod tests {
             ("x VARCHAR(10) DEFAULT -5.0", text("-5.0")),
             ("x TEXT DEFAULT 007", text("7")),
             ("x TEXT DEFAULT - 007", text("-7")),
-            ("x CLOB DEFAULT +1e3", text("1000.0")),
-            ("x TEXT DEFAULT 5.", text("5.0")),
-            ("x TEXT DEFAULT 0.10", text("0.1")),
-            ("x TEXT DEFAULT 1.50", text("1.5")),
-            ("x TEXT DEFAULT 0001.5", text("1.5")),
-            ("x TEXT DEFAULT 1e-7", text("1.0e-07")),
-            ("x TEXT DEFAULT 1e16", text("1.0e+16")),
-            ("x TEXT DEFAULT -0.0", text("0.0")),
-            ("x TEXT DEFAULT 99999999999999999999", text("1.0e+20")),
+            ("x CLOB DEFAULT +1e3", text("1e3")),
+            ("x TEXT DEFAULT 5.", text("5.")),
+            ("x TEXT DEFAULT 0.10", text("0.10")),
+            ("x TEXT DEFAULT 1.50", text("1.50")),
+            ("x TEXT DEFAULT 0001.5", text("0001.5")),
+            ("x TEXT DEFAULT 1e-7", text("1e-7")),
+            ("x TEXT DEFAULT 1e16", text("1e16")),
+            ("x TEXT DEFAULT -0.0", text("-0.0")),
+            ("x TEXT DEFAULT 99999999999999999999", text("99999999999999999999")),
             ("x TEXT DEFAULT -9223372036854775808", text("-9223372036854775808")),
-            ("x TEXT DEFAULT 9223372036854775808", text("9.22337203685478e+18")),
-            ("x TEXT DEFAULT -9223372036854775809", text("-9.22337203685478e+18")),
-            ("x TEXT DEFAULT 1e400", text("Inf")),
-            ("x TEXT DEFAULT -1e400", text("-Inf")),
+            ("x TEXT DEFAULT 9223372036854775808", text("9223372036854775808")),
+            ("x TEXT DEFAULT -9223372036854775809", text("-9223372036854775809")),
+            ("x TEXT DEFAULT 1e400", text("1e400")),
+            ("x TEXT DEFAULT -1e400", text("-1e400")),
             ("x TEXT DEFAULT TRUE", text("1")),
             // INTEGER and NUMERIC: text that is a number becomes one; a whole REAL an INTEGER.
             ("x INTEGER DEFAULT '7'", CellValue::Int(7)),
@@ -2823,6 +2820,32 @@ mod tests {
         }
         // SQLite reads a number too large for a REAL as infinity; that stays unsupported.
         short_record_case("x INTEGER DEFAULT '1e400'", vec![CellValue::Null], true);
+    }
+
+    /// A row written before `ALTER TABLE … ADD COLUMN b TEXT DEFAULT …` is filled from the
+    /// stored default expression, and SQLite keeps a non-integer numeric literal's own spelling
+    /// there (`1e3`, not its REAL text `1000.0`); a literal too large for an i64 is kept the same
+    /// way, while an integer that fits still reads plainly.
+    #[test]
+    fn added_text_default_keeps_a_numeric_literal_spelling_before_the_alter() {
+        use craft_anything_testkit::sqlite::{Val, table_db};
+        for (literal, spelling) in [
+            ("1e3", "1e3"),
+            (".5", ".5"),
+            ("5.", "5."),
+            ("0.10", "0.10"),
+            ("-0.0", "-0.0"),
+            ("1e-5", "1e-5"),
+            ("0.5e1", "0.5e1"),
+            ("1e400", "1e400"),
+            ("9223372036854775808", "9223372036854775808"),
+            ("007", "7"),
+        ] {
+            let bytes = table_db(&format!("CREATE TABLE t(a TEXT, b TEXT DEFAULT {literal})"), &[(1, vec![Val::Text("old".into())])]);
+            let page = SqliteDb::parse(&bytes).expect("fixture parses").read_rows(2, 0, 10);
+            assert_eq!(page.rows[0].values, vec![text("old"), text(spelling)], "DEFAULT {literal}");
+            assert!(page.notes.is_empty(), "DEFAULT {literal}: {:?}", page.notes);
+        }
     }
 
     /// Bare and double-quoted words, signed strings and digit separators take the column's
@@ -2925,9 +2948,9 @@ mod tests {
             ("x TEXT DEFAULT 0x10", text("16")),
             ("x TEXT DEFAULT -0xFFFFFFFFFFFFFFFF", text("1")),
             ("x TEXT DEFAULT (5.0)", text("5.0")),
-            ("x TEXT DEFAULT (1e3)", text("1000.0")),
-            ("x TEXT DEFAULT (5.)", text("5.0")),
-            ("x TEXT DEFAULT (1e400)", text("Inf")),
+            ("x TEXT DEFAULT (1e3)", text("1e3")),
+            ("x TEXT DEFAULT (5.)", text("5.")),
+            ("x TEXT DEFAULT (1e400)", text("1e400")),
             ("x TEXT DEFAULT (- 007)", text("-7")),
             ("x TEXT DEFAULT (TRUE)", text("1")),
             ("x INTEGER DEFAULT ('7')", CellValue::Int(7)),
