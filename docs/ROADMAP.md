@@ -3347,6 +3347,11 @@ Owner: open · Status: in progress
       while `DEFAULT -'-2251799813685248.0'` becomes INTEGER 2251799813685248), as SQLite's
       old-row default application does.
       — claimed: Chr0mium24, branch bugfix/r3.12-keep-the-integer-result-of-a-signed-quoted-de
+- [x] Serialize non-finite REAL cell values (+Inf, -Inf, NaN) as their SQLite text form ('Inf',
+      '-Inf', 'NaN') instead of JSON null, so they stay distinct from a SQL NULL in row JSON;
+      finite REALs remain JSON numbers. SQLite stores +/-Inf in a REAL column and NaN becomes NULL,
+      but a hostile record can hold NaN's eight bytes, which also becomes 'NaN'.
+      — claimed: Chr0mium24, branch bugfix/r3.12-serialize-non-finite-real-cell-values-without
 - [x] Do not wrap a signed quoted default whose magnitude is 2**63 back into an INTEGER:
       `DEFAULT -'9223372036854775808'` on a NUMERIC column fills an old (pre-ALTER) row with REAL
       -9.223372036854776e18 instead of INTEGER -9223372036854775808, because SQLite converts
