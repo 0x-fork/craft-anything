@@ -3304,6 +3304,9 @@ fn stand_in_app(projects: std::path::PathBuf, runs: &craft_anything_ai::rebuild:
     cfg.upsert(BackendEntry { config: agent, options: BackendOptions::default() });
     engine.session().settings.ai = cfg.to_table().unwrap();
     let mut app = demo::app(engine);
+    // The hub keeps its own settings file: a role save that runs while the session is busy reads
+    // it, so the AIs the session has must be there too (#2556).
+    app.hub.save_config(&cfg).unwrap();
     demo::fill_projects(&mut app);
     app.settings.projects_dir = Some(projects);
     app.settings.build.parallel = 1;
@@ -5387,6 +5390,7 @@ fn a_role_save_that_fails_part_way_shows_what_was_saved() {
     h.state_mut().refresh_backends();
     assert!(wait(&mut h, |a| a.backends.iter().any(|b| b.name == "Claude Code")));
     assert_eq!(h.state().builder, None);
+    assert!(wait(&mut h, |a| !a.roles_saving()), "no earlier role save is still running");
     {
         let a = h.state_mut();
         // The first choice is being saved; the next two wait for it and go out together.
@@ -5397,6 +5401,34 @@ fn a_role_save_that_fails_part_way_shows_what_was_saved() {
     assert!(wait(&mut h, |a| !a.roles_saving()), "the saves ended");
     assert_eq!(h.state().hub.chosen(Role::Builder).as_deref(), Some("Claude Code"), "saved before the failure");
     assert!(wait(&mut h, |a| a.builder.as_deref() == Some("Claude Code")), "and shown");
+}
+
+/// #2556: a role save that starts while the engine session is busy reads the hub's settings
+/// file. The file must hold the same AIs as the session, or the save drops the builder.
+#[test]
+fn a_role_save_while_the_session_is_busy_keeps_the_builder() {
+    use craft_anything_ai::Role;
+    use craft_anything_ai::rebuild::StandIns;
+    let d = tempfile::tempdir().unwrap();
+    let runs = StandIns::new();
+    let (dir, r) = (d.path().to_path_buf(), runs.clone());
+    let mut h = harness(move || stand_in_app(dir, &r));
+    h.state_mut().refresh_backends();
+    assert!(wait(&mut h, |a| a.backends.iter().any(|b| b.name == "Claude Code")));
+    // Hold the session while the role saves start: their config read falls back to the hub's
+    // settings file, as it does when a frame holds the session.
+    let engine = h.state().engine.clone();
+    let held = engine.session();
+    assert!(h.state().hub.config().get("Claude Code").is_some(), "the hub's file has the AIs the session has");
+    {
+        let a = h.state_mut();
+        a.set_role(Role::Extractor, None);
+        a.set_role(Role::Builder, Some("Claude Code".into()));
+        a.set_role(Role::Extractor, Some("No such AI".into()));
+    }
+    drop(held);
+    assert!(wait(&mut h, |a| !a.roles_saving()), "the saves ended");
+    assert_eq!(h.state().hub.chosen(Role::Builder).as_deref(), Some("Claude Code"), "the builder survives the busy fallback");
 }
 
 fn ai_settings() -> egui_kittest::Harness<'static, CraftApp> {
