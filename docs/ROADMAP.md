@@ -4379,6 +4379,8 @@ Owner: open · Status: in progress
 - [x] Parse Electron ASAR header JSON with serde_json's recursion limit disabled and a bounded nesting guard, so archives nested ~62 levels deep (each directory costing two JSON containers) are listed with all 63 entries instead of `BadJson("recursion limit exceeded")`; deeper archives are still refused as hostile input.
       — claimed: Chr0mium24, branch bugfix/r3.12-header-json-is-parsed-with-serde-json-s-defau
 
+- [x] Directory nodes in Electron ASAR archives now carry the header's optional `unpacked` flag instead of always `false`, so an `asar pack --unpack-dir nat` header with `{"files":{"nat":{"unpacked":true,"files":{...}}}}` yields `AsarEntry { path: "nat", kind: Directory, unpacked: true }`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.
