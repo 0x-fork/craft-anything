@@ -276,9 +276,11 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       with the fixture's canonical path, so macOS's `/var` → `/private/var` alias does not fail
       the test. Remote expansion and special-character quoting checks are retained — PR #949
       — claimed: Codex, branch test/r5.2-macos-remote-query-path
-- [ ] The UI smoke test `a_role_save_that_fails_part_way_shows_what_was_saved` failed once in the
-      Linux gate with the builder still `None`. Make its role-save fixture deterministic and cover
-      a save that runs while the engine session is busy (#2556)
+- [x] The UI smoke test `a_role_save_that_fails_part_way_shows_what_was_saved` failed once in the
+      Linux gate with the builder still `None`: its app put the AIs in the engine session but not
+      in the hub's own settings file, so a save running while a frame held the session read the
+      empty file and dropped the builder. `stand_in_app` saves the same AIs to the hub, the test
+      waits for any earlier save, and a regression covers the busy fallback; commit `f4205916`
       — claimed: AlexJoaquimPereira, branch test/r5.2-role-save-flake-2556
 - [x] `claude_codes_account_folder_is_set_in_settings` (ui-egui smoke) failed about one CI run in
       ten: every job that changes an AI hands back a snapshot of the backends, and one read before
