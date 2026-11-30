@@ -1956,11 +1956,11 @@ Owner: open · Status: in progress
       macroquad game with an egui overlay stays macroquad and a leftover Cargo.toml can't replace
       a named stack; commit `5c90ce18`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-stack-after-build
-- [ ] A Rust build whose eframe (or egui) is declared only for the active build target
+- [x] A Rust build whose eframe (or egui) is declared only for the active build target
       (`[target.'cfg(windows)'.dependencies]`, or a target triple) still records the Rust game
       default: `cargo_dependencies` reads only `[dependencies]`. Read the target tables the host
       selects, leave another target's out, and cover the active and inactive cases (review of
-      #2602)
+      #2602); commit `c92da2c4`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-deps
 
 ### R2.8 Clean room means clean room
