@@ -637,7 +637,6 @@ fn cfg_value(key: &str, value: &str) -> Option<bool> {
             "softfloat" => cfg!(target_abi = "softfloat"),
             "spe" => cfg!(target_abi = "spe"),
             "uwp" => cfg!(target_abi = "uwp"),
-            "vec-extabi" => cfg!(target_abi = "vec-extabi"),
             "x32" => cfg!(target_abi = "x32"),
             _ => return None,
         }),
