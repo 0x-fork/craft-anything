@@ -893,6 +893,10 @@ no editor to keep. Let a Rust game default follow the Rust library the build wro
 and keep `used_in`'s package.json-only rule for every named stack so a leftover Cargo.toml can't
 replace one (#1398).
 
+A Cargo library can be declared only for the build target (`[target.'cfg(windows)'.dependencies]`,
+or a target triple). Read the tables the host selects as well as `[dependencies]`, and leave the
+ones for another target out so their libraries aren't taken for installed.
+
 **More than one way to build the engine.** The CLI's `commands` listing built its own engine
 from default settings, so it missed the plugins (and the person's settings) every other command
 had. Build the engine through one function per app (`make_engine` in the CLI) and add new layers'

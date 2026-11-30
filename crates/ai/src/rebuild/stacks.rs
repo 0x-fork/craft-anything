@@ -447,6 +447,12 @@ mod tests {
         assert_eq!(recorded("Rust + macroquad"), None, "nothing built yet: the recorded stack stays");
         std::fs::write(app.join("Cargo.toml"), "[dependencies]\neframe = \"0.37\"\negui_extras = \"0.37\"\n").unwrap();
         assert_eq!(recorded("Rust + macroquad"), Some("Rust + egui (eframe)"), "the build wrote eframe");
+        // A library Cargo selects only for this build target counts; one for another doesn't.
+        let (active, inactive) = if cfg!(windows) { ("cfg(windows)", "cfg(unix)") } else { ("cfg(unix)", "cfg(windows)") };
+        std::fs::write(app.join("Cargo.toml"), format!("[target.'{active}'.dependencies]\neframe = \"0.37\"\n")).unwrap();
+        assert_eq!(recorded("Rust + macroquad"), Some("Rust + egui (eframe)"), "the active target's eframe counts");
+        std::fs::write(app.join("Cargo.toml"), format!("[target.'{inactive}'.dependencies]\neframe = \"0.37\"\n")).unwrap();
+        assert_eq!(recorded("Rust + macroquad"), None, "another target's eframe doesn't");
         assert_eq!(recorded("Unity"), None, "an engine with an editor keeps its stack");
         assert_eq!(recorded("Unreal Engine"), None);
         assert_eq!(recorded("Godot"), None);
