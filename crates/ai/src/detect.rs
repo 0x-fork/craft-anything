@@ -53,7 +53,7 @@ pub fn env_keys(get: impl Fn(&str) -> Option<String>) -> Vec<Detected> {
         reason: if gemini {
             "Found GEMINI_API_KEY in your environment".into()
         } else {
-            "Gemini: paste a free key from Google AI Studio (aistudio.google.com/apikey)".into()
+            "Gemini: paste a free key from Google AI Studio (aistudio.google.com/api-keys)".into()
         },
         needs_key: !gemini,
     });
