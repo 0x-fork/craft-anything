@@ -886,6 +886,13 @@ followed the stack picked at the start too. Say that the person's words come fir
 default as one ("unless their request says otherwise"); let what acts on the result (checks,
 Play, the recorded stack) look at what was built, not at what was planned.
 
+A game default that names only an engine (`--build-with rust` becomes "Rust + macroquad") is still
+a default, but it kept its name because `game::Builder::from_stack` says it is a game engine: the
+guard that keeps Unity, Unreal and Godot for their editors applied to Rust, whose game library has
+no editor to keep. Let a Rust game default follow the Rust library the build wrote in Cargo.toml,
+and keep `used_in`'s package.json-only rule for every named stack so a leftover Cargo.toml can't
+replace one (#1398).
+
 **More than one way to build the engine.** The CLI's `commands` listing built its own engine
 from default settings, so it missed the plugins (and the person's settings) every other command
 had. Build the engine through one function per app (`make_engine` in the CLI) and add new layers'
