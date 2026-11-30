@@ -1605,6 +1605,16 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 let _ = tx.send(AgentEvent::Status { text: format!("The details are in {}", path.display()) });
             }
         }
+        // #2431: why an agent answers a turn with nothing isn't known, so its output (Claude Code's
+        // `result` line: subtype, num_turns, result) is kept for the next report.
+        Ok(out) if did_nothing => {
+            if let Some(path) = shown
+                .save(&agent, Some(&out), Some("The turn ended at once: the agent's own count was 0 tokens in and 0 out, with no text, tool call or error."))
+                .0
+            {
+                let _ = tx.send(AgentEvent::Status { text: format!("The details are in {}", path.display()) });
+            }
+        }
         Ok(_) => {}
         // The stream already said the turn was done; it's that result, not this cancellation or
         // deadline, that ends the turn. Whatever kept the process itself running past that (a
