@@ -1611,8 +1611,9 @@ fn signed_quoted_default(text: &str, affinity: Affinity) -> Option<CellValue> {
             None => text_value(real_text(neg).as_bytes()),
         }),
         Affinity::Numeric | Affinity::Real => {
-            let negated = if let Some(rest) = text.strip_prefix('-') { rest.to_string() } else { format!("-{}", text.strip_prefix('+').unwrap_or(text)) };
-            numeric_value(&negated).and_then(finite)
+            // Negate the REAL SQLite read (`neg`), not the text: folding the negated spelling
+            // back through the integer parse would wrap a magnitude of 2**63 onto i64::MIN.
+            finite(real_value(neg))
         }
         Affinity::Blob => match integral {
             Some(n) => Some(CellValue::Int(n.checked_neg()?)),
@@ -1726,8 +1727,14 @@ fn numeric_value(text: &str) -> Option<CellValue> {
         return Some(CellValue::Int(n));
     }
     let real = number.parse::<f64>().ok()?;
+    Some(real_value(real))
+}
+
+/// What a NUMERIC or REAL column makes of a REAL: an INTEGER when its value is whole and fits in
+/// 64 bits, else a REAL.
+fn real_value(real: f64) -> CellValue {
     // SQLite keeps a whole REAL as an integer only strictly inside the 64-bit range.
-    Some(if real.fract() == 0.0 && real > i64::MIN as f64 && real < i64::MAX as f64 { CellValue::Int(real as i64) } else { CellValue::Real(real) })
+    if real.fract() == 0.0 && real > i64::MIN as f64 && real < i64::MAX as f64 { CellValue::Int(real as i64) } else { CellValue::Real(real) }
 }
 
 /// SQLite reads a number too large for a REAL as infinity, which isn't shown; such a default
