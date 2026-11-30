@@ -4372,6 +4372,9 @@ Owner: open · Status: in progress
 
 - [x] Swift parameter pack and value pack types decode: `Qp` becomes `repeat …`, a pack-element list becomes `Pack{…}` (including `Pack{}`), and pack element types pass through. Before, all of these were rejected as “unsupported associated type”.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-packs
+- [x] Parse Electron ASAR header JSON with serde_json's recursion limit disabled and a bounded nesting guard, so archives nested ~62 levels deep (each directory costing two JSON containers) are listed with all 63 entries instead of `BadJson("recursion limit exceeded")`; deeper archives are still refused as hostile input.
+      — claimed: Chr0mium24, branch bugfix/r3.12-header-json-is-parsed-with-serde-json-s-defau
+
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.

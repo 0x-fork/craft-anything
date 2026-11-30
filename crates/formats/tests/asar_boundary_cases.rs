@@ -79,3 +79,16 @@ fn empty_dot_backslash_and_nul_names_are_rejected() {
     assert!(archive.get("ok").is_some());
     assert_eq!(archive.rejected_names.len(), 4);
 }
+
+#[test]
+fn deeply_nested_archive_parses_instead_of_rejecting_json() {
+    let mut files = json!({"leaf.txt": {"size": 0, "offset": "0"}});
+    for _ in 0..62 {
+        files = json!({"d": {"files": files}});
+    }
+    let bytes = archive_from_value(files);
+    let archive = asar::parse(&bytes, 10_000).expect("deeply nested header must parse");
+    assert!(!archive.truncated);
+    // 62 directory entries plus the leaf file.
+    assert_eq!(archive.entries.len(), 63);
+}

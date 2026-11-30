@@ -13,6 +13,9 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 8 * 1024 * 1024;
 /// Deepest directory nesting we walk.
 pub const MAX_DEPTH: usize = 128;
+/// Deepest JSON container nesting we will parse before treating the header as hostile.
+/// (Each ASAR directory costs two containers: `{..."files":{...}}`.)
+pub const MAX_JSON_NESTING: usize = (MAX_DEPTH + 1) * 2 + 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AsarError {
@@ -96,12 +99,53 @@ pub fn parse(data: &[u8], max_entries: usize) -> Result<AsarArchive, AsarError> 
     if json.first() != Some(&b'{') {
         return Err(AsarError::NotAsar("header is not a JSON object"));
     }
-    let v: Value = serde_json::from_slice(json).map_err(|e| AsarError::BadJson(e.to_string()))?;
+    if max_json_nesting(json) > MAX_JSON_NESTING {
+        return Err(AsarError::BadJson("ASAR header JSON is too deeply nested".into()));
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(json);
+    deserializer.disable_recursion_limit();
+    let v: Value = serde::Deserialize::deserialize(&mut deserializer).map_err(|e| AsarError::BadJson(e.to_string()))?;
     let mut out = AsarArchive { json_bytes: json_len, data_offset: 8 + header_pickle as u64, ..Default::default() };
     let files = v.get("files").ok_or_else(|| AsarError::BadJson("no \"files\" object".into()))?;
     let mut remaining = MAX_PATH_BYTES;
     walk(files, "", 0, max_entries, &mut remaining, &mut out)?;
     Ok(out)
+}
+
+fn max_json_nesting(json: &[u8]) -> usize {
+    let mut depth = 0usize;
+    let mut max = 0usize;
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escape = false;
+    while i < json.len() {
+        let b = json[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > max {
+                        max = depth;
+                    }
+                }
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    max
 }
 
 fn walk(files: &Value, prefix: &str, depth: usize, max: usize, remaining: &mut usize, out: &mut AsarArchive) -> Result<(), AsarError> {
