@@ -4303,6 +4303,10 @@ Owner: open · Status: in progress
       priority passes so each right-hand module is claimed at most once and lower-priority
       matches cannot steal later exact-path or higher-tier pairs.
       — claimed: Plastic-time, branch bugfix/r3.12-js-compare-exclusive-tiers
+- [x] Index each `js_compare` priority pass by key, and take each module's name without its build
+      hash once, so `app_graphs_compare` and `js_exports_compare` don't rescan the right-hand
+      modules for every left-hand module; tier order and first-free pairing stay the same (#2371).
+      — claimed: bflatastic, branch bugfix/r3.12-indexed-module-comparison
 - [x] Preserve non-empty and distinct vendor versions across duplicate markers or banners in
       `js_compare::compare_versions` so trailing empty or later versions do not overwrite
       earlier version evidence.
