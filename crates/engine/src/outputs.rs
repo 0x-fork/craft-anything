@@ -607,6 +607,7 @@ fn cfg_value(key: &str, value: &str) -> Option<bool> {
             _ => return None,
         }),
         "target_env" => Some(match value {
+            "" => cfg!(target_env = ""),
             "gnu" => cfg!(target_env = "gnu"),
             "msvc" => cfg!(target_env = "msvc"),
             "musl" => cfg!(target_env = "musl"),
@@ -751,6 +752,18 @@ mod cargo_target_tests {
         assert!(deps.contains(&"eframe".to_string()), "the active target's table counts");
         assert!(!deps.contains(&"bevy".to_string()), "another target's table doesn't");
         assert!(!deps.contains(&"nothere".to_string()), "an unreadable cfg doesn't");
+    }
+
+    #[test]
+    fn cargo_dependencies_follow_empty_target_env_predicates() {
+        let d = app(r#"
+[target.'cfg(target_env = "")'.dependencies]
+bevy = "0.15"
+[target.'cfg(not(target_env = ""))'.dependencies]
+eframe = "0.37"
+"#);
+        let expected = if cfg!(target_env = "") { "bevy" } else { "eframe" };
+        assert_eq!(cargo_dependencies(d.path()), [expected]);
     }
 
     #[test]
