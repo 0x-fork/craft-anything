@@ -1247,7 +1247,7 @@ impl<'a> D<'a> {
     /// `swift-demangle`. The operand is an underscore (popped as `FirstMarker`), then the
     /// declaration it specializes, then the type it is specialized for, in that order. The digit is
     /// consumed and not printed.
-    fn generic_specialization(&mut self) -> R<()> {
+    fn generic_specialization(&mut self, not_re_abstracted: bool) -> R<()> {
         let serialized = self.next_if(b'q');
         let kind = self.next()?;
         if !kind.is_ascii_digit() {
@@ -1285,7 +1285,8 @@ impl<'a> D<'a> {
             entries.push("serialized".to_string());
         }
         entries.extend(params.iter().map(|n| render(n, 0)));
-        self.push(N::Global { prefix: format!("generic specialization <{}> of", entries.join(", ")), inner: Box::new(base), suffix: String::new() })
+        let phrase = if not_re_abstracted { "generic not re-abstracted specialization" } else { "generic specialization" };
+        self.push(N::Global { prefix: format!("{phrase} <{}> of", entries.join(", ")), inner: Box::new(base), suffix: String::new() })
     }
 
     /// `Tf`: a function signature specialization of the function before it, such as
@@ -2300,7 +2301,8 @@ impl<'a> D<'a> {
                         return self.generic_pre_specialization();
                     }
                     b'L' => return self.protocol_requirements_base_descriptor(),
-                    b'g' | b'B' => return self.generic_specialization(),
+                    b'g' | b'B' => return self.generic_specialization(false),
+                    b'G' => return self.generic_specialization(true),
                     b'x' => "dynamically replaceable key for",
                     b'X' => "dynamically replaceable variable for",
                     b'I' => "dynamically replaceable thunk for",
