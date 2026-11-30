@@ -1581,8 +1581,14 @@ fn text_default(text: &str, affinity: Affinity) -> Option<CellValue> {
     Some(text_value(text.as_bytes()))
 }
 
+/// The magnitude at which SQLite stops trusting a double to hold a 64-bit integer exactly
+/// (`sqlite3RealSameAsInt`): 2^51.
+const EXACT_REAL_INTEGER_LIMIT: f64 = 2_251_799_813_685_248.0;
+
 /// A `-'…'` default: SQLite coerces the quoted text to an INTEGER when it is written as one,
-/// otherwise to a REAL, negates it, and reads it with the column's affinity.
+/// otherwise to a REAL, negates it, and reads it with the column's affinity. The coercion keeps
+/// a REAL with no fractional part as an INTEGER inside ±2^51, so `-'1e3'` is -1000 and not
+/// -1000.0, while `-'1e16'` is beyond that range and stays a REAL.
 fn signed_quoted_default(text: &str, affinity: Affinity) -> Option<CellValue> {
     let text = text.trim_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
     // A separator inside quoted text is not the number the separator would join.
@@ -1595,14 +1601,23 @@ fn signed_quoted_default(text: &str, affinity: Affinity) -> Option<CellValue> {
         return Some(integer_default(neg, affinity));
     }
     let real = text.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    // SQLite trusts a double to hold an integer only strictly below 2^51 in magnitude, and
+    // -2^51 itself; a whole REAL inside that range is negated as an INTEGER.
+    let integral = (real.fract() == 0.0 && (-EXACT_REAL_INTEGER_LIMIT..EXACT_REAL_INTEGER_LIMIT).contains(&real)).then_some(real as i64);
     let neg = -real;
     match affinity {
-        Affinity::Text => Some(text_value(real_text(neg).as_bytes())),
+        Affinity::Text => Some(match integral {
+            Some(n) => text_value(n.checked_neg()?.to_string().as_bytes()),
+            None => text_value(real_text(neg).as_bytes()),
+        }),
         Affinity::Numeric | Affinity::Real => {
             let negated = if let Some(rest) = text.strip_prefix('-') { rest.to_string() } else { format!("-{}", text.strip_prefix('+').unwrap_or(text)) };
             numeric_value(&negated).and_then(finite)
         }
-        Affinity::Blob => finite(CellValue::Real(neg)),
+        Affinity::Blob => match integral {
+            Some(n) => Some(CellValue::Int(n.checked_neg()?)),
+            None => finite(CellValue::Real(neg)),
+        },
     }
 }
 
@@ -2829,16 +2844,16 @@ mod tests {
             ("x REAL DEFAULT -'5'", CellValue::Real(-5.0)),
             ("x BLOB DEFAULT -'5'", CellValue::Int(-5)),
             ("x TEXT DEFAULT -'5'", text("-5")),
-            ("x TEXT DEFAULT -'1e3'", text("-1000.0")),
+            ("x TEXT DEFAULT -'1e3'", text("-1000")),
             ("x TEXT DEFAULT -'1.50'", text("-1.5")),
-            ("x TEXT DEFAULT -'1.0'", text("-1.0")),
+            ("x TEXT DEFAULT -'1.0'", text("-1")),
             ("x TEXT DEFAULT -'1000'", text("-1000")),
-            ("x TEXT DEFAULT -' 1e3 '", text("-1000.0")),
+            ("x TEXT DEFAULT -' 1e3 '", text("-1000")),
             ("x TEXT DEFAULT -' -5 '", text("5")),
             ("x INTEGER DEFAULT -'1e3'", CellValue::Int(-1000)),
             ("x INTEGER DEFAULT -'1.50'", CellValue::Real(-1.5)),
             ("x REAL DEFAULT -'1e3'", CellValue::Real(-1000.0)),
-            ("x BLOB DEFAULT -'1e3'", CellValue::Real(-1000.0)),
+            ("x BLOB DEFAULT -'1e3'", CellValue::Int(-1000)),
             ("x TEXT DEFAULT 1_000", text("1000")),
             ("x TEXT DEFAULT 1_000.5", text("1000.5")),
             ("x TEXT DEFAULT 1_000.", text("1000.")),
@@ -2876,6 +2891,30 @@ mod tests {
             "x DEFAULT 1e_2",
         ] {
             short_record_case(declaration, vec![CellValue::Null], true);
+        }
+    }
+
+    /// A signed quoted default whose text is a whole REAL reads as an INTEGER, because SQLite
+    /// keeps an exactly integral value inside ±2^51 as one (SQLite 3.37 and 3.51 readings).
+    #[test]
+    fn signed_quoted_defaults_keep_an_integral_number() {
+        for (declaration, value) in [
+            ("x BLOB DEFAULT -'1e3'", CellValue::Int(-1000)),
+            ("x DEFAULT -'5.'", CellValue::Int(-5)),
+            ("x TEXT DEFAULT -'1e3'", text("-1000")),
+            ("x TEXT DEFAULT -'5.'", text("-5")),
+            ("x TEXT DEFAULT -'1e-400'", text("0")),
+            // 2^51 is the last magnitude SQLite keeps; just past it the value is a REAL.
+            ("x BLOB DEFAULT -'2251799813685247.0'", CellValue::Int(-2_251_799_813_685_247)),
+            ("x BLOB DEFAULT -'-2251799813685248.0'", CellValue::Int(2_251_799_813_685_248)),
+            ("x BLOB DEFAULT -'2251799813685248.0'", CellValue::Real(-2_251_799_813_685_248.0)),
+            ("x BLOB DEFAULT -'-2251799813685249.0'", CellValue::Real(2_251_799_813_685_249.0)),
+            // The column's affinity still has the last word: a NUMERIC column turns a whole REAL
+            // back into an INTEGER, however large.
+            ("x NUMERIC DEFAULT -'1e16'", CellValue::Int(-10_000_000_000_000_000)),
+            ("x INTEGER DEFAULT -'1e16'", CellValue::Int(-10_000_000_000_000_000)),
+        ] {
+            short_record_case(declaration, vec![value], false);
         }
     }
 
