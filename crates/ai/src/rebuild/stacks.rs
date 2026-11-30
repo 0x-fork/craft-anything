@@ -453,6 +453,14 @@ mod tests {
         assert_eq!(recorded("Rust + macroquad"), Some("Rust + egui (eframe)"), "the active target's eframe counts");
         std::fs::write(app.join("Cargo.toml"), format!("[target.'{inactive}'.dependencies]\neframe = \"0.37\"\n")).unwrap();
         assert_eq!(recorded("Rust + macroquad"), None, "another target's eframe doesn't");
+        // Cargo also selects a target table by `target_abi`: empty on most targets, `eabihf`
+        // on embedded ones, `macabi` for Mac Catalyst.
+        let abi = if cfg!(target_abi = "") { "cfg(target_abi = \"\")" } else { "cfg(not(target_abi = \"\"))" };
+        let other_abi = if cfg!(target_abi = "") { "cfg(not(target_abi = \"\"))" } else { "cfg(target_abi = \"\")" };
+        std::fs::write(app.join("Cargo.toml"), format!("[target.'{abi}'.dependencies]\neframe = \"0.37\"\n")).unwrap();
+        assert_eq!(recorded("Rust + macroquad"), Some("Rust + egui (eframe)"), "an ABI-selected eframe counts");
+        std::fs::write(app.join("Cargo.toml"), format!("[target.'{other_abi}'.dependencies]\neframe = \"0.37\"\n")).unwrap();
+        assert_eq!(recorded("Rust + macroquad"), None, "another ABI's eframe doesn't");
         assert_eq!(recorded("Unity"), None, "an engine with an editor keeps its stack");
         assert_eq!(recorded("Unreal Engine"), None);
         assert_eq!(recorded("Godot"), None);
