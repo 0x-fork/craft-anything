@@ -1437,6 +1437,28 @@ fn column_default(rest: &str, affinity: Affinity) -> (CellValue, bool) {
     (CellValue::Null, true)
 }
 
+/// The bytes of a blob literal whose quoted text is `quoted` (`X'00ff'`), or `None` when the
+/// quotes are unmatched or the hex digits are not an even number of pairs.
+fn hex_blob_bytes(quoted: &str) -> Option<Vec<u8>> {
+    if !quoted.starts_with('\'') || !quoted.ends_with('\'') || quoted.len() < 2 {
+        return None;
+    }
+    let hex = quoted.get(1..quoted.len().checked_sub(1)?)?;
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let high = char::from(*pair.first()?).to_digit(16)?;
+            let low = char::from(*pair.get(1)?).to_digit(16)?;
+            Some((high * 16 + low) as u8)
+        })
+        .collect()
+}
+
 /// A literal DEFAULT as SQLite reads it into a column of this affinity: `NULL`, booleans, quoted
 /// or bare words, `X'…'`, numbers (with optional digit separators), hex integers and one
 /// parenthesized literal; anything else (an expression, a keyword) stays unknown. A TEXT column
@@ -1475,25 +1497,7 @@ fn literal_value(tokens: &[&str], affinity: Affinity, allow_words: bool) -> Opti
     if token.eq_ignore_ascii_case("X") {
         // `X'…'` is a blob; a bare `x` is just a word, so only a quoted next token starts one.
         if let Some(quoted) = tokens.get(1).filter(|quoted| quoted.starts_with('\'')) {
-            if !quoted.ends_with('\'') || quoted.len() < 2 {
-                return None;
-            }
-            let hex = quoted.get(1..quoted.len().checked_sub(1)?)?;
-            if !hex.len().is_multiple_of(2) {
-                return None;
-            }
-            let bytes: Option<Vec<u8>> = hex
-                .as_bytes()
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| {
-                    let high = char::from(*pair.first()?).to_digit(16)?;
-                    let low = char::from(*pair.get(1)?).to_digit(16)?;
-                    Some((high * 16 + low) as u8)
-                })
-                .collect();
-            let bytes = bytes?;
+            let bytes = hex_blob_bytes(quoted)?;
             return Some(blob_value(&bytes, bytes.len()));
         }
     }
@@ -1505,6 +1509,10 @@ fn literal_value(tokens: &[&str], affinity: Affinity, allow_words: bool) -> Opti
         // SQLite drops a unary plus before a literal, so `+X'41'` is still the blob.
         if token == "+" && value.eq_ignore_ascii_case("X") && tokens.get(2).is_some_and(|quoted| quoted.starts_with('\'')) {
             return literal_value(tokens.get(1..)?, affinity, false);
+        }
+        // Unary minus reads a blob as a number, so `-X'32'` is -2 and `-X'41'` is 0.
+        if token == "-" && value.eq_ignore_ascii_case("X") && tokens.get(2).is_some_and(|quoted| quoted.starts_with('\'')) {
+            return negated_blob_default(&hex_blob_bytes(tokens.get(2)?)?, affinity);
         }
         if let Some(text) = single_quoted(value) {
             if token == "+" {
@@ -1699,6 +1707,70 @@ fn integer_default(n: i64, affinity: Affinity) -> CellValue {
 fn number_kind(text: &str) -> Option<bool> {
     let numeric = text.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'));
     (numeric && text.parse::<f64>().is_ok()).then(|| !text.contains(['.', 'e', 'E']))
+}
+
+/// A `-X'…'` default: SQLite reads the blob's bytes as text, takes the number at their start
+/// (zero when none starts them), negates it, and reads it with the column's affinity.
+fn negated_blob_default(bytes: &[u8], affinity: Affinity) -> Option<CellValue> {
+    let text = String::from_utf8_lossy(bytes);
+    let prefix = numeric_prefix(&text);
+    let number = if prefix.is_empty() { CellValue::Int(0) } else { numeric_value(prefix)? };
+    let negated = match number {
+        CellValue::Int(n) => n.checked_neg().map_or_else(|| CellValue::Real(-(n as f64)), CellValue::Int),
+        CellValue::Real(real) => CellValue::Real(-real),
+        _ => return None,
+    };
+    match (affinity, negated) {
+        (Affinity::Text, CellValue::Int(n)) => Some(text_value(n.to_string().as_bytes())),
+        (Affinity::Text, CellValue::Real(real)) => Some(text_value(real_text(real).as_bytes())),
+        (Affinity::Real, CellValue::Int(n)) => Some(CellValue::Real(n as f64)),
+        (_, value) => finite(value),
+    }
+}
+
+/// The longest number at the start of `text` as SQLite reads text into a number: leading ASCII
+/// whitespace, an optional sign, digits with one decimal point, and an exponent whose digits
+/// follow. A byte that cannot continue the number ends it, and no digit at all gives an empty
+/// slice, which SQLite reads as zero.
+fn numeric_prefix(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while bytes.get(i).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')) {
+        i = i.saturating_add(1);
+    }
+    let start = i;
+    if bytes.get(i).is_some_and(|b| matches!(b, b'+' | b'-')) {
+        i = i.saturating_add(1);
+    }
+    let mut digits = 0usize;
+    while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+        i = i.saturating_add(1);
+        digits = digits.saturating_add(1);
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i = i.saturating_add(1);
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i = i.saturating_add(1);
+            digits = digits.saturating_add(1);
+        }
+    }
+    if digits == 0 {
+        return "";
+    }
+    if bytes.get(i).is_some_and(|b| matches!(b, b'e' | b'E')) {
+        let mut end = i.saturating_add(1);
+        if bytes.get(end).is_some_and(|b| matches!(b, b'+' | b'-')) {
+            end = end.saturating_add(1);
+        }
+        let exponent = end;
+        while bytes.get(end).is_some_and(|b| b.is_ascii_digit()) {
+            end = end.saturating_add(1);
+        }
+        if end > exponent {
+            i = end;
+        }
+    }
+    text.get(start..i).unwrap_or("")
 }
 
 /// What a NUMERIC or REAL column makes of text that is a number, spaces around it allowed: an
@@ -2188,6 +2260,29 @@ mod tests {
         }
         assert_eq!(blob_value(&[0, 255], 2), CellValue::Blob { len: 2, sha256_prefix: "06eb7d6a69ee19e5".into() });
         assert_eq!(literal_default(&sql_tokens("x''"), Affinity::Blob), Some(blob_value(&[], 0)));
+    }
+
+    #[test]
+    fn added_columns_negated_blob_defaults_coerce_like_sqlite() {
+        for (declaration, value) in [
+            ("x INT DEFAULT -X'41'", CellValue::Int(0)),
+            ("x NUMERIC DEFAULT -X'3227'", CellValue::Int(-2)),
+            ("x REAL DEFAULT -X'32'", CellValue::Real(-2.0)),
+            ("x TEXT DEFAULT -X'41'", text_value(b"0")),
+            ("x TEXT DEFAULT -X'302e3130'", text_value(b"-0.1")),
+            ("x BLOB DEFAULT -X'316533'", CellValue::Int(-1000)),
+            ("x DEFAULT -X''", CellValue::Int(0)),
+            ("x INT DEFAULT -X'2e35'", CellValue::Real(-0.5)),
+            ("x INT DEFAULT -X'2d33'", CellValue::Int(3)),
+            ("x INT DEFAULT -X'314535'", CellValue::Int(-100000)),
+            ("x INT DEFAULT -X'2b33'", CellValue::Int(-3)),
+            ("x INT DEFAULT -X'202031'", CellValue::Int(-1)),
+            ("x INT DEFAULT -X'313233616263'", CellValue::Int(-123)),
+            ("x INT DEFAULT -x'3227'", CellValue::Int(-2)),
+            ("x INT DEFAULT -X'FF'", CellValue::Int(0)),
+        ] {
+            short_record_case(declaration, vec![value], false);
+        }
     }
 
     #[test]
