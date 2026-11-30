@@ -266,6 +266,12 @@ request with the next scripted reply, so when the agent began asking the server 
 window before the first chat, that question took the chat's reply. A stand-in says which requests
 it was scripted for and answers anything else as a real server that doesn't know would.
 
+**A test's AIs in the session but not in the hub's file.** The role-save smoke test put its
+backends in the engine session but not in the hub's own config file. A save that ran while a
+frame held the session fell back to that file, dropped the builder and failed the test once in CI.
+When a fixture writes AI settings a worker's `save_config` reads back, save them to the hub too,
+and cover the busy fallback with a deterministic test.
+
 ## Building and running
 
 **A documentation edit rebuilt dependencies in a separate cache.** A sequential review follow-up
