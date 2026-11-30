@@ -72,7 +72,8 @@ pub fn counts(detected: &[Detected]) -> (usize, usize) {
 /// Which tab to show. A tab the person clicked stays, even when it is empty: that is how its "nothing
 /// of this kind was found" line is read. The automatic first choice is coding agents whenever one
 /// was found (#186), otherwise the tab that has something, so adding the only provider never opens
-/// on an empty screen.
+/// on an empty screen. [`buttons`] counts a coding-agent search that gave no answer as found, so that
+/// its tab opens first and names the search.
 pub fn resolve(chosen: Option<DetectTab>, providers: usize, harnesses: usize) -> DetectTab {
     match chosen {
         Some(tab) => tab,
@@ -84,7 +85,7 @@ pub fn resolve(chosen: Option<DetectTab>, providers: usize, harnesses: usize) ->
 /// Draw the tabs (the shared segmented switch, so they match every other switch) and return the
 /// one that is showing. An empty tab still opens, and says what is missing; its count says "(0)".
 pub fn bar(ui: &mut egui::Ui, chosen: &mut Option<DetectTab>, detected: &[Detected]) -> DetectTab {
-    let tab = ui.horizontal_wrapped(|ui| buttons(ui, chosen, detected)).inner;
+    let tab = ui.horizontal_wrapped(|ui| buttons(ui, chosen, detected, &[])).inner;
     blurb(ui, tab);
     tab
 }
@@ -97,14 +98,20 @@ pub fn blurb(ui: &mut egui::Ui, tab: DetectTab) {
     }
 }
 
-/// One line naming the searches the last scan left out, so a short list isn't taken for all there
-/// is. It is a live region: it appears when the scan ends, away from keyboard focus. Nothing is
-/// drawn when every part answered.
-pub(crate) fn left_out_line<'a>(ui: &mut egui::Ui, left_out: impl IntoIterator<Item = &'a LeftOut>) {
+/// The tab a search belongs to: where [`tab_of`] would list what it finds.
+fn tab_of_part(part: &Part) -> DetectTab {
+    if part.finds_agents() { DetectTab::Harnesses } else { DetectTab::Providers }
+}
+
+/// One line naming the searches of `tab` that the last scan left out, so a short list isn't taken for
+/// all there is. It is a live region: it appears when the scan ends, away from keyboard focus. Nothing
+/// is drawn when each of the tab's searches answered.
+pub(crate) fn left_out_line(ui: &mut egui::Ui, left_out: &[LeftOut], tab: DetectTab) {
     use crate::i18n::{tr, trf};
     let searches: Vec<String> = left_out
-        .into_iter()
-        .map(|d| match &d.part {
+        .iter()
+        .filter(|l| tab_of_part(&l.part) == tab)
+        .map(|l| match &l.part {
             Part::AgentSearch => tr("coding agents other than OpenCode"),
             Part::OpenCodeSearch => "OpenCode".to_string(),
             Part::LocalServer { base, .. } => trf("the server at {address}", &[("address", base)]),
@@ -113,16 +120,19 @@ pub(crate) fn left_out_line<'a>(ui: &mut egui::Ui, left_out: impl IntoIterator<I
     if searches.is_empty() {
         return;
     }
-    let line = trf("Some searches didn't finish, so this list may be incomplete: {searches}. Search again to retry.", &[("searches", &searches.join(", "))]);
+    let line = trf("Some searches didn't finish, so something may be missing: {searches}.", &[("searches", &searches.join(", "))]);
     let t = crate::theme::Tokens::get(ui.ctx());
     let shown = ui.add(egui::Label::new(egui::RichText::new(line).color(t.text_dim)).wrap());
     shown.ctx.accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
 }
 
 /// Draw the tab buttons in the caller's layout, so adjacent actions share its spacing and wrapping.
-pub fn buttons(ui: &mut egui::Ui, chosen: &mut Option<DetectTab>, detected: &[Detected]) -> DetectTab {
+pub fn buttons(ui: &mut egui::Ui, chosen: &mut Option<DetectTab>, detected: &[Detected], left_out: &[LeftOut]) -> DetectTab {
     let (providers, harnesses) = counts(detected);
-    let showing = resolve(*chosen, providers, harnesses);
+    // An agent may be there when its search gave no answer, so that counts towards the first choice:
+    // the coding agents' tab then opens first, where [`left_out_line`] names the search.
+    let agent_unsearched = left_out.iter().any(|l| tab_of_part(&l.part) == DetectTab::Harnesses);
+    let showing = resolve(*chosen, providers, harnesses + usize::from(agent_unsearched));
     // Coding agents first: many need no key, and a key is what people thought they had to find.
     let tabs = [DetectTab::Harnesses, DetectTab::Providers, DetectTab::Custom];
     let labels =

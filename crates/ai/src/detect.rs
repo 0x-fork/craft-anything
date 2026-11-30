@@ -350,7 +350,7 @@ pub enum Part {
     AgentSearch,
     /// The search for OpenCode on `PATH`, with the version probes that pick one.
     OpenCodeSearch,
-    /// The probe of one local server.
+    /// The probe of one local server. For a valid address, `base` has no user name, password or query.
     LocalServer { label: String, base: String },
 }
 
@@ -423,6 +423,17 @@ pub struct Detection {
     pub left_out: Vec<LeftOut>,
 }
 
+/// `base` as a left-out server is shown: for a valid address, without the `user:password@`, the query
+/// and the fragment that one in a person's OpenCode settings can hold. The app shows it, and can have
+/// it read aloud.
+fn shown_address(base: &str) -> String {
+    let Some((scheme, rest)) = base.split_once("://") else { return base.to_string() };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let shown = format!("{scheme}://{host}{path}");
+    shown.split(['?', '#']).next().unwrap_or_default().to_string()
+}
+
 /// What a part sends: its number and its answer, or `None` when it panicked.
 type PartAnswer = (usize, Option<Vec<Detected>>);
 
@@ -476,7 +487,7 @@ pub fn detect_report() -> Detection {
         }
     };
     for (i, (label, base)) in local_servers().into_iter().enumerate() {
-        let part = Part::LocalServer { label: label.clone(), base: base.clone() };
+        let part = Part::LocalServer { label: label.clone(), base: shown_address(&base) };
         spawn(i + 10, part, Box::new(move || probe_local(&label, &base).into_iter().collect()));
     }
     // Keep pure filesystem CLI lookups separate from OpenCode's version probe (#1111) so a slow
@@ -860,6 +871,14 @@ mod tests {
         let (answers, left_out) = gather(&rx, vec![(5, Part::AgentSearch)], Instant::now(), wait);
         assert!(answers.is_empty());
         assert_eq!(left_out, [LeftOut { part: Part::AgentSearch, why: Why::Ended }]);
+    }
+
+    /// A left-out server's address is shown on screen, so it carries no secret.
+    #[test]
+    fn a_shown_address_holds_no_password_or_query() {
+        assert_eq!(shown_address("http://u:p@ss@ollama:11434/v1"), "http://ollama:11434/v1");
+        assert_eq!(shown_address("http://u:p?w@gpu.lan/v1?key=k#f"), "http://gpu.lan/v1");
+        assert_eq!(shown_address("http://[::1]:8080/a@b"), "http://[::1]:8080/a@b", "an @ in the path stays");
     }
 
     #[test]
