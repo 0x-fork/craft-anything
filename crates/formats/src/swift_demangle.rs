@@ -2152,7 +2152,8 @@ impl<'a> D<'a> {
                 // requirement (`A == B` / `A.X == B`); the next byte is then
                 // the parameter marker, as for a conformance requirement.
                 let same_type = matches!(kind, b's' | b't' | b'T');
-                let param_marker = if same_type { self.next()? } else { kind };
+                let member_conf = matches!(kind, b'p' | b'P');
+                let param_marker = if same_type || member_conf { self.next()? } else { kind };
                 let (param, depth, idx) = match param_marker {
                     b'z' => ("A".to_string(), 0, 0),
                     b'_' => ("B".into(), 0, 1),
@@ -2175,16 +2176,16 @@ impl<'a> D<'a> {
                 };
                 // Only a depth-0 parameter is one of the signature's own listed parameters.
                 self.note_param(if depth == 0 { idx } else { 0 });
-                let members = if same_type {
+                let members = if same_type || member_conf {
                     let mut ms = Vec::new();
                     match kind {
-                        b't' => {
+                        b't' | b'p' => {
                             if !self.assoc_name_on_top() {
                                 return Err("associated type name for Rt".into());
                             }
                             ms.push(self.pop_assoc_name()?);
                         }
-                        b'T' => {
+                        b'T' | b'P' => {
                             while self.assoc_name_on_top() || matches!(self.stack.last(), Some(N::FirstMarker)) {
                                 if matches!(self.stack.last(), Some(N::FirstMarker)) {
                                     let _ = self.stack.pop();
@@ -2198,7 +2199,7 @@ impl<'a> D<'a> {
                         _ => {}
                     }
                     ms.reverse();
-                    if matches!(kind, b't' | b'T') && !ms.is_empty() {
+                    if matches!(kind, b't' | b'T' | b'p' | b'P') && !ms.is_empty() {
                         let mut left = N::Param(depth, idx);
                         for m in &ms {
                             left = N::Member { base: Box::new(left), name: m.clone() };
@@ -2220,6 +2221,8 @@ impl<'a> D<'a> {
                     } else {
                         format!("{param}.{} == {}", members.join("."), render(&proto, 0))
                     }
+                } else if member_conf && !members.is_empty() {
+                    format!("{param}.{}: {}", members.join("."), render(&proto, 0))
                 } else {
                     format!("{param}: {}", render(&proto, 0))
                 };
