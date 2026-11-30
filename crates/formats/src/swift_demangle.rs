@@ -2209,7 +2209,11 @@ impl<'a> D<'a> {
                 } else {
                     Vec::new()
                 };
-                let proto = self.pop_type()?;
+                // A conformance requirement's right operand is a protocol, which `swift-demangle`
+                // also takes written out as a plain name with its module (`s16TextOutputStream` for
+                // `A: Swift.TextOutputStream`) instead of a protocol kind letter. The right operand
+                // of a same-type requirement is a type, so that branch stays strict.
+                let proto = if same_type { self.pop_type()? } else { self.pop_protocol()? };
                 let text = if same_type {
                     if members.is_empty() {
                         format!("{param} == {}", render(&proto, 0))
