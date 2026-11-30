@@ -400,7 +400,14 @@ impl<'a> Marshal<'a> {
                 let parts = if kind == b'x' { 2 } else { 1 };
                 for _ in 0..parts {
                     let n = usize::from(self.byte()?);
-                    self.take(n)?;
+                    let raw = self.take(n)?;
+                    // CPython's r_float_str converts the (NUL-terminated) text
+                    // with PyOS_string_to_double and raises ValueError on failure.
+                    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    let text = std::str::from_utf8(&raw[..end]).map_err(|_| bad("could not convert string to float"))?;
+                    if text.parse::<f64>().is_err() {
+                        return Err(bad(&format!("could not convert string to float: '{text}'")));
+                    }
                 }
                 Ok(self.simple(flagged, Value::Other))
             }
@@ -1171,6 +1178,18 @@ mod tests {
         assert_eq!(read_value(&wide, None).unwrap().value, Value::Other);
         assert!(read_value(b"c", None).is_err(), "code objects need a layout");
         assert!(read_value(&[0x7e], None).is_err());
+    }
+
+    #[test]
+    fn textual_floats_and_complexes_are_validated() {
+        // Malformed textual floats ('f'/'x', marshal versions 0-1) are rejected,
+        // matching CPython's marshal.loads.
+        assert!(read_value(&[b'f', 0], None).is_err(), "empty float text");
+        assert!(read_value(&[b'f', 3, b'a', b'b', b'c'], None).is_err(), "non-numeric float text");
+        assert!(read_value(&[b'x', 0, 0], None).is_err(), "empty complex float text");
+        // Well-formed text is still accepted.
+        assert!(read_value(&[b'f', 3, b'1', b'.', b'5'], None).is_ok(), "valid float text");
+        assert!(read_value(&[b'x', 1, b'0', 1, b'0'], None).is_ok(), "valid complex text");
     }
 
     #[test]
