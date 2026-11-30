@@ -2031,7 +2031,9 @@ Gaps found while using the app for real projects.
       and failed on use. Offer an optional call of one tool the person picks, saying it runs it
 - [x] Let the prompt box grow with the draft and scroll internally only after it reaches its height limit
       — claimed: bimgeek, branch bugfix/r2.9-prompt-box-sizing
-- [ ] Keep the Project controls visible when a tall pinned plan fills the smallest window, even with a short draft
+- [x] Keep the Project controls visible when a tall pinned plan fills the smallest window, even with a short draft:
+      the plan's steps get only the height the feed's minimum and the rest of the composer leave, and
+      scroll inside it. At 200% zoom the composer still scrolls without a plan, as before
 - [x] Each project chooses, per kind of action, what the builder's approvals get (allow, ask or
       refuse): reading the web, commands, files outside the project, pushing and publishing,
       deleting outside the project, system changes, other tools. Unset kinds follow Auto mode as
@@ -4378,6 +4380,9 @@ Owner: open · Status: in progress
 
 - [x] Swift parameter pack and value pack types decode: `Qp` becomes `repeat …`, a pack-element list becomes `Pack{…}` (including `Pack{}`), and pack element types pass through. Before, all of these were rejected as “unsupported associated type”.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-packs
+- [x] Parse Electron ASAR header JSON with serde_json's recursion limit disabled and a bounded nesting guard, so archives nested ~62 levels deep (each directory costing two JSON containers) are listed with all 63 entries instead of `BadJson("recursion limit exceeded")`; deeper archives are still refused as hostile input.
+      — claimed: Chr0mium24, branch bugfix/r3.12-header-json-is-parsed-with-serde-json-s-defau
+
 - [x] Directory nodes in Electron ASAR archives now carry the header's optional `unpacked` flag instead of always `false`, so an `asar pack --unpack-dir nat` header with `{"files":{"nat":{"unpacked":true,"files":{...}}}}` yields `AsarEntry { path: "nat", kind: Directory, unpacked: true }`.
       — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
 ### R3.13 Web inspection correctness

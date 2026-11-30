@@ -3610,6 +3610,26 @@ fn a_long_draft_leaves_send_visible_below_the_plan_in_a_short_window() {
     assert!(after.bottom() <= 650.0, "Send stays in the window: {after:?}");
 }
 
+/// The smallest window: a tall pinned plan gives up its room before the
+/// prompt box's controls are scrolled out of sight, even with a short draft.
+#[test]
+fn a_tall_plan_leaves_the_project_controls_in_sight_in_the_smallest_window() {
+    use craft_anything_ui_egui::state::{FeedItem, PlanStatus, PlanStep};
+    let mut h = harness_sized(egui::vec2(760.0, 520.0), || {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut app);
+        let steps = (1..=40).map(|n| PlanStep { text: format!("Step {n}"), doing: String::new(), status: PlanStatus::Todo }).collect();
+        app.state.feed.push(FeedItem::Plan(steps));
+        app
+    });
+    h.run_steps(8);
+    let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("project-composer-clip"))).expect("the composer viewport was recorded");
+    for label in ["Send (Enter)", "Approvals", "Change it", "Just ask"] {
+        let rect = h.get_by_label(label).rect();
+        assert!(clip.contains_rect(rect), "{label} at {rect:?} is scrolled out of the composer {clip:?}");
+    }
+}
+
 #[test]
 fn nothing_blinks_over_the_text_while_typing() {
     use craft_anything_engine::workspace::{TargetRef, Workspace};
