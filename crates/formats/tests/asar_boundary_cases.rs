@@ -81,6 +81,19 @@ fn empty_dot_backslash_and_nul_names_are_rejected() {
 }
 
 #[test]
+fn deeply_nested_archive_parses_instead_of_rejecting_json() {
+    let mut files = json!({"leaf.txt": {"size": 0, "offset": "0"}});
+    for _ in 0..62 {
+        files = json!({"d": {"files": files}});
+    }
+    let bytes = archive_from_value(files);
+    let archive = asar::parse(&bytes, 10_000).expect("deeply nested header must parse");
+    assert!(!archive.truncated);
+    // 62 directory entries plus the leaf file.
+    assert_eq!(archive.entries.len(), 63);
+}
+
+#[test]
 fn invalid_utf8_header_bytes_decode_lossily_like_electron() {
     // Invalid UTF-8 byte (0xFF) inside the filename becomes U+FFFD, matching
     // Electron's Buffer.toString("utf8").
