@@ -7,6 +7,11 @@ fn dm(symbol: &str) -> String {
 }
 
 #[test]
+fn generic_specialization_serialized_q5_decode() {
+    assert_eq!(dm("_$sSa5countSivgs5UInt8V_Tgq5"), "generic specialization <serialized, Swift.UInt8> of Swift.Array.count.getter : Swift.Int");
+}
+
+#[test]
 fn generic_specialization_symbols_from_the_corpus_decode() {
     assert_eq!(dm("_$sSa5countSivgs5UInt8V_Tg5"), "generic specialization <Swift.UInt8> of Swift.Array.count.getter : Swift.Int");
     assert_eq!(dm("_$sSa15reserveCapacityyySiFSf_Tg5"), "generic specialization <Swift.Float> of Swift.Array.reserveCapacity(Swift.Int) -> ()");
@@ -63,4 +68,13 @@ fn malformed_generic_specialization_is_invalid() {
     for symbol in ["_$sSa5countSivgs5UInt8V_Tg", "_$sSa5countSivgs5UInt8V_Tgx", "_$sSa5countSivg_Tg5", "_$s4main3fooyyFSiN_Tg5", "_$s4main3fooyxxFSiNSg_Tg5"] {
         assert_eq!(demangle(symbol).status, Status::Invalid, "{symbol}");
     }
+}
+
+#[test]
+fn generic_specialization_multiple_type_arguments_decode() {
+    assert_eq!(dm("_$sSDyq_SgxcisSS_ypTg5"), "generic specialization <Swift.String, Any> of Swift.Dictionary.subscript.setter : (A) -> B?");
+    assert_eq!(
+        dm("_$sSDyq_Sgxcis10Foundation14URLResourceKeyV_ypTg5"),
+        "generic specialization <Foundation.URLResourceKey, Any> of Swift.Dictionary.subscript.setter : (A) -> B?"
+    );
 }
