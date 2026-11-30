@@ -3331,6 +3331,13 @@ Owner: open · Status: in progress
       text, their leading number (zero when none starts them) is negated, and the column's
       affinity applied, so a REAL column reads 0.0 and a TEXT column '0'.
       — claimed: Chr0mium24, branch bugfix/r3.12-apply-numeric-coercion-to-a-bare-signed-blob
+- [x] Keep the integer result of a signed quoted DEFAULT whose text is an integral float:
+      `DEFAULT -'1e3'` on a BLOB or untyped column fills an old (pre-ALTER) row with INTEGER -1000
+      instead of REAL -1000.0, TEXT keeps '-1000', and REAL keeps -1000.0; an integral float only
+      stays an integer inside ±2^51 (so `DEFAULT -'2251799813685248.0'` stays REAL -2.25e15
+      while `DEFAULT -'-2251799813685248.0'` becomes INTEGER 2251799813685248), as SQLite's
+      old-row default application does.
+      — claimed: Chr0mium24, branch bugfix/r3.12-keep-the-integer-result-of-a-signed-quoted-de
 - [x] Whole numbers in SQLite REAL columns read as REAL: SQLite stores a REAL with no fractional
       part as an integer and turns it back into a REAL when it reads the column, so a REAL, FLOAT
       or DOUBLE column holding 1.0 shows 1.0 instead of 1.
