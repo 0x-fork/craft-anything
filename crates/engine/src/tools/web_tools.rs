@@ -7,7 +7,7 @@ use super::artifact_tools::{
     unlisted_note, unlisted_under, walk_dir, write_new_file,
 };
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use craft_anything_analysis::web_har::{HarOptions, inspect_har};
+use craft_anything_analysis::web_har::{HarOptions, contains_hidden_value, inspect_har};
 use craft_anything_analysis::web_openapi::export_openapi;
 use craft_anything_analysis::web_scripts::{
     ExtractedScripts, ScriptBudget, parse_map, plan_layout, scripts_from_capture_within, scripts_from_har_within, trace_location,
@@ -326,7 +326,9 @@ fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let limit = p.limit.clamp(1, 1000);
     let opts = HarOptions { hidden_values: p.hidden_values.clone(), offset: p.offset, limit, record_numbers: p.record_numbers.clone(), max_entries: 500_000 };
     let r = inspect_har(&bytes, &opts).map_err(|e| {
-        ToolError::new(ErrorCode::GarbledOutput, format!("{}: {e}", path.display()))
+        let shown = path.to_string_lossy();
+        let shown = if contains_hidden_value(&shown, &p.hidden_values) { "capture" } else { &shown };
+        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}"))
             .with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
     })?;
     let total = r["entries_total"].as_u64().unwrap_or(0);
@@ -334,7 +336,7 @@ fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let file_digest = sha256_hex(&bytes);
     // A file whose digest is itself a declared secret must not leak through the subject.
     let digest_is_secret = p.hidden_values.contains(&file_digest);
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !p.hidden_values.iter().any(|s| !s.is_empty() && n.contains(s.as_str())));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !contains_hidden_value(n, &p.hidden_values));
     let summary = format!(
         "{} requests to {} host(s); {} API operation(s); statuses {}.",
         r["summary"]["entries"],
@@ -391,7 +393,9 @@ fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let p: OpenApiExportParams = parse_params(params)?;
     let (path, bytes) = read_har_file(&p.path, p.format)?;
     let r = export_openapi(&bytes, &p.hidden_values, &p.literal_segments, 500_000).map_err(|e| {
-        ToolError::new(ErrorCode::GarbledOutput, format!("{}: {e}", path.display()))
+        let shown = path.to_string_lossy();
+        let shown = if contains_hidden_value(&shown, &p.hidden_values) { "capture" } else { &shown };
+        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}"))
             .with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
     })?;
     let docs = r["documents"].as_array().map_or(0, Vec::len);
@@ -399,7 +403,7 @@ fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let read = r["entries_read"].as_u64().unwrap_or(0);
     let file_digest = sha256_hex(&bytes);
     let digest_is_secret = p.hidden_values.contains(&file_digest);
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !p.hidden_values.iter().any(|s| !s.is_empty() && n.contains(s.as_str())));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !contains_hidden_value(n, &p.hidden_values));
     let skipped = r["entries_skipped"]["unsupported_method"].as_u64().unwrap_or(0) + r["entries_skipped"]["no_host"].as_u64().unwrap_or(0);
     let truncated = r["truncated"].as_bool().unwrap_or(false);
     let r_rejected = r["literal_segments"]["rejected_as_hidden_values"].as_u64().unwrap_or(0);
@@ -1055,6 +1059,7 @@ mod tests {
         std::fs::write(&hp, serde_json::to_vec(&har).unwrap()).unwrap();
         let e = Engine::new(crate::testing::session());
         let r = call(&e, "web_openapi_export", json!({"path": hp, "literal_segments": ["api", "notes"]})).unwrap();
+        assert_eq!(r["subject"]["name"], "cap.har");
         assert!(r["result"]["documents"][0]["openapi"]["paths"]["/api/notes/{n}"].is_object());
         let hidden = call(&e, "web_openapi_export", json!({"path": hp, "literal_segments": ["api", "notes"], "hidden_values": ["notes"]})).unwrap();
         assert!(!hidden.to_string().contains("notes"), "{hidden}");
@@ -1068,6 +1073,30 @@ mod tests {
         let mitm = dir.path().join("flows.mitm");
         std::fs::write(&mitm, b"\x00\x01binary").unwrap();
         assert_eq!(call(&e, "web_openapi_export", json!({"path": mitm})).unwrap_err().code, ErrorCode::FeatureMissing);
+    }
+
+    #[test]
+    fn capture_paths_do_not_expose_hidden_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private%40example.com.har");
+        let e = Engine::new(crate::testing::session());
+        for id in ["web_openapi_export", "web_recording_show"] {
+            std::fs::write(&path, b"{invalid").unwrap();
+            let err = call(&e, id, json!({"path": path, "hidden_values": ["private@example.com"]})).unwrap_err();
+            assert!(!format!("{err:?}").contains("private%40example.com"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn capture_filename_does_not_expose_encoded_hidden_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private%40example.com.har");
+        let e = Engine::new(crate::testing::session());
+        for id in ["web_openapi_export", "web_recording_show"] {
+            std::fs::write(&path, b"{\"log\":{\"version\":\"1.2\",\"entries\":[]}}").unwrap();
+            let result = call(&e, id, json!({"path": path, "hidden_values": ["private@example.com"]})).unwrap();
+            assert!(!result.to_string().contains("private%40example.com"), "{result}");
+        }
     }
 
     #[test]

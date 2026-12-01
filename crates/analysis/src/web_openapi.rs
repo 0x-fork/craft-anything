@@ -10,7 +10,7 @@
 //! observation. Fields inside arrays are never `required`: the outline merges array elements, so
 //! per-element presence is unknown.
 
-use crate::web_har::{HarOptions, Redactor, decode_query_name, inspect_har};
+use crate::web_har::{HarOptions, Redactor, decode_query_name, inspect_har, path_template, split_url};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,10 +85,34 @@ pub fn documents_from_inspection(inspection: &Value, literal_segments: &[String]
         if acc.scheme.is_empty() {
             acc.scheme = str_of(e, "url").split("://").next().filter(|s| str_of(e, "url").contains("://") && !s.is_empty()).unwrap_or("").to_string();
         }
-        let (path, params) = openapi_path(str_of(e, "path_template"), literal_segments);
+        let (_, _, raw_path, _, _) = split_url(str_of(e, "url"));
+        let template = raw_path.split('/').map(|s| if is_route_literal(s, literal_segments) { s.to_string() } else { path_template(s) }).collect::<Vec<_>>().join("/");
+        let (mut path, mut params) = openapi_path(&template, literal_segments);
+        let shape = |p: &str| p.split('/').map(|s| if s.starts_with('{') && s.ends_with('}') { "{}" } else { s }).collect::<Vec<_>>().join("/");
+        if let Some(existing) = acc.path_shapes.get(&shape(&path)) {
+            path = existing.clone();
+            for (param, name) in params.iter_mut().zip(path.split('/').filter_map(|s| s.strip_prefix('{').and_then(|s| s.strip_suffix('}')))) {
+                param["name"] = json!(name);
+            }
+        } else {
+            acc.path_shapes.insert(shape(&path), path.clone());
+        }
         let op = acc.ops.entry((path, method)).or_default();
         if op.path_params.is_empty() {
             op.path_params = params;
+        } else {
+            for (old, new) in op.path_params.iter_mut().zip(params) {
+                if old["schema"] != new["schema"] {
+                    let schema = &mut old["schema"];
+                    if let Some(variants) = schema.get_mut("anyOf").and_then(Value::as_array_mut) {
+                        if !variants.contains(&new["schema"]) {
+                            variants.push(new["schema"].clone());
+                        }
+                    } else {
+                        *schema = json!({"anyOf": [schema.clone(), new["schema"].clone()]});
+                    }
+                }
+            }
         }
         op.add(e);
     }
@@ -109,6 +133,7 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
 struct HostAcc {
     scheme: String,
     ops: BTreeMap<(String, String), OpAcc>,
+    path_shapes: BTreeMap<String, String>,
 }
 
 impl HostAcc {
@@ -155,6 +180,9 @@ fn openapi_path(template: &str, allowed: &[String]) -> (String, Vec<Value>) {
     let segments: Vec<String> = template
         .split('/')
         .map(|seg| {
+            if is_route_literal(seg, allowed) {
+                return seg.to_string();
+            }
             let (name, schema) = match seg {
                 "{n}" | "{uuid}" | "{hex}" | "{date}" => {
                     let (bare, schema) = match seg {
@@ -167,7 +195,6 @@ fn openapi_path(template: &str, allowed: &[String]) -> (String, Vec<Value>) {
                     *count += 1;
                     (if *count == 1 { bare.to_string() } else { format!("{bare}_{count}") }, schema)
                 }
-                _ if is_route_literal(seg, allowed) => return seg.to_string(),
                 _ => {
                     segment_count += 1;
                     (format!("segment_{segment_count}"), json!({"type": "string"}))
@@ -249,7 +276,8 @@ impl OpAcc {
             let slot = r.by_mime.entry(if mime.is_empty() { "application/json".into() } else { mime }).or_insert(None);
             slot.get_or_insert_with(Node::default).add(&Outline::Json(outline));
         } else if !mime.is_empty() {
-            r.by_mime.entry(mime).or_insert(None);
+            let node = r.by_mime.entry(mime).or_insert_with(|| Some(Node::default())).get_or_insert_with(Node::default);
+            node.seen += 1;
         }
     }
 
@@ -291,7 +319,7 @@ impl OpAcc {
 fn body_shape(body: Option<&Value>) -> Option<(String, Option<Outline<'_>>)> {
     let body = body?;
     match str_of(body, "kind") {
-        "json" => Some(("application/json".into(), body.get("outline").map(Outline::Json))),
+        "json" => Some((body.get("mime").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("application/json").split(';').next().unwrap_or("application/json").trim().to_string(), body.get("outline").map(Outline::Json))),
         kind @ ("form" | "multipart") => {
             let mime = if kind == "form" { "application/x-www-form-urlencoded" } else { "multipart/form-data" };
             Some((mime.into(), Some(Outline::Fields(body.get("fields").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()))))
@@ -324,7 +352,7 @@ impl Node {
             Outline::Fields(names) => {
                 self.types.insert("object");
                 self.objects += 1;
-                for n in names.iter().filter_map(Value::as_str) {
+                for n in names.iter().filter_map(Value::as_str).collect::<BTreeSet<_>>() {
                     self.props.entry(n.to_string()).or_default().leaf("string");
                 }
             }
@@ -390,7 +418,7 @@ impl Node {
         }
         if self.types.contains("object") {
             let props: Map<String, Value> = self.props.iter().map(|(k, n)| (k.clone(), n.schema(false, in_array))).collect();
-            let required: Vec<&String> = self.props.iter().filter(|(_, n)| n.seen == self.objects && self.objects > 0 && !in_array).map(|(k, _)| k).collect();
+            let required: Vec<&String> = self.props.iter().filter(|(_, n)| n.seen == self.objects && self.objects == self.seen && self.objects > 0 && !in_array).map(|(k, _)| k).collect();
             s.insert("properties".into(), Value::Object(props));
             if !required.is_empty() {
                 s.insert("required".into(), json!(required));
@@ -612,5 +640,42 @@ mod tests {
         let schema =
             &doc(&v, "h.test")["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
         assert_eq!(schema["properties"]["id"]["type"], "integer", "{schema}");
+        assert!(schema.get("required").is_none(), "{schema}");
+    }
+
+    #[test]
+    fn listed_numeric_segments_remain_literal() {
+        let v = export_with(&["https://h.test/reports/2026"], &["reports", "2026"]);
+        assert_eq!(path_keys(&v, "h.test"), ["/reports/2026"]);
+    }
+
+    #[test]
+    fn structurally_identical_paths_share_an_operation() {
+        let v = export_with(&["https://h.test/users/42", "https://h.test/users/alice"], &["users"]);
+        let paths = doc(&v, "h.test")["paths"].as_object().unwrap();
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        let op = &paths.values().next().unwrap()["get"];
+        assert_eq!(op["x-observed-samples"], 2);
+        let variants = op["parameters"][0]["schema"]["anyOf"].as_array().unwrap();
+        assert!(variants.contains(&json!({"type":"integer"})) && variants.contains(&json!({"type":"string"})));
+    }
+
+    #[test]
+    fn repeated_form_fields_do_not_imply_required() {
+        let mut node = Node::default();
+        node.add(&Outline::Fields(&[json!("tag"), json!("tag")]));
+        node.add(&Outline::Fields(&[]));
+        assert!(node.schema(true, false).get("required").is_none());
+    }
+
+    #[test]
+    fn json_request_preserves_recorded_media_type() {
+        let har = json!({"log":{"version":"1.2","entries":[{
+            "request":{"method":"POST","url":"https://h.test/a","headers":[],"postData":{"mimeType":"Application/Vnd.Api+Json","text":"{\"id\":1}"}},
+            "response":{"status":200,"headers":[],"content":{"size":0,"mimeType":""}}
+        }]}});
+        let v = export_openapi(har.to_string().as_bytes(), &[], &[], 10).unwrap();
+        let op = &doc(&v, "h.test")["paths"].as_object().unwrap().values().next().unwrap()["post"];
+        assert!(op["requestBody"]["content"]["application/vnd.api+json"].is_object(), "{op}");
     }
 }

@@ -200,6 +200,11 @@ impl Redactor {
     }
 }
 
+/// Whether text contains a declared hidden value or one of its encoded forms.
+pub fn contains_hidden_value(text: &str, values: &[String]) -> bool {
+    Redactor::new(values).contains(text)
+}
+
 /// Split a URL, dropping user-info. Returns (scheme, host, path, query pairs, had_userinfo).
 pub(crate) fn split_url(url: &str) -> (String, String, String, Vec<(String, String)>, bool) {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
@@ -417,7 +422,7 @@ fn body_outline(
         let mut sr = OutlineRedactions { needles: &red.needles, log: Vec::new() };
         let outline = json_outline(&v, 0, &mut sr, pointer);
         red.log.extend(sr.log);
-        return json!({"kind": "json", "bytes": bytes, "outline": outline});
+        return json!({"kind": "json", "bytes": bytes, "outline": outline, "mime": red.text(&format!("{pointer}/mime"), &mime_l)});
     }
     let filter_form_fields = |names: Vec<String>, red: &mut Redactor| -> Vec<String> {
         let mut kept = Vec::with_capacity(names.len());
