@@ -45,8 +45,12 @@ pub fn documents_from_inspection(inspection: &Value) -> Value {
         if acc.scheme.is_empty() {
             acc.scheme = str_of(e, "url").split("://").next().filter(|s| str_of(e, "url").contains("://") && !s.is_empty()).unwrap_or("").to_string();
         }
-        let template = str_of(e, "path_template");
-        acc.ops.entry((template.to_string(), method)).or_default().add(e);
+        let (path, params) = openapi_path(str_of(e, "path_template"));
+        let op = acc.ops.entry((path, method)).or_default();
+        if op.path_params.is_empty() {
+            op.path_params = params;
+        }
+        op.add(e);
     }
     let documents: Vec<Value> = hosts.iter().map(|(host, acc)| acc.document(host)).collect();
     json!({
@@ -71,12 +75,11 @@ impl HostAcc {
     fn document(&self, host: &str) -> Value {
         let mut paths: Map<String, Value> = Map::new();
         let mut samples = 0u64;
-        for ((template, method), op) in &self.ops {
+        for ((path, method), op) in &self.ops {
             samples += op.samples;
-            let (path, params) = openapi_path(template);
-            let item = paths.entry(path).or_insert_with(|| json!({}));
+            let item = paths.entry(path.clone()).or_insert_with(|| json!({}));
             if let Some(item) = item.as_object_mut() {
-                item.insert(method.clone(), op.operation(&params));
+                item.insert(method.clone(), op.operation(&op.path_params));
             }
         }
         let mut doc = json!({
@@ -91,24 +94,37 @@ impl HostAcc {
     }
 }
 
-/// Turn a `web_har` path template into an OpenAPI path and its parameters. Repeated placeholders
-/// get distinct names (`{n}`, `{n_2}`).
+/// A segment that can be written as is: a lowercase route word such as `api`, `v2`, `users` or
+/// `swagger.json`. Anything else (mixed case, `@`, digits inside a word, long runs, other
+/// punctuation) may be a person's value or a token, so it becomes a placeholder.
+fn is_route_literal(seg: &str) -> bool {
+    if seg.is_empty() {
+        return true;
+    }
+    let version = seg.strip_prefix('v').is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    let word = seg.bytes().next().is_some_and(|b| b.is_ascii_lowercase()) && seg.bytes().all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'-' | b'.'));
+    seg.len() <= 32 && (word || version)
+}
+
+/// Turn a `web_har` path template into an OpenAPI path and its parameters. Placeholders and
+/// segments that are not route literals become parameters; repeats get distinct names (`{n}`,
+/// `{n_2}`, `{segment}`).
 fn openapi_path(template: &str) -> (String, Vec<Value>) {
     let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
     let mut params = Vec::new();
     let segments: Vec<String> = template
         .split('/')
         .map(|seg| {
-            let schema = match seg {
-                "{n}" => json!({"type": "integer"}),
-                "{uuid}" => json!({"type": "string", "format": "uuid"}),
-                "{hex}" => json!({"type": "string"}),
-                "{date}" => json!({"type": "string", "format": "date"}),
-                _ => return seg.to_string(),
+            let (bare, schema) = match seg {
+                "{n}" => ("n", json!({"type": "integer"})),
+                "{uuid}" => ("uuid", json!({"type": "string", "format": "uuid"})),
+                "{hex}" => ("hex", json!({"type": "string"})),
+                "{date}" => ("date", json!({"type": "string", "format": "date"})),
+                _ if is_route_literal(seg) => return seg.to_string(),
+                _ => ("segment", json!({"type": "string"})),
             };
-            let count = seen.entry(seg).or_insert(0);
+            let count = seen.entry(bare).or_insert(0);
             *count += 1;
-            let bare = seg.trim_matches(['{', '}']);
             let name = if *count == 1 { bare.to_string() } else { format!("{bare}_{count}") };
             params.push(json!({"name": name, "in": "path", "required": true, "schema": schema}));
             format!("{{{name}}}")
@@ -121,6 +137,7 @@ fn openapi_path(template: &str) -> (String, Vec<Value>) {
 #[derive(Default)]
 struct OpAcc {
     samples: u64,
+    path_params: Vec<Value>,
     query: BTreeMap<String, u64>,
     request: BodyAcc,
     responses: BTreeMap<String, ResponseAcc>,
@@ -156,10 +173,8 @@ impl OpAcc {
         r.samples += 1;
         let mime = str_of(e, "response_mime").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if let Some(outline) = e.get("response_body").and_then(|b| b.get("outline")) {
-            let slot = r.by_mime.entry(if mime.is_empty() { "application/json".into() } else { mime }).or_insert_with(|| Some(Node::default()));
-            if let Some(node) = slot {
-                node.add(&Outline::Json(outline));
-            }
+            let slot = r.by_mime.entry(if mime.is_empty() { "application/json".into() } else { mime }).or_insert(None);
+            slot.get_or_insert_with(Node::default).add(&Outline::Json(outline));
         } else if !mime.is_empty() {
             r.by_mime.entry(mime).or_insert(None);
         }
@@ -383,5 +398,36 @@ mod tests {
     #[test]
     fn a_capture_that_is_not_har_is_an_error() {
         assert!(export_openapi(b"not json", &[], 10).is_err());
+    }
+
+    #[test]
+    fn path_segments_that_are_values_never_reach_the_document() {
+        let har = r#"{"log":{"version":"1.2","entries":[
+          {"request":{"method":"GET","url":"https://h.test/api/v1/users/alice@example.com/orders/Zk3Qw9TokenAbc","headers":[]},
+           "response":{"status":200,"headers":[],"content":{"size":0,"mimeType":""}}},
+          {"request":{"method":"GET","url":"https://h.test/api/v1/users/bob@example.com/orders/Pq8Lm2OtherTok","headers":[]},
+           "response":{"status":200,"headers":[],"content":{"size":0,"mimeType":""}}}
+        ]}}"#;
+        let v = export_openapi(har.as_bytes(), &[], 100).unwrap();
+        let text = v.to_string();
+        for leak in ["alice", "bob", "example.com", "Zk3Qw9", "Pq8Lm2"] {
+            assert!(!text.contains(leak), "{leak} leaked: {text}");
+        }
+        let paths = doc(&v, "h.test")["paths"].as_object().unwrap();
+        assert_eq!(paths.keys().collect::<Vec<_>>(), ["/api/v1/users/{segment}/orders/{segment_2}"]);
+        assert_eq!(paths.values().next().unwrap()["get"]["x-observed-samples"], 2);
+    }
+
+    #[test]
+    fn a_later_outline_fills_a_schema_after_a_response_without_one() {
+        let har = r#"{"log":{"version":"1.2","entries":[
+          {"request":{"method":"GET","url":"https://h.test/thing","headers":[]},
+           "response":{"status":200,"headers":[],"content":{"size":0,"mimeType":"application/json"}}},
+          {"request":{"method":"GET","url":"https://h.test/thing","headers":[]},
+           "response":{"status":200,"headers":[],"content":{"size":9,"mimeType":"application/json","text":"{\"id\":1}"}}}
+        ]}}"#;
+        let v = export_openapi(har.as_bytes(), &[], 100).unwrap();
+        let schema = &doc(&v, "h.test")["paths"]["/thing"]["get"]["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["properties"]["id"]["type"], "integer", "{schema}");
     }
 }
