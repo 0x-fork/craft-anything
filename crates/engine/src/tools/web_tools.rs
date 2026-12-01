@@ -59,7 +59,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "web_openapi_export",
             title: "Export the observed API as OpenAPI",
-            summary: "Write the backend API a HAR capture observed as one OpenAPI 3.1 document per host: one operation per method and path template, with query parameters, request and response shapes by status. A field is required only if it appeared in every sample, and every operation and field keeps its sample count (x-observed-samples). Shapes only: no body value, cookie or credential is kept, and a path segment stays literal only if it is an API version (v1, v2), one of a built-in list of common route words (api, auth, users, orders, search, settings, ...) or a word you pass in literal_segments; every other segment, such as a user name or an id, becomes a {segment} parameter, however often it appears. Secrets the caller names are redacted. It describes what was seen once, not the full server API.",
+            summary: "Write the backend API a HAR capture observed as one OpenAPI 3.1 document per host: one operation per method and path template, with query parameters, request and response shapes by status. A field is required only if it appeared in every sample, and every operation and field keeps its sample count (x-observed-samples). Shapes only: no body value, cookie or credential is kept, and every path segment becomes a {segment_1}, {segment_2}... parameter, versions and common words included, unless you list it in literal_segments; a listed word that matches a hidden value is dropped and only counted. Secrets the caller names are redacted. It describes what was seen once, not the full server API.",
             beginner: "Turn a saved recording of an app's network traffic into an API description other tools can read, without exposing passwords or personal data.",
             toolset: Toolset::Formats,
             effects: Effects::EVIDENCE,
@@ -381,8 +381,8 @@ pub struct OpenApiExportParams {
     /// Values to redact wherever they appear (tokens, emails, ids). Only their count is recorded.
     #[serde(default)]
     pub hidden_values: Vec<String>,
-    /// Route words to keep in paths besides API versions and the built-in common words (for
-    /// example your product's own `acme-portal`). Every other path segment becomes `{segment}`.
+    /// Path segments to keep as written (for example `api`, `v1`, `users`). Every other segment
+    /// becomes `{segment_N}`. An entry that matches a hidden value is dropped and only counted.
     #[serde(default)]
     pub literal_segments: Vec<String>,
 }
@@ -402,6 +402,7 @@ fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !p.hidden_values.iter().any(|s| !s.is_empty() && n.contains(s.as_str())));
     let skipped = r["entries_skipped"]["unsupported_method"].as_u64().unwrap_or(0) + r["entries_skipped"]["no_host"].as_u64().unwrap_or(0);
     let truncated = r["truncated"].as_bool().unwrap_or(false);
+    let r_rejected = r["literal_segments"]["rejected_as_hidden_values"].as_u64().unwrap_or(0);
     let coverage = if skipped == 0 && !truncated {
         Coverage { status: CoverageStatus::Complete, examined: Some(read), total: Some(read), next_offset: None }
     } else {
@@ -409,7 +410,7 @@ fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     };
     let mut b =
         EvidenceBuilder::new("web_openapi_export", Subject { kind: "capture".into(), sha256: (!digest_is_secret).then_some(file_digest), name }, env(ctx))
-            .params(json!({"format": "har", "sensitive_value_declarations": p.hidden_values.len(), "literal_segments": p.literal_segments}))
+            .params(json!({"format": "har", "sensitive_value_declarations": p.hidden_values.len(), "literal_segments": r["literal_segments"]["applied"], "literal_segments_rejected_as_hidden_values": r["literal_segments"]["rejected_as_hidden_values"]}))
             .result(r)
             .summary(format!("{operations} operation(s) on {docs} host(s) from {read} request(s)."))
             .confidence(Confidence::Observed)
@@ -1047,7 +1048,12 @@ mod tests {
         let hp = dir.path().join("cap.har");
         std::fs::write(&hp, serde_json::to_vec(&har).unwrap()).unwrap();
         let e = Engine::new(crate::testing::session());
-        let r = call(&e, "web_openapi_export", json!({"path": hp})).unwrap();
+        let r = call(&e, "web_openapi_export", json!({"path": hp, "literal_segments": ["api", "notes"]})).unwrap();
+        assert!(r["result"]["documents"][0]["openapi"]["paths"]["/api/notes/{n}"].is_object());
+        let hidden = call(&e, "web_openapi_export", json!({"path": hp, "literal_segments": ["api", "notes"], "hidden_values": ["notes"]})).unwrap();
+        assert!(!hidden.to_string().contains("notes"), "{hidden}");
+        assert_eq!(hidden["params"]["literal_segments"], json!(["api"]));
+        assert_eq!(hidden["params"]["literal_segments_rejected_as_hidden_values"], 1);
         assert!(!r.to_string().contains("private diary"));
         let doc = &r["result"]["documents"][0]["openapi"];
         let schema = &doc["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
