@@ -86,8 +86,7 @@ pub fn documents_from_inspection(inspection: &Value, literal_segments: &[String]
             acc.scheme = str_of(e, "url").split("://").next().filter(|s| str_of(e, "url").contains("://") && !s.is_empty()).unwrap_or("").to_string();
         }
         let (_, _, raw_path, _, _) = split_url(str_of(e, "url"));
-        let template = raw_path.split('/').map(|s| if is_route_literal(s, literal_segments) { s.to_string() } else { path_template(s) }).collect::<Vec<_>>().join("/");
-        let (mut path, mut params) = openapi_path(&template, literal_segments);
+        let (mut path, mut params) = openapi_path(&raw_path, literal_segments);
         let shape = |p: &str| p.split('/').map(|s| if s.starts_with('{') && s.ends_with('}') { "{}" } else { s }).collect::<Vec<_>>().join("/");
         if let Some(existing) = acc.path_shapes.get(&shape(&path)) {
             path = existing.clone();
@@ -170,22 +169,24 @@ fn is_route_literal(seg: &str, allowed: &[String]) -> bool {
     seg.is_empty() || allowed.iter().any(|w| w == seg)
 }
 
-/// Turn a `web_har` path template into an OpenAPI path and its parameters. Every segment the
-/// caller did not list becomes a parameter: `{segment_1}`, `{segment_2}` by position, and the
-/// shape placeholders `{n}`, `{uuid}`, `{hex}`, `{date}` (repeats: `{n_2}`).
-fn openapi_path(template: &str, allowed: &[String]) -> (String, Vec<Value>) {
+/// Turn a request path into an OpenAPI path and its parameters. Every segment the caller did not
+/// list becomes a parameter: `{segment_1}`, `{segment_2}` by position, and the shape placeholders
+/// `{n}`, `{uuid}`, `{hex}`, `{date}` (repeats: `{n_2}`). Only a segment as written can be listed:
+/// listing `{n}` never keeps the placeholder a listed-nowhere `42` turns into.
+fn openapi_path(raw_path: &str, allowed: &[String]) -> (String, Vec<Value>) {
     let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
     let mut segment_count = 0u32;
     let mut params = Vec::new();
-    let segments: Vec<String> = template
+    let segments: Vec<String> = raw_path
         .split('/')
-        .map(|seg| {
-            if is_route_literal(seg, allowed) {
-                return seg.to_string();
+        .map(|raw| {
+            if is_route_literal(raw, allowed) {
+                return raw.to_string();
             }
-            let (name, schema) = match seg {
+            let seg = path_template(raw);
+            let (name, schema) = match seg.as_str() {
                 "{n}" | "{uuid}" | "{hex}" | "{date}" => {
-                    let (bare, schema) = match seg {
+                    let (bare, schema) = match seg.as_str() {
                         "{n}" => ("n", json!({"type": "integer"})),
                         "{uuid}" => ("uuid", json!({"type": "string", "format": "uuid"})),
                         "{hex}" => ("hex", json!({"type": "string"})),
@@ -258,9 +259,11 @@ struct ResponseAcc {
 impl OpAcc {
     fn add(&mut self, e: &Value) {
         self.samples += 1;
-        let names: BTreeSet<&str> = e.get("query_parameters").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        // A name is counted once per request, as the person who wrote it meant it (`%71` is `q`).
+        let names: BTreeSet<String> =
+            e.get("query_parameters").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(decode_query_name).collect();
         for n in names {
-            *self.query.entry(n.to_string()).or_default() += 1;
+            *self.query.entry(n).or_default() += 1;
         }
         if let Some((mime, node)) = body_shape(e.get("request_body")) {
             self.request.samples += 1;
@@ -320,7 +323,18 @@ impl OpAcc {
 fn body_shape(body: Option<&Value>) -> Option<(String, Option<Outline<'_>>)> {
     let body = body?;
     match str_of(body, "kind") {
-        "json" => Some((body.get("mime").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("application/json").split(';').next().unwrap_or("application/json").trim().to_string(), body.get("outline").map(Outline::Json))),
+        "json" => Some((
+            body.get("mime")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/json")
+                .split(';')
+                .next()
+                .unwrap_or("application/json")
+                .trim()
+                .to_string(),
+            body.get("outline").map(Outline::Json),
+        )),
         kind @ ("form" | "multipart") => {
             let mime = if kind == "form" { "application/x-www-form-urlencoded" } else { "multipart/form-data" };
             Some((mime.into(), Some(Outline::Fields(body.get("fields").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()))))
@@ -420,7 +434,8 @@ impl Node {
         }
         if self.types.contains("object") {
             let props: Map<String, Value> = self.props.iter().map(|(k, n)| (k.clone(), n.schema(false, in_array))).collect();
-            let required: Vec<&String> = self.props.iter().filter(|(_, n)| n.seen == self.objects && self.missing == 0 && self.objects > 0 && !in_array).map(|(k, _)| k).collect();
+            let required: Vec<&String> =
+                self.props.iter().filter(|(_, n)| n.seen == self.objects && self.missing == 0 && self.objects > 0 && !in_array).map(|(k, _)| k).collect();
             s.insert("properties".into(), Value::Object(props));
             if !required.is_empty() {
                 s.insert("required".into(), json!(required));
@@ -521,6 +536,38 @@ mod tests {
         let har = format!(r#"{{"log":{{"version":"1.2","entries":[{}]}}}}"#, entries.join(","));
         let allowed: Vec<String> = allowed.iter().map(|w| w.to_string()).collect();
         export_openapi(har.as_bytes(), &[], &allowed, 100).unwrap()
+    }
+
+    #[test]
+    fn listing_a_placeholder_never_keeps_the_value_it_stands_for() {
+        // `42` is not listed, so it is a parameter even when the caller listed the word `{n}`.
+        let v = export_with(&["https://h.test/42"], &["{n}"]);
+        assert_eq!(path_keys(&v, "h.test"), ["/{n}"]);
+        let params = &doc(&v, "h.test")["paths"]["/{n}"]["get"]["parameters"];
+        assert!(params.as_array().is_some_and(|p| p.iter().any(|p| p["name"] == "n" && p["in"] == "path" && p["required"] == true)), "{params}");
+        // Listing the value as written keeps it.
+        assert_eq!(path_keys(&export_with(&["https://h.test/42"], &["42"]), "h.test"), ["/42"]);
+    }
+
+    #[test]
+    fn a_query_name_is_one_parameter_however_it_was_encoded() {
+        let v = export_with(&["https://h.test/a?q=one", "https://h.test/a?%71=two", "https://h.test/a?q=1&%71=2"], &["a"]);
+        let get = &doc(&v, "h.test")["paths"]["/a"]["get"];
+        let params: Vec<&Value> = get["parameters"].as_array().unwrap().iter().filter(|p| p["in"] == "query").collect();
+        assert_eq!(params.len(), 1, "{params:?}");
+        assert_eq!((params[0]["name"].as_str(), params[0]["required"].clone(), params[0]["x-observed-samples"].clone()), (Some("q"), json!(true), json!(3)));
+    }
+
+    #[test]
+    fn a_form_field_read_from_encoded_text_has_its_decoded_name() {
+        let har = r#"{"log":{"version":"1.2","entries":[
+          {"request":{"method":"POST","url":"https://h.test/f","headers":[],"postData":{"mimeType":"application/x-www-form-urlencoded","text":"first+name=x&first%20name=y&last=z"}},
+           "response":{"status":200,"headers":[],"content":{"size":0,"mimeType":""}}}]}}"#;
+        let v = export_openapi(har.as_bytes(), &[], &["f".to_string()], 10).unwrap();
+        let schema = &doc(&v, "h.test")["paths"]["/f"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"];
+        let mut names: Vec<&str> = schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["first name", "last"], "{schema}");
     }
 
     #[test]
@@ -652,7 +699,8 @@ mod tests {
             {"request":{"method":"GET","url":"https://h.test/a","headers":[]},"response":{"status":200,"headers":[],"content":{"mimeType":"application/json","text":"{\"item\":{\"id\":1}}"}}}
         ]}});
         let v = export_openapi(har.to_string().as_bytes(), &[], &[], 10).unwrap();
-        let schema = &doc(&v, "h.test")["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
+        let schema =
+            &doc(&v, "h.test")["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
         assert_eq!(schema["properties"]["item"]["required"], json!(["id"]), "{schema}");
     }
 

@@ -436,12 +436,16 @@ fn body_outline(
         kept
     };
     if mime_l.contains("x-www-form-urlencoded") {
-        let names: Vec<String> = if params.is_empty() {
+        let from_text = params.is_empty();
+        let names: Vec<String> = if from_text {
             decoded.as_deref().unwrap_or("").split('&').filter_map(|p| p.split('=').next()).filter(|k| !k.is_empty()).map(String::from).take(200).collect()
         } else {
             params.iter().map(|(k, _)| k.clone()).take(200).collect()
         };
-        return json!({"kind": "form", "bytes": bytes, "fields": filter_form_fields(names, red)});
+        // Names read from the encoded text are decoded once, after the hidden-value check on how they were written; HAR `params` already are.
+        let kept = filter_form_fields(names, red);
+        let fields: Vec<String> = if from_text { kept.iter().map(|n| decode_query_name(n)).collect() } else { kept };
+        return json!({"kind": "form", "bytes": bytes, "fields": fields});
     }
     if mime_l.contains("multipart") {
         let names: Vec<String> = params.iter().map(|(k, _)| k.clone()).take(200).collect();

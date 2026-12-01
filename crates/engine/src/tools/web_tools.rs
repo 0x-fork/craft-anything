@@ -307,9 +307,22 @@ fn default_entry_limit() -> usize {
 }
 
 /// Read a capture file and refuse formats the built-in engine does not read.
-fn read_har_file(path_text: &str, format: CaptureFormat) -> Result<(PathBuf, Vec<u8>), ToolError> {
-    let path = abs_path(path_text, "path")?;
-    let bytes = read_capped(&path, 512 * 1024 * 1024)?;
+/// An error from reading the capture that does not repeat a hidden value, which the capture's path
+/// may contain: the code stays, and the words become generic.
+fn without_hidden_values(e: ToolError, hidden: &[String]) -> ToolError {
+    let text = format!("{} {} {:?}", e.message, e.remediation.as_deref().unwrap_or(""), e.details);
+    if !contains_hidden_value(&text, hidden) {
+        return e;
+    }
+    let mut safe = ToolError::new(e.code, "The capture could not be read.");
+    safe.remediation = Some("Check that the capture path is absolute and names a regular file you can read.".into());
+    safe
+}
+
+fn read_har_file(path_text: &str, format: CaptureFormat, hidden: &[String]) -> Result<(PathBuf, Vec<u8>), ToolError> {
+    let (path, bytes) = abs_path(path_text, "path")
+        .and_then(|path| read_capped(&path, 512 * 1024 * 1024).map(|bytes| (path, bytes)))
+        .map_err(|e| without_hidden_values(e, hidden))?;
     let looks_json = bytes.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{');
     let lower = path.to_string_lossy().to_ascii_lowercase();
     let mitm_name = lower.ends_with(".mitm") || lower.ends_with(".flow") || lower.ends_with(".flows");
@@ -322,14 +335,13 @@ fn read_har_file(path_text: &str, format: CaptureFormat) -> Result<(PathBuf, Vec
 
 fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: NetworkCaptureParams = parse_params(params)?;
-    let (path, bytes) = read_har_file(&p.path, p.format)?;
+    let (path, bytes) = read_har_file(&p.path, p.format, &p.hidden_values)?;
     let limit = p.limit.clamp(1, 1000);
     let opts = HarOptions { hidden_values: p.hidden_values.clone(), offset: p.offset, limit, record_numbers: p.record_numbers.clone(), max_entries: 500_000 };
     let r = inspect_har(&bytes, &opts).map_err(|e| {
         let shown = path.to_string_lossy();
         let shown = if contains_hidden_value(&shown, &p.hidden_values) { "capture" } else { &shown };
-        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}"))
-            .with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
+        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}")).with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
     })?;
     let total = r["entries_total"].as_u64().unwrap_or(0);
     let shown = r["entries"].as_array().map_or(0, Vec::len) as u64;
@@ -391,12 +403,11 @@ pub struct OpenApiExportParams {
 
 fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: OpenApiExportParams = parse_params(params)?;
-    let (path, bytes) = read_har_file(&p.path, p.format)?;
+    let (path, bytes) = read_har_file(&p.path, p.format, &p.hidden_values)?;
     let r = export_openapi(&bytes, &p.hidden_values, &p.literal_segments, 500_000).map_err(|e| {
         let shown = path.to_string_lossy();
         let shown = if contains_hidden_value(&shown, &p.hidden_values) { "capture" } else { &shown };
-        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}"))
-            .with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
+        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}")).with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
     })?;
     let docs = r["documents"].as_array().map_or(0, Vec::len);
     let operations: u64 = r["documents"].as_array().into_iter().flatten().filter_map(|d| d["operations"].as_u64()).sum();
@@ -1084,6 +1095,25 @@ mod tests {
             std::fs::write(&path, b"{invalid").unwrap();
             let err = call(&e, id, json!({"path": path, "hidden_values": ["private@example.com"]})).unwrap_err();
             assert!(!format!("{err:?}").contains("private%40example.com"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn capture_read_errors_do_not_expose_hidden_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let missing = dir.path().join("private-name.har");
+        let cases = [("a relative path", json!("private-name/capture.har")), ("a missing file", json!(missing)), ("a folder", json!(dir.path()))];
+        for id in ["web_openapi_export", "web_recording_show"] {
+            for (what, path) in &cases {
+                let hidden = if *what == "a folder" { dir.path().file_name().unwrap().to_string_lossy().into_owned() } else { "private-name".to_string() };
+                let params = json!({"path": path, "hidden_values": [hidden]});
+                let err = call(&e, id, params.clone()).unwrap_err();
+                assert!(!format!("{err:?}").contains(&hidden), "{id}, {what}: {err:?}");
+                // Without the declaration the same call still says what went wrong.
+                let plain = call(&e, id, json!({"path": path})).unwrap_err();
+                assert_eq!(plain.code, err.code, "{id}, {what}: the code is kept");
+            }
         }
     }
 
