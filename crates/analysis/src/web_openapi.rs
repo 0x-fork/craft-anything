@@ -25,9 +25,10 @@ pub fn export_openapi(bytes: &[u8], hidden_values: &[String], literal_segments: 
     // The decision compares canonical forms (see `canonical`), so it does not depend on which
     // spelling the caller chose; the redactor's spellings are checked as well.
     let red = Redactor::new(hidden_values);
-    let hidden: Vec<String> = hidden_values.iter().map(|h| canonical(h)).filter(|h| !h.is_empty()).collect();
+    let hidden: Vec<String> = hidden_values.iter().filter_map(|h| canonical(h)).filter(|h| !h.is_empty()).collect();
     let (applied, rejected): (Vec<&String>, Vec<&String>) = literal_segments.iter().filter(|w| !w.is_empty()).partition(|w| {
-        let word = canonical(w);
+        // A word whose decoding never settles may hide anything: it is rejected.
+        let Some(word) = canonical(w) else { return false };
         let part_of_hidden = !word.is_empty() && hidden.iter().any(|h| h.contains(&word) || word.contains(h.as_str()));
         !red.contains(w) && !part_of_hidden
     });
@@ -39,18 +40,22 @@ pub fn export_openapi(bytes: &[u8], hidden_values: &[String], literal_segments: 
     Ok(result)
 }
 
+/// How many rounds of percent-decoding `canonical` tries.
+const DECODE_ROUNDS: usize = 16;
+
 /// The comparison form of a word: percent-decoded until it stops changing (so double encoding
-/// is undone; `+` counts as a space), lower-cased with Unicode rules, and trimmed.
-fn canonical(word: &str) -> String {
+/// is undone; `+` counts as a space), lower-cased with Unicode rules, and trimmed. `None` when
+/// the word is still changing after `DECODE_ROUNDS` rounds: its real content is unknown.
+fn canonical(word: &str) -> Option<String> {
     let mut current = word.to_string();
-    for _ in 0..16 {
+    for _ in 0..DECODE_ROUNDS {
         let next = decode_query_name(&current);
         if next == current {
             break;
         }
         current = next;
     }
-    current.to_lowercase().trim().to_string()
+    (decode_query_name(&current) == current).then(|| current.to_lowercase().trim().to_string())
 }
 
 /// Build the documents from an `inspect_har` result that holds every entry.
@@ -503,6 +508,17 @@ mod tests {
             assert_eq!(v["literal_segments"]["applied"], json!(["users"]), "{spelling}");
             assert_eq!(v["literal_segments"]["rejected_as_hidden_values"], 1, "{spelling}");
         }
+        // 17 layers of percent-encoding never settle within the round limit; 16 layers do.
+        let layers = |n: usize| (0..n).fold("hello world".to_string(), |w, _| w.replace('%', "%25").replace(' ', "%20"));
+        for (n, rejected) in [(16, 1), (17, 1), (40, 1)] {
+            let v = export_openapi(har.as_bytes(), &["hello world".to_string()], &["users".to_string(), layers(n)], 10).unwrap();
+            assert_eq!(v["literal_segments"]["applied"], json!(["users"]), "{n} layers");
+            assert_eq!(v["literal_segments"]["rejected_as_hidden_values"], rejected, "{n} layers");
+        }
+        // An unrelated word that never settles is rejected too, since its content is unknown.
+        let deep = (0..20).fold("zzz".to_string(), |w, _| w.replace('%', "%25").replace('z', "%7A"));
+        let v = export_openapi(har.as_bytes(), &["hello world".to_string()], &[deep], 10).unwrap();
+        assert_eq!(v["literal_segments"]["applied"], json!([]));
         // A word unrelated to the hidden value is still applied.
         let v = export_openapi(har.as_bytes(), &["hello world".to_string()], &["%75sers".to_string()], 10).unwrap();
         assert_eq!(v["literal_segments"]["applied"], json!(["%75sers"]));
