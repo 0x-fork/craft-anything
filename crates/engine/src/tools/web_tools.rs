@@ -425,6 +425,12 @@ fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             ))
             .limitation(Limitation::new("array_fields", "Fields inside arrays are never marked required: the outline merges the elements."))
             .coverage(coverage);
+    if r_rejected > 0 {
+        b = b.limitation(Limitation::new(
+            "literal_segments_dropped",
+            "Entries of literal_segments that match a hidden value were dropped, so those path segments stay parameters.",
+        ));
+    }
     if skipped > 0 {
         b = b.limitation(Limitation::new(
             "skipped_requests",
@@ -1054,6 +1060,7 @@ mod tests {
         assert!(!hidden.to_string().contains("notes"), "{hidden}");
         assert_eq!(hidden["params"]["literal_segments"], json!(["api"]));
         assert_eq!(hidden["params"]["literal_segments_rejected_as_hidden_values"], 1);
+        assert!(hidden["limitations"].to_string().contains("literal_segments_dropped"), "{hidden}");
         assert!(!r.to_string().contains("private diary"));
         let doc = &r["result"]["documents"][0]["openapi"];
         let schema = &doc["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
