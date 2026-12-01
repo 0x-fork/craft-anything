@@ -59,7 +59,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "web_openapi_export",
             title: "Export the observed API as OpenAPI",
-            summary: "Write the backend API a HAR capture observed as one OpenAPI 3.1 document per host: one operation per method and path template, with query parameters, request and response shapes by status. A field is required only if it appeared in every sample, and every operation and field keeps its sample count (x-observed-samples). Shapes only: no body value, cookie or credential is kept, and a path segment stays literal only if it is an API version or two different recorded paths share it (anything else, such as a user name, becomes a {segment} parameter), and secrets the caller names are redacted. It describes what was seen once, not the full server API.",
+            summary: "Write the backend API a HAR capture observed as one OpenAPI 3.1 document per host: one operation per method and path template, with query parameters, request and response shapes by status. A field is required only if it appeared in every sample, and every operation and field keeps its sample count (x-observed-samples). Shapes only: no body value, cookie or credential is kept, and a path segment stays literal only if it is an API version (v1, v2), one of a built-in list of common route words (api, auth, users, orders, search, settings, ...) or a word you pass in literal_segments; every other segment, such as a user name or an id, becomes a {segment} parameter, however often it appears. Secrets the caller names are redacted. It describes what was seen once, not the full server API.",
             beginner: "Turn a saved recording of an app's network traffic into an API description other tools can read, without exposing passwords or personal data.",
             toolset: Toolset::Formats,
             effects: Effects::EVIDENCE,
@@ -381,12 +381,16 @@ pub struct OpenApiExportParams {
     /// Values to redact wherever they appear (tokens, emails, ids). Only their count is recorded.
     #[serde(default)]
     pub hidden_values: Vec<String>,
+    /// Route words to keep in paths besides API versions and the built-in common words (for
+    /// example your product's own `acme-portal`). Every other path segment becomes `{segment}`.
+    #[serde(default)]
+    pub literal_segments: Vec<String>,
 }
 
 fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: OpenApiExportParams = parse_params(params)?;
     let (path, bytes) = read_har_file(&p.path, p.format)?;
-    let r = export_openapi(&bytes, &p.hidden_values, 500_000).map_err(|e| {
+    let r = export_openapi(&bytes, &p.hidden_values, &p.literal_segments, 500_000).map_err(|e| {
         ToolError::new(ErrorCode::GarbledOutput, format!("{}: {e}", path.display()))
             .with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
     })?;
@@ -405,7 +409,7 @@ fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     };
     let mut b =
         EvidenceBuilder::new("web_openapi_export", Subject { kind: "capture".into(), sha256: (!digest_is_secret).then_some(file_digest), name }, env(ctx))
-            .params(json!({"format": "har", "sensitive_value_declarations": p.hidden_values.len()}))
+            .params(json!({"format": "har", "sensitive_value_declarations": p.hidden_values.len(), "literal_segments": p.literal_segments}))
             .result(r)
             .summary(format!("{operations} operation(s) on {docs} host(s) from {read} request(s)."))
             .confidence(Confidence::Observed)

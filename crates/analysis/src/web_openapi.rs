@@ -18,34 +18,18 @@ use std::collections::{BTreeMap, BTreeSet};
 const METHODS: &[&str] = &["get", "put", "post", "delete", "options", "head", "patch", "trace"];
 
 /// Read a HAR capture and write its API surface as OpenAPI documents.
-pub fn export_openapi(bytes: &[u8], hidden_values: &[String], max_entries: usize) -> Result<Value, String> {
+pub fn export_openapi(bytes: &[u8], hidden_values: &[String], literal_segments: &[String], max_entries: usize) -> Result<Value, String> {
     let max_entries = max_entries.max(1);
     let opts = HarOptions { hidden_values: hidden_values.to_vec(), limit: max_entries, max_entries, ..Default::default() };
-    Ok(documents_from_inspection(&inspect_har(bytes, &opts)?))
+    Ok(documents_from_inspection(&inspect_har(bytes, &opts)?, literal_segments))
 }
 
 /// Build the documents from an `inspect_har` result that holds every entry.
-pub fn documents_from_inspection(inspection: &Value) -> Value {
+pub fn documents_from_inspection(inspection: &Value, literal_segments: &[String]) -> Value {
     let mut hosts: BTreeMap<String, HostAcc> = BTreeMap::new();
     let mut skipped_method = 0u64;
     let mut skipped_host = 0u64;
     let entries = inspection.get("entries").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    // Which route words are corroborated: the same segment at the same position in two
-    // different observed paths of a host.
-    let mut seen_paths: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for e in entries {
-        seen_paths.entry(str_of(e, "host")).or_default().insert(str_of(e, "path_template"));
-    }
-    let mut support: BTreeMap<&str, BTreeMap<(usize, &str), usize>> = BTreeMap::new();
-    for (host, paths) in &seen_paths {
-        let counts = support.entry(host).or_default();
-        for path in paths {
-            for (i, seg) in path.split('/').enumerate() {
-                *counts.entry((i, seg)).or_default() += 1;
-            }
-        }
-    }
-    let empty = BTreeMap::new();
     for e in entries {
         let method = str_of(e, "method").to_ascii_lowercase();
         let host = str_of(e, "host");
@@ -61,7 +45,7 @@ pub fn documents_from_inspection(inspection: &Value) -> Value {
         if acc.scheme.is_empty() {
             acc.scheme = str_of(e, "url").split("://").next().filter(|s| str_of(e, "url").contains("://") && !s.is_empty()).unwrap_or("").to_string();
         }
-        let (path, params) = openapi_path(str_of(e, "path_template"), support.get(host).unwrap_or(&empty));
+        let (path, params) = openapi_path(str_of(e, "path_template"), literal_segments);
         let op = acc.ops.entry((path, method)).or_default();
         if op.path_params.is_empty() {
             op.path_params = params;
@@ -115,35 +99,120 @@ impl HostAcc {
     }
 }
 
-/// A segment that can be written as is: an API version (`v1`), or a lowercase route word such as
-/// `users` or `swagger.json` that two different observed paths share at that position. A word seen
-/// in one path only could be a person's name, so it is a parameter. Anything else (mixed case, `@`, digits inside a word, long runs, other
-/// punctuation) may be a person's value or a token, so it becomes a placeholder.
-fn is_route_literal(seg: &str, index: usize, support: &BTreeMap<(usize, &str), usize>) -> bool {
-    if seg.is_empty() {
-        return true;
-    }
-    let version = seg.strip_prefix('v').is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
-    let word = seg.bytes().next().is_some_and(|b| b.is_ascii_lowercase()) && seg.bytes().all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'-' | b'.'));
-    seg.len() <= 32 && (version || (word && support.get(&(index, seg)).is_some_and(|n| *n >= 2)))
+/// Route words common in web APIs. A path segment is written as is only if it is one of these,
+/// an API version (`v1`), or a word the caller allowed. Anything else could be a name, an id or a
+/// token, so it becomes a parameter; how often a segment was seen proves nothing.
+const ROUTE_WORDS: &[&str] = &[
+    "account",
+    "accounts",
+    "activity",
+    "admin",
+    "api",
+    "app",
+    "assets",
+    "auth",
+    "authorize",
+    "callback",
+    "cart",
+    "categories",
+    "category",
+    "checkout",
+    "comments",
+    "config",
+    "configuration",
+    "contacts",
+    "dashboard",
+    "data",
+    "devices",
+    "docs",
+    "download",
+    "downloads",
+    "events",
+    "export",
+    "favorites",
+    "feed",
+    "files",
+    "graphql",
+    "groups",
+    "health",
+    "healthz",
+    "history",
+    "images",
+    "import",
+    "info",
+    "invoices",
+    "items",
+    "jobs",
+    "login",
+    "logout",
+    "me",
+    "members",
+    "menu",
+    "messages",
+    "metrics",
+    "notes",
+    "notifications",
+    "oauth",
+    "orders",
+    "organizations",
+    "orgs",
+    "pages",
+    "payments",
+    "ping",
+    "posts",
+    "preferences",
+    "products",
+    "profile",
+    "projects",
+    "public",
+    "refresh",
+    "register",
+    "reports",
+    "rest",
+    "roles",
+    "search",
+    "sessions",
+    "settings",
+    "signin",
+    "signout",
+    "signup",
+    "static",
+    "status",
+    "subscriptions",
+    "tags",
+    "tasks",
+    "teams",
+    "tokens",
+    "track",
+    "upload",
+    "uploads",
+    "user",
+    "users",
+    "version",
+    "webhooks",
+];
+
+/// A segment that may be written as is: an API version, a common route word, or an allowed word.
+fn is_route_literal(seg: &str, allowed: &[String]) -> bool {
+    let version = seg.strip_prefix('v').is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+    seg.is_empty() || version || ROUTE_WORDS.contains(&seg) || allowed.iter().any(|w| w == seg)
 }
 
 /// Turn a `web_har` path template into an OpenAPI path and its parameters. Placeholders and
 /// segments that are not route literals become parameters; repeats get distinct names (`{n}`,
 /// `{n_2}`, `{segment}`).
-fn openapi_path(template: &str, support: &BTreeMap<(usize, &str), usize>) -> (String, Vec<Value>) {
+fn openapi_path(template: &str, allowed: &[String]) -> (String, Vec<Value>) {
     let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
     let mut params = Vec::new();
     let segments: Vec<String> = template
         .split('/')
-        .enumerate()
-        .map(|(index, seg)| {
+        .map(|seg| {
             let (bare, schema) = match seg {
                 "{n}" => ("n", json!({"type": "integer"})),
                 "{uuid}" => ("uuid", json!({"type": "string", "format": "uuid"})),
                 "{hex}" => ("hex", json!({"type": "string"})),
                 "{date}" => ("date", json!({"type": "string", "format": "date"})),
-                _ if is_route_literal(seg, index, support) => return seg.to_string(),
+                _ if is_route_literal(seg, allowed) => return seg.to_string(),
                 _ => ("segment", json!({"type": "string"})),
             };
             let count = seen.entry(bare).or_insert(0);
@@ -400,7 +469,7 @@ mod tests {
     ]}}"#;
 
     fn export() -> Value {
-        export_openapi(HAR.as_bytes(), &[], 1000).unwrap()
+        export_openapi(HAR.as_bytes(), &[], &[], 1000).unwrap()
     }
 
     fn doc<'a>(v: &'a Value, host: &str) -> &'a Value {
@@ -448,10 +517,14 @@ mod tests {
 
     #[test]
     fn a_capture_that_is_not_har_is_an_error() {
-        assert!(export_openapi(b"not json", &[], 10).is_err());
+        assert!(export_openapi(b"not json", &[], &[], 10).is_err());
     }
 
-    fn har_with(urls: &[&str]) -> Value {
+    fn path_keys(v: &Value, host: &str) -> Vec<String> {
+        doc(v, host)["paths"].as_object().unwrap().keys().cloned().collect()
+    }
+
+    fn export_with(urls: &[&str], allowed: &[&str]) -> Value {
         let entries: Vec<String> = urls
             .iter()
             .map(|u| {
@@ -461,26 +534,34 @@ mod tests {
             })
             .collect();
         let har = format!(r#"{{"log":{{"version":"1.2","entries":[{}]}}}}"#, entries.join(","));
-        export_openapi(har.as_bytes(), &[], 100).unwrap()
-    }
-
-    fn path_keys(v: &Value, host: &str) -> Vec<String> {
-        doc(v, host)["paths"].as_object().unwrap().keys().cloned().collect()
+        let allowed: Vec<String> = allowed.iter().map(|w| w.to_string()).collect();
+        export_openapi(har.as_bytes(), &[], &allowed, 100).unwrap()
     }
 
     #[test]
-    fn a_word_seen_in_one_path_only_is_a_parameter() {
-        let one = har_with(&["https://h.test/v1/users/alice"]);
-        assert_eq!(path_keys(&one, "h.test"), ["/v1/{segment}/{segment_2}"]);
-        assert!(!one.to_string().contains("alice"));
-        let two = har_with(&["https://h.test/v1/users/alice", "https://h.test/v1/users/bob"]);
-        assert_eq!(path_keys(&two, "h.test"), ["/v1/users/{segment}"]);
-        assert!(!two.to_string().contains("alice") && !two.to_string().contains("bob"));
+    fn a_word_outside_the_route_list_is_a_parameter_however_often_it_appears() {
+        let v = export_with(&["https://h.test/users/alice", "https://h.test/users/alice/orders", "https://h.test/users/bob"], &[]);
+        assert_eq!(path_keys(&v, "h.test"), ["/users/{segment}", "/users/{segment}/orders"]);
+        let text = v.to_string();
+        assert!(!text.contains("alice") && !text.contains("bob"), "{text}");
+    }
+
+    #[test]
+    fn a_word_the_caller_allows_stays_literal() {
+        let url = ["https://h.test/v2/acme-portal/users"];
+        assert_eq!(path_keys(&export_with(&url, &[]), "h.test"), ["/v2/{segment}/users"]);
+        assert_eq!(path_keys(&export_with(&url, &["acme-portal"]), "h.test"), ["/v2/acme-portal/users"]);
+    }
+
+    #[test]
+    fn a_version_stays_literal_but_a_lookalike_does_not() {
+        let v = export_with(&["https://h.test/v12/users", "https://h.test/vault/users", "https://h.test/v1x/users"], &[]);
+        assert_eq!(path_keys(&v, "h.test"), ["/v12/users", "/{segment}/users"]);
     }
 
     #[test]
     fn operation_ids_are_derived_and_unique() {
-        let v = har_with(&["https://h.test/v1/users/1", "https://h.test/v1/users/by_n", "https://h.test/v1/x/by_n"]);
+        let v = export_with(&["https://h.test/v1/users/1", "https://h.test/v1/users/by_n"], &["by_n"]);
         let d = doc(&v, "h.test");
         let mut ids: Vec<String> = d["paths"]
             .as_object()
@@ -489,11 +570,11 @@ mod tests {
             .flat_map(|i| i.as_object().unwrap().values())
             .filter_map(|o| o["operationId"].as_str().map(String::from))
             .collect();
-        assert_eq!(ids.len(), 3);
+        assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"get_v1_users_by_n".to_string()), "{ids:?}");
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 3, "operation ids collide");
+        assert_eq!(ids.len(), 2, "operation ids collide");
     }
 
     #[test]
@@ -504,7 +585,7 @@ mod tests {
           {"request":{"method":"GET","url":"https://h.test/api/v1/users/bob@example.com/orders/Pq8Lm2OtherTok","headers":[]},
            "response":{"status":200,"headers":[],"content":{"size":0,"mimeType":""}}}
         ]}}"#;
-        let v = export_openapi(har.as_bytes(), &[], 100).unwrap();
+        let v = export_openapi(har.as_bytes(), &[], &[], 100).unwrap();
         let text = v.to_string();
         for leak in ["alice", "bob", "example.com", "Zk3Qw9", "Pq8Lm2"] {
             assert!(!text.contains(leak), "{leak} leaked: {text}");
@@ -522,7 +603,7 @@ mod tests {
           {"request":{"method":"GET","url":"https://h.test/thing","headers":[]},
            "response":{"status":200,"headers":[],"content":{"size":9,"mimeType":"application/json","text":"{\"id\":1}"}}}
         ]}}"#;
-        let v = export_openapi(har.as_bytes(), &[], 100).unwrap();
+        let v = export_openapi(har.as_bytes(), &[], &[], 100).unwrap();
         let schema =
             &doc(&v, "h.test")["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
         assert_eq!(schema["properties"]["id"]["type"], "integer", "{schema}");
