@@ -8,6 +8,7 @@ use super::artifact_tools::{
 };
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::web_har::{HarOptions, inspect_har};
+use craft_anything_analysis::web_openapi::export_openapi;
 use craft_anything_analysis::web_scripts::{
     ExtractedScripts, ScriptBudget, parse_map, plan_layout, scripts_from_capture_within, scripts_from_har_within, trace_location,
 };
@@ -54,6 +55,17 @@ pub fn specs() -> Vec<ToolSpec> {
             requires: Requires::Nothing,
             input_schema: schema_of::<NetworkCaptureParams>,
             run: web_recording_show,
+        },
+        ToolSpec {
+            id: "web_openapi_export",
+            title: "Export the observed API as OpenAPI",
+            summary: "Write the backend API a HAR capture observed as one OpenAPI 3.1 document per host: one operation per method and path template, with query parameters, request and response shapes by status. A field is required only if it appeared in every sample, and every operation and field keeps its sample count (x-observed-samples). Shapes only: no body value, cookie or credential is kept, and secrets the caller names are redacted. It describes what was seen once, not the full server API.",
+            beginner: "Turn a saved recording of an app's network traffic into an API description other tools can read, without exposing passwords or personal data.",
+            toolset: Toolset::Formats,
+            effects: Effects::EVIDENCE,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<OpenApiExportParams>,
+            run: web_openapi_export,
         },
         ToolSpec {
             id: "js_sources_restore",
@@ -294,17 +306,23 @@ fn default_entry_limit() -> usize {
     50
 }
 
-fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: NetworkCaptureParams = parse_params(params)?;
-    let path = abs_path(&p.path, "path")?;
+/// Read a capture file and refuse formats the built-in engine does not read.
+fn read_har_file(path_text: &str, format: CaptureFormat) -> Result<(PathBuf, Vec<u8>), ToolError> {
+    let path = abs_path(path_text, "path")?;
     let bytes = read_capped(&path, 512 * 1024 * 1024)?;
     let looks_json = bytes.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{');
     let lower = path.to_string_lossy().to_ascii_lowercase();
     let mitm_name = lower.ends_with(".mitm") || lower.ends_with(".flow") || lower.ends_with(".flows");
-    if p.format == CaptureFormat::Mitmproxy || (p.format == CaptureFormat::Auto && (!looks_json || mitm_name)) {
+    if format == CaptureFormat::Mitmproxy || (format == CaptureFormat::Auto && (!looks_json || mitm_name)) {
         return Err(ToolError::new(ErrorCode::FeatureMissing, "native mitmproxy flow files are not read by the built-in engine yet")
             .with_remediation("Export the flows to HAR first (in mitmproxy: `mitmdump -nr flows.mitm --set hardump=capture.har`), then inspect the HAR."));
     }
+    Ok((path, bytes))
+}
+
+fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: NetworkCaptureParams = parse_params(params)?;
+    let (path, bytes) = read_har_file(&p.path, p.format)?;
     let limit = p.limit.clamp(1, 1000);
     let opts = HarOptions { hidden_values: p.hidden_values.clone(), offset: p.offset, limit, record_numbers: p.record_numbers.clone(), max_entries: 500_000 };
     let r = inspect_har(&bytes, &opts).map_err(|e| {
@@ -345,6 +363,70 @@ fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     .limitation(Limitation::new("historical", "A recording shows what happened once, not every request the app can make."))
     .coverage(coverage);
     if total == 0 {
+        b = b.limitation(Limitation::new("empty", "The capture has no entries."));
+    }
+    Ok(ToolOutput::evidence(b.build()?))
+}
+
+// ---------------------------------------------------------------------------------------------
+// web_openapi_export
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenApiExportParams {
+    /// Absolute path of the HAR capture.
+    pub path: String,
+    #[serde(default)]
+    pub format: CaptureFormat,
+    /// Values to redact wherever they appear (tokens, emails, ids). Only their count is recorded.
+    #[serde(default)]
+    pub hidden_values: Vec<String>,
+}
+
+fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: OpenApiExportParams = parse_params(params)?;
+    let (path, bytes) = read_har_file(&p.path, p.format)?;
+    let r = export_openapi(&bytes, &p.hidden_values, 500_000).map_err(|e| {
+        ToolError::new(ErrorCode::GarbledOutput, format!("{}: {e}", path.display()))
+            .with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
+    })?;
+    let docs = r["documents"].as_array().map_or(0, Vec::len);
+    let operations: u64 = r["documents"].as_array().into_iter().flatten().filter_map(|d| d["operations"].as_u64()).sum();
+    let read = r["entries_read"].as_u64().unwrap_or(0);
+    let file_digest = sha256_hex(&bytes);
+    let digest_is_secret = p.hidden_values.contains(&file_digest);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !p.hidden_values.iter().any(|s| !s.is_empty() && n.contains(s.as_str())));
+    let skipped = r["entries_skipped"]["unsupported_method"].as_u64().unwrap_or(0) + r["entries_skipped"]["no_host"].as_u64().unwrap_or(0);
+    let truncated = r["truncated"].as_bool().unwrap_or(false);
+    let coverage = if skipped == 0 && !truncated {
+        Coverage { status: CoverageStatus::Complete, examined: Some(read), total: Some(read), next_offset: None }
+    } else {
+        Coverage { status: CoverageStatus::Partial, examined: Some(read.saturating_sub(skipped)), total: Some(read + u64::from(truncated)), next_offset: None }
+    };
+    let mut b =
+        EvidenceBuilder::new("web_openapi_export", Subject { kind: "capture".into(), sha256: (!digest_is_secret).then_some(file_digest), name }, env(ctx))
+            .params(json!({"format": "har", "sensitive_value_declarations": p.hidden_values.len()}))
+            .result(r)
+            .summary(format!("{operations} operation(s) on {docs} host(s) from {read} request(s)."))
+            .confidence(Confidence::Observed)
+            .authority(Authority::EarlierRecord)
+            .limitation(Limitation::new(
+                "values_not_kept",
+                "Body values, cookies and credentials are deliberately not kept; only shapes and sample counts are written.",
+            ))
+            .limitation(Limitation::new(
+                "historical",
+                "A recording shows what happened once: fields never seen are absent, and a field seen in every sample may still be optional on the server.",
+            ))
+            .limitation(Limitation::new("array_fields", "Fields inside arrays are never marked required: the outline merges the elements."))
+            .coverage(coverage);
+    if skipped > 0 {
+        b = b.limitation(Limitation::new(
+            "skipped_requests",
+            "Requests with a method OpenAPI cannot describe, or no host, are left out; the counts are in entries_skipped.",
+        ));
+    }
+    if read == 0 {
         b = b.limitation(Limitation::new("empty", "The capture has no entries."));
     }
     Ok(ToolOutput::evidence(b.build()?))
@@ -947,6 +1029,28 @@ mod tests {
         assert_eq!(r["result"]["original_positions"][0]["line"], 3);
         assert_eq!(r["result"]["original_positions"][0]["name"], "start");
         assert!(call(&e, "js_source_locate", json!({"script_path": dir.path().join("app.js"), "line": 0})).is_err());
+    }
+
+    #[test]
+    fn openapi_export_describes_each_host_without_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let har = json!({"log": {"version": "1.2", "entries": [
+            {"request": {"method": "GET", "url": "https://a.test/api/notes/1", "headers": []},
+             "response": {"status": 200, "headers": [], "content": {"size": 2, "mimeType": "application/json", "text": "{\"id\":1,\"title\":\"private diary\"}"}}},
+            {"request": {"method": "GET", "url": "https://a.test/api/notes/2", "headers": []},
+             "response": {"status": 200, "headers": [], "content": {"size": 2, "mimeType": "application/json", "text": "{\"id\":2}"}}}
+        ]}});
+        let hp = dir.path().join("cap.har");
+        std::fs::write(&hp, serde_json::to_vec(&har).unwrap()).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let r = call(&e, "web_openapi_export", json!({"path": hp})).unwrap();
+        assert!(!r.to_string().contains("private diary"));
+        let doc = &r["result"]["documents"][0]["openapi"];
+        let schema = &doc["paths"]["/api/notes/{n}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["required"], json!(["id"]));
+        let mitm = dir.path().join("flows.mitm");
+        std::fs::write(&mitm, b"\x00\x01binary").unwrap();
+        assert_eq!(call(&e, "web_openapi_export", json!({"path": mitm})).unwrap_err().code, ErrorCode::FeatureMissing);
     }
 
     #[test]

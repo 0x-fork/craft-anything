@@ -1,0 +1,387 @@
+//! The backend API a network capture observed, written as one OpenAPI 3.1 document per host.
+//!
+//! The input is what `web_har::inspect_har` already built: per-request method, host, path
+//! template, query parameter names, status and JSON outlines (types only, redacted). Nothing here
+//! reads a body value, so nothing a person typed can reach the output.
+//!
+//! Every operation is one method on one path template. A field is `required` only when it
+//! appeared in every sample of that operation, and every operation and field keeps how many
+//! samples it was seen in (`x-observed-samples`), so a reader can tell a rule from a single
+//! observation. Fields inside arrays are never `required`: the outline merges array elements, so
+//! per-element presence is unknown.
+
+use crate::web_har::{HarOptions, inspect_har};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// HTTP methods an OpenAPI path item can hold.
+const METHODS: &[&str] = &["get", "put", "post", "delete", "options", "head", "patch", "trace"];
+
+/// Read a HAR capture and write its API surface as OpenAPI documents.
+pub fn export_openapi(bytes: &[u8], hidden_values: &[String], max_entries: usize) -> Result<Value, String> {
+    let max_entries = max_entries.max(1);
+    let opts = HarOptions { hidden_values: hidden_values.to_vec(), limit: max_entries, max_entries, ..Default::default() };
+    Ok(documents_from_inspection(&inspect_har(bytes, &opts)?))
+}
+
+/// Build the documents from an `inspect_har` result that holds every entry.
+pub fn documents_from_inspection(inspection: &Value) -> Value {
+    let mut hosts: BTreeMap<String, HostAcc> = BTreeMap::new();
+    let mut skipped_method = 0u64;
+    let mut skipped_host = 0u64;
+    let entries = inspection.get("entries").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    for e in entries {
+        let method = str_of(e, "method").to_ascii_lowercase();
+        let host = str_of(e, "host");
+        if !METHODS.contains(&method.as_str()) {
+            skipped_method += 1;
+            continue;
+        }
+        if host.is_empty() {
+            skipped_host += 1;
+            continue;
+        }
+        let acc = hosts.entry(host.to_string()).or_default();
+        if acc.scheme.is_empty() {
+            acc.scheme = str_of(e, "url").split("://").next().filter(|s| str_of(e, "url").contains("://") && !s.is_empty()).unwrap_or("").to_string();
+        }
+        let template = str_of(e, "path_template");
+        acc.ops.entry((template.to_string(), method)).or_default().add(e);
+    }
+    let documents: Vec<Value> = hosts.iter().map(|(host, acc)| acc.document(host)).collect();
+    json!({
+        "documents": documents,
+        "entries_read": entries.len(),
+        "entries_skipped": {"unsupported_method": skipped_method, "no_host": skipped_host},
+        "truncated": inspection.get("truncated").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+#[derive(Default)]
+struct HostAcc {
+    scheme: String,
+    ops: BTreeMap<(String, String), OpAcc>,
+}
+
+impl HostAcc {
+    fn document(&self, host: &str) -> Value {
+        let mut paths: Map<String, Value> = Map::new();
+        let mut samples = 0u64;
+        for ((template, method), op) in &self.ops {
+            samples += op.samples;
+            let (path, params) = openapi_path(template);
+            let item = paths.entry(path).or_insert_with(|| json!({}));
+            if let Some(item) = item.as_object_mut() {
+                item.insert(method.clone(), op.operation(&params));
+            }
+        }
+        let mut doc = json!({
+            "openapi": "3.1.0",
+            "info": {"title": host, "version": "observed", "description": "Observed from a network capture: shapes only, no values."},
+            "paths": paths,
+        });
+        if let (false, Some(o)) = (self.scheme.is_empty(), doc.as_object_mut()) {
+            o.insert("servers".into(), json!([{"url": format!("{}://{host}", self.scheme)}]));
+        }
+        json!({"host": host, "operations": self.ops.len(), "samples": samples, "openapi": doc})
+    }
+}
+
+/// Turn a `web_har` path template into an OpenAPI path and its parameters. Repeated placeholders
+/// get distinct names (`{n}`, `{n_2}`).
+fn openapi_path(template: &str) -> (String, Vec<Value>) {
+    let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut params = Vec::new();
+    let segments: Vec<String> = template
+        .split('/')
+        .map(|seg| {
+            let schema = match seg {
+                "{n}" => json!({"type": "integer"}),
+                "{uuid}" => json!({"type": "string", "format": "uuid"}),
+                "{hex}" => json!({"type": "string"}),
+                "{date}" => json!({"type": "string", "format": "date"}),
+                _ => return seg.to_string(),
+            };
+            let count = seen.entry(seg).or_insert(0);
+            *count += 1;
+            let bare = seg.trim_matches(['{', '}']);
+            let name = if *count == 1 { bare.to_string() } else { format!("{bare}_{count}") };
+            params.push(json!({"name": name, "in": "path", "required": true, "schema": schema}));
+            format!("{{{name}}}")
+        })
+        .collect();
+    let path = segments.join("/");
+    (if path.starts_with('/') { path } else { format!("/{path}") }, params)
+}
+
+#[derive(Default)]
+struct OpAcc {
+    samples: u64,
+    query: BTreeMap<String, u64>,
+    request: BodyAcc,
+    responses: BTreeMap<String, ResponseAcc>,
+}
+
+#[derive(Default)]
+struct BodyAcc {
+    samples: u64,
+    by_mime: BTreeMap<String, Node>,
+}
+
+#[derive(Default)]
+struct ResponseAcc {
+    samples: u64,
+    by_mime: BTreeMap<String, Option<Node>>,
+}
+
+impl OpAcc {
+    fn add(&mut self, e: &Value) {
+        self.samples += 1;
+        let names: BTreeSet<&str> = e.get("query_parameters").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        for n in names {
+            *self.query.entry(n.to_string()).or_default() += 1;
+        }
+        if let Some((mime, node)) = body_shape(e.get("request_body")) {
+            self.request.samples += 1;
+            if let Some(node) = node {
+                self.request.by_mime.entry(mime).or_default().add(&node);
+            }
+        }
+        let status = e.get("status").and_then(Value::as_u64).filter(|s| (100..=599).contains(s)).map_or("default".to_string(), |s| s.to_string());
+        let r = self.responses.entry(status).or_default();
+        r.samples += 1;
+        let mime = str_of(e, "response_mime").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if let Some(outline) = e.get("response_body").and_then(|b| b.get("outline")) {
+            let slot = r.by_mime.entry(if mime.is_empty() { "application/json".into() } else { mime }).or_insert_with(|| Some(Node::default()));
+            if let Some(node) = slot {
+                node.add(&Outline::Json(outline));
+            }
+        } else if !mime.is_empty() {
+            r.by_mime.entry(mime).or_insert(None);
+        }
+    }
+
+    fn operation(&self, path_params: &[Value]) -> Value {
+        let mut params: Vec<Value> = path_params.to_vec();
+        for (name, n) in &self.query {
+            params.push(json!({"name": name, "in": "query", "required": *n == self.samples, "schema": {}, "x-observed-samples": n}));
+        }
+        let mut responses = Map::new();
+        for (status, r) in &self.responses {
+            let mut resp = json!({"description": "Observed response", "x-observed-samples": r.samples});
+            let content: Map<String, Value> =
+                r.by_mime.iter().map(|(mime, node)| (mime.clone(), json!({"schema": node.as_ref().map_or(json!({}), |n| n.schema(true, false))}))).collect();
+            if let (false, Some(o)) = (content.is_empty(), resp.as_object_mut()) {
+                o.insert("content".into(), Value::Object(content));
+            }
+            responses.insert(status.clone(), resp);
+        }
+        let mut op = json!({"x-observed-samples": self.samples, "responses": responses});
+        if let Some(o) = op.as_object_mut() {
+            if !params.is_empty() {
+                o.insert("parameters".into(), Value::Array(params));
+            }
+            if self.request.samples > 0 {
+                let content: Map<String, Value> =
+                    self.request.by_mime.iter().map(|(mime, n)| (mime.clone(), json!({"schema": n.schema(true, false)}))).collect();
+                let mut body = json!({"required": self.request.samples == self.samples, "x-observed-samples": self.request.samples});
+                if let (false, Some(b)) = (content.is_empty(), body.as_object_mut()) {
+                    b.insert("content".into(), Value::Object(content));
+                }
+                o.insert("requestBody".into(), body);
+            }
+        }
+        op
+    }
+}
+
+/// A request body worth a schema: JSON outlines and form or multipart field names.
+fn body_shape(body: Option<&Value>) -> Option<(String, Option<Outline<'_>>)> {
+    let body = body?;
+    match str_of(body, "kind") {
+        "json" => Some(("application/json".into(), body.get("outline").map(Outline::Json))),
+        kind @ ("form" | "multipart") => {
+            let mime = if kind == "form" { "application/x-www-form-urlencoded" } else { "multipart/form-data" };
+            Some((mime.into(), Some(Outline::Fields(body.get("fields").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()))))
+        }
+        _ => None,
+    }
+}
+
+enum Outline<'a> {
+    Json(&'a Value),
+    Fields(&'a [Value]),
+}
+
+/// What every sample said about one value: types, object fields with how often each appeared,
+/// and the array element shape.
+#[derive(Default)]
+struct Node {
+    seen: u64,
+    types: BTreeSet<&'static str>,
+    objects: u64,
+    props: BTreeMap<String, Node>,
+    items: Option<Box<Node>>,
+}
+
+impl Node {
+    fn add(&mut self, o: &Outline<'_>) {
+        self.seen += 1;
+        match o {
+            Outline::Json(v) => self.visit(v, 0),
+            Outline::Fields(names) => {
+                self.types.insert("object");
+                self.objects += 1;
+                for n in names.iter().filter_map(Value::as_str) {
+                    self.props.entry(n.to_string()).or_default().leaf("string");
+                }
+            }
+        }
+    }
+
+    fn leaf(&mut self, ty: &'static str) {
+        self.seen += 1;
+        self.types.insert(ty);
+    }
+
+    fn visit(&mut self, v: &Value, depth: usize) {
+        if depth > 12 {
+            return;
+        }
+        match v {
+            Value::String(s) => match s.as_str() {
+                "string" => drop(self.types.insert("string")),
+                "integer" => drop(self.types.insert("integer")),
+                "number" => drop(self.types.insert("number")),
+                "boolean" => drop(self.types.insert("boolean")),
+                "null" => drop(self.types.insert("null")),
+                _ => {}
+            },
+            Value::Object(o) => {
+                if let Some(list) = o.get("one_of").and_then(Value::as_array) {
+                    for alt in list {
+                        self.visit(alt, depth + 1);
+                    }
+                } else if o.get("type").and_then(Value::as_str) == Some("object") {
+                    self.types.insert("object");
+                    self.objects += 1;
+                    for (k, child) in o.get("properties").and_then(Value::as_object).into_iter().flatten() {
+                        let n = self.props.entry(k.clone()).or_default();
+                        n.seen += 1;
+                        n.visit(child, depth + 1);
+                    }
+                } else if o.get("type").and_then(Value::as_str) == Some("array") {
+                    self.types.insert("array");
+                    let items = self.items.get_or_insert_with(Default::default);
+                    items.seen += 1;
+                    if let Some(inner) = o.get("items") {
+                        items.visit(inner, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn schema(&self, top: bool, in_array: bool) -> Value {
+        let mut s = Map::new();
+        match self.types.len() {
+            0 => {}
+            1 => {
+                if let Some(t) = self.types.iter().next() {
+                    s.insert("type".into(), json!(t));
+                }
+            }
+            _ => {
+                s.insert("type".into(), json!(self.types));
+            }
+        }
+        if self.types.contains("object") {
+            let props: Map<String, Value> = self.props.iter().map(|(k, n)| (k.clone(), n.schema(false, in_array))).collect();
+            let required: Vec<&String> = self.props.iter().filter(|(_, n)| n.seen == self.objects && self.objects > 0 && !in_array).map(|(k, _)| k).collect();
+            s.insert("properties".into(), Value::Object(props));
+            if !required.is_empty() {
+                s.insert("required".into(), json!(required));
+            }
+        }
+        if let Some(items) = &self.items {
+            s.insert("items".into(), items.schema(false, true));
+        }
+        if !top {
+            s.insert("x-observed-samples".into(), json!(self.seen));
+        }
+        Value::Object(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two hosts; `nickname` appears in only one of two user responses; the second host shows a
+    /// repeated placeholder and a form body.
+    const HAR: &str = r#"{"log":{"version":"1.2","entries":[
+      {"request":{"method":"GET","url":"https://api.one.test/v1/users/42?page=2","headers":[]},
+       "response":{"status":200,"headers":[],"content":{"size":9,"mimeType":"application/json","text":"{\"id\":42,\"name\":\"Ann\",\"nickname\":\"A\"}"}}},
+      {"request":{"method":"GET","url":"https://api.one.test/v1/users/7","headers":[]},
+       "response":{"status":200,"headers":[],"content":{"size":9,"mimeType":"application/json","text":"{\"id\":7,\"name\":\"Bob\"}"}}},
+      {"request":{"method":"POST","url":"https://api.one.test/v1/users","headers":[],"postData":{"mimeType":"application/json","text":"{\"name\":\"Zed\"}"}},
+       "response":{"status":201,"headers":[],"content":{"size":2,"mimeType":"application/json","text":"{\"id\":1}"}}},
+      {"request":{"method":"POST","url":"http://cdn.two.test/a/1/b/2","headers":[],"postData":{"mimeType":"application/x-www-form-urlencoded","text":"k=v"}},
+       "response":{"status":204,"headers":[],"content":{"size":0,"mimeType":""}}}
+    ]}}"#;
+
+    fn export() -> Value {
+        export_openapi(HAR.as_bytes(), &[], 1000).unwrap()
+    }
+
+    fn doc<'a>(v: &'a Value, host: &str) -> &'a Value {
+        v["documents"].as_array().unwrap().iter().find(|d| d["host"] == host).map(|d| &d["openapi"]).unwrap()
+    }
+
+    #[test]
+    fn one_document_per_host_with_one_operation_per_method_and_template() {
+        let v = export();
+        assert_eq!(v["documents"].as_array().unwrap().len(), 2);
+        let one = doc(&v, "api.one.test");
+        let mut ops: Vec<String> =
+            one["paths"].as_object().unwrap().iter().flat_map(|(p, item)| item.as_object().unwrap().keys().map(move |m| format!("{m} {p}"))).collect();
+        ops.sort();
+        assert_eq!(ops, ["get /v1/users/{n}", "post /v1/users"]);
+        assert_eq!(one["servers"][0]["url"], "https://api.one.test");
+        let two = doc(&v, "cdn.two.test");
+        assert!(two["paths"]["/a/{n}/b/{n_2}"]["post"]["parameters"].as_array().unwrap().len() == 2);
+        assert!(two["paths"]["/a/{n}/b/{n_2}"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"].is_object());
+    }
+
+    #[test]
+    fn a_field_seen_in_only_some_samples_is_optional() {
+        let v = export();
+        let get = &doc(&v, "api.one.test")["paths"]["/v1/users/{n}"]["get"];
+        let schema = &get["responses"]["200"]["content"]["application/json"]["schema"];
+        let required: Vec<&str> = schema["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(required.contains(&"id") && required.contains(&"name"), "{schema}");
+        assert!(!required.contains(&"nickname"), "{schema}");
+        assert_eq!(schema["properties"]["nickname"]["x-observed-samples"], 1);
+        assert_eq!(get["x-observed-samples"], 2);
+        let page = get["parameters"].as_array().unwrap().iter().find(|p| p["name"] == "page").unwrap();
+        assert_eq!(page["required"], false);
+    }
+
+    #[test]
+    fn no_sample_value_is_copied() {
+        let text = export().to_string();
+        for value in ["Ann", "Bob", "Zed"] {
+            assert!(!text.contains(value), "{value} leaked");
+        }
+    }
+
+    #[test]
+    fn a_capture_that_is_not_har_is_an_error() {
+        assert!(export_openapi(b"not json", &[], 10).is_err());
+    }
+}
