@@ -340,7 +340,8 @@ const WINDOW_CRATES: &[&str] = &[
     "softbuffer",
 ];
 
-/// The programs `app`'s Cargo manifests declare, best first (see [`built_program`]).
+/// The programs `app`'s Cargo packages declare or Cargo discovers (`src/main.rs`, `src/bin/…`),
+/// best first (see [`built_program`]).
 fn cargo_programs(app: &Path) -> Vec<String> {
     let read = |dir: &Path| -> Option<toml::Table> { std::fs::read_to_string(dir.join("Cargo.toml")).ok()?.parse().ok() };
     let Some(root) = read(app) else { return Vec::new() };
@@ -371,11 +372,35 @@ fn cargo_programs(app: &Path) -> Vec<String> {
             .and_then(|b| b.as_array())
             .map(|bs| bs.iter().filter_map(|b| b.get("name")?.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        if bins.is_empty()
-            && dir.join("src").join("main.rs").is_file()
-            && let Some(name) = pkg.get("name").and_then(|n| n.as_str())
-        {
-            bins.push(name.to_string());
+        // Cargo discovers `src/main.rs` and `src/bin/*.rs` / `src/bin/*/main.rs` unless the
+        // package turns `autobins` off. Only when the manifest names no bin: a declared one is
+        // the package's program, and the discovered ones may be tools.
+        if bins.is_empty() && pkg.get("autobins").and_then(toml::Value::as_bool).unwrap_or(true) {
+            if dir.join("src").join("main.rs").is_file()
+                && let Some(name) = pkg.get("name").and_then(|n| n.as_str())
+            {
+                bins.push(name.to_string());
+            }
+            let mut discovered = Vec::new();
+            let bin_dir = dir.join("src").join("bin");
+            for entry in std::fs::read_dir(&bin_dir).into_iter().flatten().flatten().take(256) {
+                let path = entry.path();
+                let name = if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                } else if path.is_dir() && path.join("main.rs").is_file() {
+                    path.file_name().and_then(|s| s.to_str()).map(str::to_string)
+                } else {
+                    None
+                };
+                if let Some(name) = name.filter(|n| !n.starts_with('.'))
+                    && !bins.contains(&name)
+                {
+                    discovered.push(name);
+                }
+            }
+            discovered.sort();
+            discovered.dedup();
+            bins.extend(discovered);
         }
         if let Some(d) = pkg.get("default-run").and_then(|d| d.as_str()) {
             default_run.push(d.to_string());
@@ -1399,5 +1424,46 @@ mod target_dir_tests {
         assert_eq!(built_program_in(&app, env), Some(own.clone()), "the newer build wins, wherever it is");
         std::fs::remove_file(&own).unwrap();
         assert_eq!(built_program_in(&app, env), Some(other), "an older build of its own is still its own");
+    }
+
+    /// Cargo builds `src/bin/*.rs` and `src/bin/*/main.rs` without `[[bin]]`; with a shared
+    /// target directory only a named program is found there, so the picker must name them.
+    #[test]
+    fn auto_discovered_binaries_are_found_in_a_shared_target() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin/viewer")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(app.join("src/bin/viewer/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(app.join("src/bin/.hidden.rs"), "fn main() {}\n").unwrap();
+        assert_eq!(cargo_programs(&app), ["game", "viewer"], "Cargo's auto-discovered bins, without the dotfile");
+        let shared = d.path().join("shared");
+        std::fs::create_dir_all(shared.join("debug")).unwrap();
+        let program = shared.join("debug").join(exe("game"));
+        make_program(&program);
+        dep_info(&program, &[&app.join("src/bin/game.rs")]);
+        let env = CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() };
+        assert_eq!(built_program_in(&app, &env), Some(program), "the shared build is the app's");
+    }
+
+    /// `autobins = false` turns discovery off: a `src/main.rs` Cargo didn't build isn't a bin.
+    #[test]
+    fn autobins_false_infers_no_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nautobins = false\n\n[lib]\npath = \"src/lib.rs\"\n").unwrap();
+        std::fs::write(app.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        assert!(cargo_programs(&app).is_empty(), "autobins off names no bin");
+        let shared = d.path().join("shared");
+        std::fs::create_dir_all(shared.join("debug")).unwrap();
+        let program = shared.join("debug").join(exe("app"));
+        make_program(&program);
+        dep_info(&program, &[&app.join("src/main.rs")]);
+        let env = CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() };
+        assert_eq!(built_program_in(&app, &env), None, "a stale binary Cargo didn't build");
     }
 }
