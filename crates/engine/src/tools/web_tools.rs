@@ -59,7 +59,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "web_openapi_export",
             title: "Export the observed API as OpenAPI",
-            summary: "Write the backend API a HAR capture observed as one OpenAPI 3.1 document per host: one operation per method and path template, with query parameters, request and response shapes by status. A field is required only if it appeared in every sample, and every operation and field keeps its sample count (x-observed-samples). Shapes only: no body value, cookie or credential is kept, and secrets the caller names are redacted. It describes what was seen once, not the full server API.",
+            summary: "Write the backend API a HAR capture observed as one OpenAPI 3.1 document per host: one operation per method and path template, with query parameters, request and response shapes by status. A field is required only if it appeared in every sample, and every operation and field keeps its sample count (x-observed-samples). Shapes only: no body value, cookie or credential is kept, and a path segment stays literal only if it is an API version or two different recorded paths share it (anything else, such as a user name, becomes a {segment} parameter), and secrets the caller names are redacted. It describes what was seen once, not the full server API.",
             beginner: "Turn a saved recording of an app's network traffic into an API description other tools can read, without exposing passwords or personal data.",
             toolset: Toolset::Formats,
             effects: Effects::EVIDENCE,
@@ -1046,7 +1046,7 @@ mod tests {
         let r = call(&e, "web_openapi_export", json!({"path": hp})).unwrap();
         assert!(!r.to_string().contains("private diary"));
         let doc = &r["result"]["documents"][0]["openapi"];
-        let schema = &doc["paths"]["/api/notes/{n}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"];
+        let schema = &doc["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
         assert_eq!(schema["required"], json!(["id"]));
         let mitm = dir.path().join("flows.mitm");
         std::fs::write(&mitm, b"\x00\x01binary").unwrap();
