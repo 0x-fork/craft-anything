@@ -1992,12 +1992,12 @@ Owner: open · Status: in progress
       `risc0`, `openwrt`, `ibm` and `amd`. Read every value rustc reports for those keys, as
       `target_abi` now does, and cover the active and inactive cases.
       — claimed: Agapenordev, branch bugfix/r2.7-cargo-target-values
-- [ ] The program picker reads `[[bin]]` and `src/main.rs` but not Cargo's auto-discovered
+- [x] The program picker reads `[[bin]]` and `src/main.rs` but not Cargo's auto-discovered
       `src/bin/<name>.rs` or `src/bin/<name>/main.rs` binaries, and infers a `src/main.rs` binary
       even when `package.autobins = false`. With a shared or external target directory the
       fallback only searches inside `app`, so Play, pins and checks find no program for a
       `src/bin`-only app. Read those binaries, respect `autobins`, and cover the external-target
-      and autobins cases.
+      and autobins cases; commit `9122b0d6`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-cargo-src-bin-programs
 
 ### R2.8 Clean room means clean room
