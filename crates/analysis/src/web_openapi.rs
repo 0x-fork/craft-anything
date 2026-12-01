@@ -25,8 +25,14 @@ pub fn export_openapi(bytes: &[u8], hidden_values: &[String], literal_segments: 
     // The decision compares canonical forms (see `canonical`), so it does not depend on which
     // spelling the caller chose; the redactor's spellings are checked as well.
     let red = Redactor::new(hidden_values);
-    let hidden: Vec<String> = hidden_values.iter().filter_map(|h| canonical(h)).filter(|h| !h.is_empty()).collect();
+    let hidden: Vec<Option<String>> = hidden_values.iter().filter(|h| !h.is_empty()).map(|h| canonical(h)).collect();
+    // A hidden value whose decoding never settles cannot be compared, so no literal is applied.
+    let hidden_unsettled = hidden.iter().any(Option::is_none);
+    let hidden: Vec<String> = hidden.into_iter().flatten().filter(|h| !h.is_empty()).collect();
     let (applied, rejected): (Vec<&String>, Vec<&String>) = literal_segments.iter().filter(|w| !w.is_empty()).partition(|w| {
+        if hidden_unsettled {
+            return false;
+        }
         // A word whose decoding never settles may hide anything: it is rejected.
         let Some(word) = canonical(w) else { return false };
         let part_of_hidden = !word.is_empty() && hidden.iter().any(|h| h.contains(&word) || word.contains(h.as_str()));
@@ -515,6 +521,12 @@ mod tests {
             assert_eq!(v["literal_segments"]["applied"], json!(["users"]), "{n} layers");
             assert_eq!(v["literal_segments"]["rejected_as_hidden_values"], rejected, "{n} layers");
         }
+        // The inverse: a hidden value in 17 layers cannot be compared, so no literal is applied.
+        let hidden_deep = layers(17);
+        let v = export_openapi(har.as_bytes(), &[hidden_deep], &["users".to_string(), "hello world".to_string()], 10).unwrap();
+        assert_eq!(v["literal_segments"]["applied"], json!([]));
+        assert_eq!(v["literal_segments"]["rejected_as_hidden_values"], 2);
+        assert!(!v.to_string().contains("hello"), "{v}");
         // An unrelated word that never settles is rejected too, since its content is unknown.
         let deep = (0..20).fold("zzz".to_string(), |w, _| w.replace('%', "%25").replace('z', "%7A"));
         let v = export_openapi(har.as_bytes(), &["hello world".to_string()], &[deep], 10).unwrap();
