@@ -125,7 +125,7 @@ fn web_scripts_save(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         (None, Some(path)) => {
             let path = abs_path(path, "capture_path")?;
             let bytes = read_capped(&path, 512 * 1024 * 1024)?;
-            let v: Value = serde_json::from_slice(&bytes).map_err(|e| ToolError::invalid(format!("{} is not JSON: {e}", path.display())))?;
+            let v: Value = serde_json::from_slice(&bytes).map_err(|e| ToolError::invalid(format!("capture is not JSON: {e}")))?;
             let s = if v.pointer("/log/entries").is_some() {
                 // The HAR reader parses the bytes itself; don't hold this copy meanwhile.
                 drop(v);
@@ -223,7 +223,7 @@ fn js_source_locate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             let path = abs_path(s, "script_path")?;
             let text = String::from_utf8_lossy(&read_capped(&path, 256 * 1024 * 1024)?).into_owned();
             let url = craft_anything_formats::sourcemap::find_source_mapping_url(&text).ok_or_else(|| {
-                ToolError::new(ErrorCode::FeatureMissing, format!("{} has no sourceMappingURL comment", path.display()))
+                ToolError::new(ErrorCode::FeatureMissing, "script has no sourceMappingURL comment")
                     .with_remediation("Pass source_map_path if you have the map file.")
             })?;
             if url.starts_with("data:") {
@@ -1085,6 +1085,26 @@ mod tests {
             let err = call(&e, id, json!({"path": path, "hidden_values": ["private@example.com"]})).unwrap_err();
             assert!(!format!("{err:?}").contains("private%40example.com"), "{err:?}");
         }
+    }
+
+    #[test]
+    fn script_errors_do_not_disclose_input_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-path.json");
+        let e = Engine::new(crate::testing::session());
+        std::fs::write(&path, b"{invalid").unwrap();
+        let err = call(&e, "web_scripts_save", json!({"capture_path": path, "output_directory": dir.path().join("out")})).unwrap_err();
+        assert!(!format!("{err:?}").contains("private-path"), "{err:?}");
+    }
+
+    #[test]
+    fn source_map_errors_do_not_disclose_input_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-path.json");
+        let e = Engine::new(crate::testing::session());
+        std::fs::write(&path, b"const x = 1;").unwrap();
+        let err = call(&e, "js_source_locate", json!({"script_path": path, "line": 1})).unwrap_err();
+        assert!(!format!("{err:?}").contains("private-path"), "{err:?}");
     }
 
     #[test]

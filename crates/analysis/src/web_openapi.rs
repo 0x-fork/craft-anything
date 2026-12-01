@@ -278,6 +278,7 @@ impl OpAcc {
         } else if !mime.is_empty() {
             let node = r.by_mime.entry(mime).or_insert_with(|| Some(Node::default())).get_or_insert_with(Node::default);
             node.seen += 1;
+            node.missing += 1;
         }
     }
 
@@ -338,6 +339,7 @@ enum Outline<'a> {
 #[derive(Default)]
 struct Node {
     seen: u64,
+    missing: u64,
     types: BTreeSet<&'static str>,
     objects: u64,
     props: BTreeMap<String, Node>,
@@ -418,7 +420,7 @@ impl Node {
         }
         if self.types.contains("object") {
             let props: Map<String, Value> = self.props.iter().map(|(k, n)| (k.clone(), n.schema(false, in_array))).collect();
-            let required: Vec<&String> = self.props.iter().filter(|(_, n)| n.seen == self.objects && self.objects == self.seen && self.objects > 0 && !in_array).map(|(k, _)| k).collect();
+            let required: Vec<&String> = self.props.iter().filter(|(_, n)| n.seen == self.objects && self.missing == 0 && self.objects > 0 && !in_array).map(|(k, _)| k).collect();
             s.insert("properties".into(), Value::Object(props));
             if !required.is_empty() {
                 s.insert("required".into(), json!(required));
@@ -641,6 +643,17 @@ mod tests {
             &doc(&v, "h.test")["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
         assert_eq!(schema["properties"]["id"]["type"], "integer", "{schema}");
         assert!(schema.get("required").is_none(), "{schema}");
+    }
+
+    #[test]
+    fn nullable_nested_objects_keep_required_fields() {
+        let har = json!({"log":{"version":"1.2","entries":[
+            {"request":{"method":"GET","url":"https://h.test/a","headers":[]},"response":{"status":200,"headers":[],"content":{"mimeType":"application/json","text":"{\"item\":null}"}}},
+            {"request":{"method":"GET","url":"https://h.test/a","headers":[]},"response":{"status":200,"headers":[],"content":{"mimeType":"application/json","text":"{\"item\":{\"id\":1}}"}}}
+        ]}});
+        let v = export_openapi(har.to_string().as_bytes(), &[], &[], 10).unwrap();
+        let schema = &doc(&v, "h.test")["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["properties"]["item"]["required"], json!(["id"]), "{schema}");
     }
 
     #[test]
