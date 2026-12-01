@@ -185,7 +185,7 @@ impl Redactor {
         Redactor { needles, log: Vec::new() }
     }
 
-    fn contains(&self, s: &str) -> bool {
+    pub(crate) fn contains(&self, s: &str) -> bool {
         self.needles.iter().any(|n| contains_ascii_ci(s, n))
     }
 

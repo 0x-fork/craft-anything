@@ -10,7 +10,7 @@
 //! observation. Fields inside arrays are never `required`: the outline merges array elements, so
 //! per-element presence is unknown.
 
-use crate::web_har::{HarOptions, contains_ascii_ci, inspect_har};
+use crate::web_har::{HarOptions, Redactor, contains_ascii_ci, inspect_har};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,12 +21,14 @@ const METHODS: &[&str] = &["get", "put", "post", "delete", "options", "head", "p
 pub fn export_openapi(bytes: &[u8], hidden_values: &[String], literal_segments: &[String], max_entries: usize) -> Result<Value, String> {
     let max_entries = max_entries.max(1);
     let opts = HarOptions { hidden_values: hidden_values.to_vec(), limit: max_entries, max_entries, ..Default::default() };
-    // A listed word that matches a value the caller wants hidden is dropped, never written, and
-    // only counted in the result.
+    // A listed word that matches a value the caller wants hidden, in any spelling the redactor
+    // knows (raw, percent-encoded, form-encoded, JSON-escaped), or that is part of one, is
+    // dropped, never written, and only counted in the result.
+    let red = Redactor::new(hidden_values);
     let (applied, rejected): (Vec<&String>, Vec<&String>) = literal_segments
         .iter()
         .filter(|w| !w.is_empty())
-        .partition(|w| !hidden_values.iter().any(|h| !h.is_empty() && (contains_ascii_ci(w, h) || contains_ascii_ci(h, w))));
+        .partition(|w| !red.contains(w) && !hidden_values.iter().any(|h| !h.is_empty() && contains_ascii_ci(h, w)));
     let applied: Vec<String> = applied.into_iter().cloned().collect();
     let mut result = documents_from_inspection(&inspect_har(bytes, &opts)?, &applied);
     if let Some(o) = result.as_object_mut() {
@@ -462,6 +464,19 @@ mod tests {
         let har = format!(r#"{{"log":{{"version":"1.2","entries":[{}]}}}}"#, entries.join(","));
         let allowed: Vec<String> = allowed.iter().map(|w| w.to_string()).collect();
         export_openapi(har.as_bytes(), &[], &allowed, 100).unwrap()
+    }
+
+    #[test]
+    fn an_encoded_spelling_of_a_hidden_value_is_not_kept_as_a_literal() {
+        let har = r#"{"log":{"version":"1.2","entries":[{"request":{"method":"GET","url":"https://h.test/users/hello%20world","headers":[]},"response":{"status":200,"headers":[],"content":{"size":0,"mimeType":""}}}]}}"#;
+        for spelling in ["hello%20world", "hello+world", "HELLO%20WORLD", "hello world"] {
+            let allowed = ["users".to_string(), spelling.to_string()];
+            let v = export_openapi(har.as_bytes(), &["hello world".to_string()], &allowed, 10).unwrap();
+            assert_eq!(v["literal_segments"]["applied"], json!(["users"]), "{spelling}");
+            assert_eq!(v["literal_segments"]["rejected_as_hidden_values"], 1, "{spelling}");
+            let text = v.to_string();
+            assert!(!text.to_ascii_lowercase().contains("hello"), "{spelling}: {text}");
+        }
     }
 
     #[test]
