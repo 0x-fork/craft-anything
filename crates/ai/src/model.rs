@@ -286,7 +286,6 @@ pub struct TurnRequest<'a> {
     pub tools: &'a [ToolDef],
     pub effort: Effort,
     pub max_tokens: u32,
-    /// What the record of this request says about it (see [`crate::requests`]).
     pub tag: crate::requests::Tag,
 }
 
@@ -350,7 +349,7 @@ pub trait ChatModel: Send {
     fn model(&self) -> String;
     /// The context window its server says it has loaded, when it says one (see [`crate::window`]).
     /// Asked on the agent's worker, never on the UI thread.
-    fn context_window(&self) -> Option<crate::window::Window> {
+    fn context_window(&self, _tag: &crate::requests::Tag) -> Option<crate::window::Window> {
         None
     }
 }

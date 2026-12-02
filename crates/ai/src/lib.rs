@@ -43,6 +43,7 @@ pub use model::Effort;
 
 use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
 use crate::model::{ChatModel, Delta, Msg, Stop, TurnRequest, TurnResult};
+use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_engine::{CancelToken, Engine, Settings};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
@@ -311,6 +312,16 @@ fn compatible_client(name: &str, base: &str, key: Option<String>, model: &str, s
         o.extra_headers.push((openai::OPENCODE_GO_SESSION_HEADER, session.to_string()));
     }
     o
+}
+
+fn named(mut o: openai::OpenAi, name: &str) -> openai::OpenAi {
+    o.backend = Some(name.to_string());
+    o
+}
+
+fn named_anthropic(mut a: anthropic::Anthropic, name: &str) -> anthropic::Anthropic {
+    a.backend = Some(name.to_string());
+    a
 }
 
 /// Where OpenCode Go lists its models: the chat base ends in `/openai/v1`, while the list answers at
@@ -609,8 +620,8 @@ impl ChatModel for Tunneled {
         self.inner.model()
     }
 
-    fn context_window(&self) -> Option<window::Window> {
-        self.inner.context_window()
+    fn context_window(&self, tag: &requests::Tag) -> Option<window::Window> {
+        self.inner.context_window(tag)
     }
 }
 
@@ -1531,11 +1542,12 @@ impl AiHub {
         let e = self.entry(name)?;
         let base = e.config.base_url.as_deref().filter(|b| !b.trim().is_empty());
         let t = Duration::from_secs(10);
+        let name = e.config.name.as_str();
         match e.config.kind {
-            BackendKind::Anthropic => anthropic::Anthropic::new(base, self.key_for(&e, None, true)?, &e.config.model).list_models(t),
-            BackendKind::Openai => openai::OpenAi::official(base, self.key_for(&e, None, true)?, &e.config.model).list_models(t),
-            BackendKind::Openrouter => openai::OpenAi::openrouter(base, self.key_for(&e, None, true)?, &e.config.model).list_models(t),
-            BackendKind::Gemini => openai::OpenAi::gemini(base, self.key_for(&e, None, true)?, &e.config.model).list_models(t),
+            BackendKind::Anthropic => named_anthropic(anthropic::Anthropic::new(base, self.key_for(&e, None, true)?, &e.config.model), name).list_models(t),
+            BackendKind::Openai => named(openai::OpenAi::official(base, self.key_for(&e, None, true)?, &e.config.model), name).list_models(t),
+            BackendKind::Openrouter => named(openai::OpenAi::openrouter(base, self.key_for(&e, None, true)?, &e.config.model), name).list_models(t),
+            BackendKind::Gemini => named(openai::OpenAi::gemini(base, self.key_for(&e, None, true)?, &e.config.model), name).list_models(t),
             BackendKind::OpenaiCompatible => {
                 if e.config.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) {
                     return Err(ToolError::unavailable("Listing models on a remote server isn't supported yet.").with_remediation("Type the model name."));
@@ -1544,9 +1556,9 @@ impl AiHub {
                 let key = self.keys.get(&e.config.name).or_else(|| go_env_key(b).or_else(|| providers::env_key(b)));
                 if openai::is_opencode_go(b) {
                     // The chat base ends in /openai/v1; the model list answers at /v1 instead.
-                    return compatible_client(&e.config.name, &opencode_go_models_base(b), key, "", "").list_models(t);
+                    return named(compatible_client(&e.config.name, &opencode_go_models_base(b), key, "", ""), name).list_models(t);
                 }
-                compatible_client(&e.config.name, b, key, "", "").list_models(t)
+                named(compatible_client(&e.config.name, b, key, "", ""), name).list_models(t)
             }
             BackendKind::AgentCli => self.model_choices(name),
         }
@@ -1676,7 +1688,8 @@ impl AiHub {
             .spawn(move || {
                 let msgs = req_parts();
                 // The level the AI is set to, so the test sends what its conversations will.
-                let req = TurnRequest { effort: prompt::choose_effort(slot.effort), ..req_owned(&msgs) };
+                let tag = requests::Tag::of(RequestType::ConnectionTest);
+                let req = TurnRequest { effort: prompt::choose_effort(slot.effort), tag, ..req_owned(&msgs) };
                 let r = slot.model.turn(&req, &mut |_| {}, &stop).map(|r| (r, slot.model.model()));
                 let _ = tx.send(r);
             })
@@ -1782,14 +1795,22 @@ fn req_owned(msgs: &[Msg]) -> TurnRequest<'_> {
 fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
     let start = Instant::now();
     let t = Duration::from_secs(8);
+    let name = e.config.name.as_str();
+    let ask = RequestType::ConnectionTest;
     let base = e.config.base_url.as_deref().filter(|b| !b.trim().is_empty());
     let need =
         |k: Option<String>| k.ok_or_else(|| format!("no API key (set it in Settings → AI or {})", keys::env_var(e.config.kind).unwrap_or("the environment")));
     let r: Result<(), String> = match e.config.kind {
-        BackendKind::Anthropic => anthropic::Anthropic::new(base, need(key)?, &e.config.model).list_models(t).map(|_| ()).map_err(|x| x.message),
-        BackendKind::Openai => openai::OpenAi::official(base, need(key)?, &e.config.model).list_models(t).map(|_| ()).map_err(|x| x.message),
-        BackendKind::Openrouter => openai::OpenAi::openrouter(base, need(key)?, &e.config.model).list_models(t).map(|_| ()).map_err(|x| x.message),
-        BackendKind::Gemini => openai::OpenAi::gemini(base, need(key)?, &e.config.model).list_models(t).map(|_| ()).map_err(|x| x.message),
+        BackendKind::Anthropic => {
+            named_anthropic(anthropic::Anthropic::new(base, need(key)?, &e.config.model), name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+        }
+        BackendKind::Openai => {
+            named(openai::OpenAi::official(base, need(key)?, &e.config.model), name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+        }
+        BackendKind::Openrouter => {
+            named(openai::OpenAi::openrouter(base, need(key)?, &e.config.model), name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+        }
+        BackendKind::Gemini => named(openai::OpenAi::gemini(base, need(key)?, &e.config.model), name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message),
         BackendKind::OpenaiCompatible | BackendKind::AgentCli if e.config.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) => {
             let host = e.config.ssh_host.clone().unwrap_or_default();
             craft_anything_platform::Process::new("ssh")
@@ -1806,12 +1827,15 @@ fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
                 // The list answers at /v1, not under the chat path's /openai/v1. A key is still
                 // required here, so "reachable" never means "callable without one".
                 let key = need(key)?;
-                compatible_client(&e.config.name, &opencode_go_models_base(b), Some(key), "", "").list_models(t).map(|_| ()).map_err(|x| x.message)
+                named(compatible_client(&e.config.name, &opencode_go_models_base(b), Some(key), "", ""), name)
+                    .list_models_as(ask, t)
+                    .map(|_| ())
+                    .map_err(|x| x.message)
             } else if !b.starts_with("https://") && !detect::port_open(b, Duration::from_millis(500)) {
                 Err(format!("nothing is listening at {b}"))
             } else {
                 // An open port isn't a model server: another program may hold it (#37).
-                compatible_client(&e.config.name, b, key, &e.config.model, "").list_models(t).map(|_| ()).map_err(|x| x.message)
+                named(compatible_client(&e.config.name, b, key, &e.config.model, ""), name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
             }
         }
         BackendKind::AgentCli => match cli_agents::program_of(&e.config, &e.options) {

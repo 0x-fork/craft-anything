@@ -1,49 +1,95 @@
-//! One record for each HTTP call to an API backend. It is made where the call happens
-//! ([`crate::http`]), so a caller can't skip it, and it never fails the call.
+//! One record for each HTTP call to an API backend. Recording never fails the call.
 
 use crate::model::Usage;
 use craft_anything_engine::ai_requests::{self, AiRequest, RequestResult, RequestType};
 use craft_anything_engine::journal;
 use craft_anything_evidence::ToolError;
+use craft_anything_platform::sync::Mutex;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
-/// What the caller of a request says about it.
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+const KEPT: usize = 50;
+
+/// One table for the whole process, so every chat, build and worker on a backend counts together.
+static TABLE: Mutex<Table> = Mutex::new(Table { starts: BTreeMap::new(), newest: None, finished: VecDeque::new() });
+
+#[derive(Debug)]
+struct Table {
+    starts: BTreeMap<String, VecDeque<Instant>>,
+    newest: Option<String>,
+    finished: VecDeque<AiRequest>,
+}
+
+fn table() -> craft_anything_platform::sync::MutexGuard<'static, Table> {
+    TABLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The requests of this process to API backends. Other apps and processes aren't in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Live {
+    pub newest: Option<String>,
+    /// For each backend that sent a request: how many started in the 60 seconds before.
+    pub rates: BTreeMap<String, usize>,
+    pub finished: Vec<AiRequest>,
+}
+
+pub fn live(now: Instant) -> Live {
+    let table = table();
+    let within = |at: &&Instant| **at <= now && now.duration_since(**at) < RATE_WINDOW;
+    Live {
+        newest: table.newest.clone(),
+        rates: table.starts.iter().map(|(backend, at)| (backend.clone(), at.iter().filter(within).count())).collect(),
+        finished: table.finished.iter().cloned().collect(),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Tag {
-    /// The project whose journal gets the record; none keeps it out of every journal.
+    pub request_type: RequestType,
+    pub retry: bool,
     pub project: Option<PathBuf>,
 }
 
-/// A call that is counted. The functions that send a request take `Option<Count>`: `None` is a
-/// call that isn't counted, such as one to a server that isn't set up as an AI.
+impl Tag {
+    pub fn of(request_type: RequestType) -> Tag {
+        Tag { request_type, ..Tag::default() }
+    }
+
+    pub fn to(&self, request_type: RequestType) -> Tag {
+        Tag { request_type, retry: false, ..self.clone() }
+    }
+
+    pub fn again(&self) -> Tag {
+        Tag { retry: true, ..self.clone() }
+    }
+}
+
+/// The send functions take `Option<Count>`: `None` is a call that isn't counted.
 #[derive(Debug, Clone, Copy)]
 pub struct Count<'a> {
-    /// The backend's name in the settings.
     pub backend: &'a str,
     pub model: &'a str,
     pub tag: &'a Tag,
 }
 
-/// The tokens a service reported for a request; absent when it didn't say.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Reported {
-    /// Every input token, cached ones included.
     pub input: Option<u64>,
     pub output: Option<u64>,
 }
 
 impl Reported {
-    /// From a stream's usage, whose `input_tokens` leaves out the cached ones. `said` is whether the
-    /// service gave the input and the output count.
+    /// `Usage::input_tokens` leaves out the cached ones, so they are added back.
     pub(crate) fn from_usage(usage: Usage, said: (bool, bool)) -> Reported {
         let input = usage.input_tokens.saturating_add(usage.cache_read_tokens).saturating_add(usage.cache_write_tokens);
         Reported { input: said.0.then_some(input), output: said.1.then_some(usage.output_tokens) }
     }
 }
 
-/// A request in flight. It records itself once: when [`Call::finish`]ed, or as failed when
-/// dropped before that.
+/// Records itself once: when finished, or as failed if dropped first.
 #[derive(Debug)]
 pub struct Call {
     open: Option<Box<Open>>,
@@ -57,7 +103,6 @@ struct Open {
 }
 
 impl Call {
-    /// Call this as the request is sent.
     pub(crate) fn start(count: Option<Count<'_>>) -> Call {
         let open = count.map(|c| {
             let (_, date, time) = journal::now_utc();
@@ -65,19 +110,33 @@ impl Call {
                 started: format!("{date}T{time}Z"),
                 backend: c.backend.to_string(),
                 model: c.model.to_string(),
-                request_type: RequestType::ModelReply,
+                request_type: c.tag.request_type,
+                retry: c.tag.retry,
                 total_ms: 0,
                 result: RequestResult::Failed,
                 status: None,
                 input_tokens: None,
                 output_tokens: None,
             };
-            Box::new(Open { record, project: c.tag.project.clone(), sent: Instant::now() })
+            let sent = Instant::now();
+            let mut table = table();
+            let starts = table.starts.entry(record.backend.clone()).or_default();
+            while starts.front().is_some_and(|at| sent.duration_since(*at) >= RATE_WINDOW) {
+                starts.pop_front();
+            }
+            starts.push_back(sent);
+            table.newest = Some(record.backend.clone());
+            Box::new(Open { record, project: c.tag.project.clone(), sent })
         });
         Call { open }
     }
 
-    /// The service answered with this HTTP status.
+    pub(crate) fn retried(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.record.retry = true;
+        }
+    }
+
     pub(crate) fn answered(&mut self, status: u16) {
         if let Some(open) = &mut self.open {
             open.record.status = Some(status);
@@ -91,7 +150,6 @@ impl Call {
         }
     }
 
-    /// The request ended with `result`. Only how it ended is kept, never the error's words.
     pub(crate) fn finish<T>(mut self, result: &Result<T, ToolError>) {
         self.close(if result.is_ok() { RequestResult::Success } else { RequestResult::Failed });
     }
@@ -104,6 +162,9 @@ impl Call {
         if let Some(root) = project {
             ai_requests::record(&root, &record);
         }
+        let mut table = table();
+        table.finished.push_front(record);
+        table.finished.truncate(KEPT);
     }
 }
 

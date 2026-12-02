@@ -59,8 +59,8 @@ impl ChatModel for Paced {
         self.inner.model()
     }
 
-    fn context_window(&self) -> Option<crate::window::Window> {
-        self.inner.context_window()
+    fn context_window(&self, tag: &crate::requests::Tag) -> Option<crate::window::Window> {
+        self.inner.context_window(tag)
     }
 }
 
@@ -80,7 +80,7 @@ mod tests {
             "m".into()
         }
 
-        fn context_window(&self) -> Option<crate::window::Window> {
+        fn context_window(&self, _: &crate::requests::Tag) -> Option<crate::window::Window> {
             Some(crate::window::Window { tokens: 32_768, source: "test" })
         }
     }
@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn the_servers_window_is_still_read_through_the_pacing() {
         let paced = Paced { inner: Box::new(Refuses), backend: "window".into(), gap: Duration::from_secs(60) };
-        assert_eq!(paced.context_window().map(|w| w.tokens), Some(32_768));
+        assert_eq!(paced.context_window(&Default::default()).map(|w| w.tokens), Some(32_768));
     }
 
     #[test]

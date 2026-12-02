@@ -139,7 +139,6 @@ pub fn ask(
             let host = Arc::new(ReadOnlyHost(EngineHost(engine)));
             let slot = hub.build_model(&entry)?;
             let toolsets = [Toolset::Core, Toolset::Build].into_iter().collect();
-            // The project the builder's own requests are recorded in.
             let project = Some(ws.investigation_dir()).filter(|dir| dir.is_dir());
             let conv = crate::agent::ApiConversation::start_with(
                 host,

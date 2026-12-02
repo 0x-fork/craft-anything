@@ -3,7 +3,8 @@
 
 use crate::http::{self, SseEvent};
 use crate::model::{Block, ChatModel, Delta, Effort, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
-use crate::requests::{Count, Reported};
+use crate::requests::{Count, Reported, Tag};
+use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde_json::{Value, json};
 
@@ -52,8 +53,7 @@ pub struct Anthropic {
     pub fallbacks: bool,
     /// The AI's own limit on one streamed answer; none uses the defaults.
     pub stream_limit: Option<std::time::Duration>,
-    /// The backend its requests are counted under; none for a client that isn't a set-up AI, whose
-    /// requests aren't counted.
+    /// None: its requests aren't counted.
     pub backend: Option<String>,
 }
 
@@ -125,9 +125,15 @@ impl Anthropic {
 
     /// Model ids available to this key.
     pub fn list_models(&self, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        self.list_models_as(RequestType::ModelList, timeout)
+    }
+
+    pub(crate) fn list_models_as(&self, request_type: RequestType, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        let tag = Tag::of(request_type);
+        let count = self.backend.as_deref().map(|backend| Count { backend, model: "", tag: &tag });
         let agent = http::quick_agent(timeout);
         let deadline = std::time::Instant::now() + timeout;
-        let v = http::get_json(&agent, "Anthropic", &self.url("models"), &self.headers(), deadline)?;
+        let v = http::get_json(&agent, "Anthropic", &self.url("models"), &self.headers(), deadline, count)?;
         Ok(v.get("data")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect())
@@ -205,7 +211,6 @@ enum Partial {
 pub struct StreamState {
     blocks: Vec<Partial>,
     pub usage: Usage,
-    /// Whether the service said how many input and output tokens it used.
     said: (bool, bool),
     pub stop: Option<StopReason>,
     pub model: String,

@@ -11,13 +11,11 @@ use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 
-/// Reads the records of the requests the open project sent to AI backends.
 pub const AI_REQUESTS_TOOL: &str = "project_ai_requests_show";
-/// What the summary of the records covers.
 const AI_REQUESTS_COVER: &str = "This covers finished requests to API backends. A request still in progress when the app ended has no record, and agent apps send their own requests, which aren't counted.";
 
 /// Sets an unreadable usage.json aside and starts counting again.
@@ -42,7 +40,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: AI_REQUESTS_TOOL,
             title: "Show AI requests",
-            summary: "The requests the open project sent to API backends, newest first (paged with offset/limit; one journal day with `day`): when each started, its backend, model and type, how long it took, how it ended, its HTTP status and the tokens the service reported (null: not reported). With a request count.",
+            summary: "The requests the open project sent to API backends, newest first (paged with offset/limit; one journal day with `day`): when each started, its backend, model and type, whether it was a retry, how long it took, how it ended, its HTTP status and the tokens the service reported (null: not reported). With a request count, and a count for each type.",
             beginner: "Shows what Craft Anything asked your AI service, and how long each request took.",
             toolset: Toolset::Projects,
             effects: Effects::READ_ONLY,
@@ -241,6 +239,10 @@ fn project_ai_requests_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let wanted: Vec<String> = days.iter().filter(|d| p.day.as_ref().is_none_or(|day| day == *d)).cloned().collect();
     let found = ai_requests::read(&root, &wanted, || ctx.cancel.check())?;
     let total = found.requests.len();
+    let mut by_type = BTreeMap::<ai_requests::RequestType, usize>::new();
+    for request in &found.requests {
+        *by_type.entry(request.request_type).or_default() += 1;
+    }
     let limit = p.limit.unwrap_or(50).clamp(1, 500);
     let page: Vec<&ai_requests::AiRequest> = found.requests.iter().skip(p.offset).take(limit).collect();
     let next = p.offset.saturating_add(page.len());
@@ -249,6 +251,7 @@ fn project_ai_requests_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
         "day": p.day,
         "days": days,
         "request_count": total,
+        "by_type": by_type,
         "requests": page,
         "next_offset": (next < total).then_some(next),
         "partial": found.unreadable > 0,

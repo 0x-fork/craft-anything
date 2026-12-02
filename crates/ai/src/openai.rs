@@ -4,7 +4,8 @@
 
 use crate::http::{self, SseEvent};
 use crate::model::{Block, ChatModel, Delta, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
-use crate::requests::{Count, Reported};
+use crate::requests::{Count, Reported, Tag};
+use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -93,8 +94,7 @@ pub struct OpenAi {
     /// A server on this computer or its network, asked for its window in its own ways too; any
     /// other is asked only through its model list.
     pub on_this_network: bool,
-    /// The backend its requests are counted under; none for a client that isn't a set-up AI, whose
-    /// requests aren't counted.
+    /// None: its requests aren't counted.
     pub backend: Option<String>,
 }
 
@@ -289,7 +289,7 @@ impl OpenAi {
         let agent = http::quick_agent(timeout);
         let get = |path: &str| {
             let deadline = std::time::Instant::now() + timeout;
-            http::get_json(&agent, &self.label, &format!("{root}{path}"), &self.headers(), deadline).ok()
+            http::get_json(&agent, &self.label, &format!("{root}{path}"), &self.headers(), deadline, None).ok()
         };
         let ids = |entries: Vec<&Value>, keys: &[&str]| {
             let mut out: Vec<String> = Vec::new();
@@ -340,9 +340,19 @@ impl OpenAi {
     }
 
     pub(crate) fn model_catalog(&self, connect: std::time::Duration, wait: std::time::Duration) -> Result<ModelCatalog, ToolError> {
+        self.catalog_as(RequestType::ModelList, connect, wait)
+    }
+
+    pub(crate) fn list_models_as(&self, request_type: RequestType, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        self.catalog_as(request_type, timeout, timeout).map(|catalog| catalog.ids)
+    }
+
+    fn catalog_as(&self, request_type: RequestType, connect: std::time::Duration, wait: std::time::Duration) -> Result<ModelCatalog, ToolError> {
+        let tag = Tag::of(request_type);
+        let count = self.backend.as_deref().map(|backend| Count { backend, model: "", tag: &tag });
         let agent = http::agent(connect, wait, wait);
         let deadline = std::time::Instant::now() + wait;
-        let v = http::get_json(&agent, &self.label, &self.url("models"), &self.headers(), deadline).map_err(|e| self.explain_key(e))?;
+        let v = http::get_json(&agent, &self.label, &self.url("models"), &self.headers(), deadline, count).map_err(|e| self.explain_key(e))?;
         let arr = v.get("data").or_else(|| v.get("models")).and_then(Value::as_array).cloned().unwrap_or_default();
         // A catalogue may list a model only for another API (Responses, Messages): such an entry
         // would fail on a chat-completions client, so skip it when the entry says which APIs it
@@ -406,14 +416,14 @@ impl ChatModel for OpenAi {
             Err(e) if !self.react && self.auto_react && !req.tools.is_empty() && (rejects_tools(&e) || self.no_provider_for_tools(&e)) => {
                 log::info!("{} rejected tool calling; switching to the text protocol", self.label);
                 self.react = true;
-                self.stream_once(req, on_delta, stop)
+                self.stream_once(&TurnRequest { tag: req.tag.again(), ..req.clone() }, on_delta, stop)
             }
             // With no max_tokens, OpenRouter holds the model's whole output limit against the key's
             // credit; it says what it can afford, so ask once more for an answer that long (#1213).
             Err(e) if self.openrouter && affordable(&e).is_some_and(|n| n >= MIN_AFFORDABLE_ANSWER && self.answer_cap.is_none_or(|c| n < c)) => {
                 self.answer_cap = affordable(&e);
                 log::info!("{} can afford an answer of {:?} tokens; asking for that", self.label, self.answer_cap);
-                self.stream_once(req, on_delta, stop)
+                self.stream_once(&TurnRequest { tag: req.tag.again(), ..req.clone() }, on_delta, stop)
             }
             other => other,
         }
@@ -423,12 +433,14 @@ impl ChatModel for OpenAi {
         self.model.clone()
     }
 
-    fn context_window(&self) -> Option<crate::window::Window> {
+    fn context_window(&self, tag: &Tag) -> Option<crate::window::Window> {
         if !self.asks_window {
             return None;
         }
         let server = crate::window::Server { base: &self.base_url, model: &self.model };
-        crate::window::read_from_server(&server, &self.headers(), self.on_this_network)
+        let tag = tag.to(RequestType::ContextSize);
+        let count = self.backend.as_deref().map(|backend| Count { backend, model: &self.model, tag: &tag });
+        crate::window::read_from_server(&server, &self.headers(), self.on_this_network, count)
     }
 }
 
@@ -552,7 +564,6 @@ pub struct ChatStream {
     text: String,
     calls: BTreeMap<u64, CallAcc>,
     pub usage: Usage,
-    /// Whether the service said how many input and output tokens it used.
     said: (bool, bool),
     pub finish: Option<String>,
     pub model: String,

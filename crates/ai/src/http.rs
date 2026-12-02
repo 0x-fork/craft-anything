@@ -237,8 +237,7 @@ fn response_detail(value: &Value) -> Option<String> {
     }
 }
 
-/// POST JSON and return a reader over the (streamed) body; errors on non-2xx. The request is
-/// recorded as `count` says: finish the returned [`Call`] once the body is read.
+/// POST JSON and return a reader over the (streamed) body; errors on non-2xx.
 pub fn post_json(
     agent: &ureq::Agent,
     what: &str,
@@ -284,8 +283,29 @@ const GET_TRIES: u32 = 3;
 
 /// GET JSON. A GET is safe to repeat, unlike a POST that may already be billed, so a call cut
 /// short by a signal on this computer is simply made again within `deadline`.
-pub fn get_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], deadline: Instant) -> Result<Value, ToolError> {
-    get_json_within(deadline, |left| get_json_once(agent, what, url, headers, left)).map_err(get_error)
+pub fn get_json(
+    agent: &ureq::Agent,
+    what: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    deadline: Instant,
+    count: Option<Count<'_>>,
+) -> Result<Value, ToolError> {
+    get_counted(deadline, count, |left, call| get_json_once(agent, what, url, headers, left, call)).map_err(get_error)
+}
+
+fn get_counted(deadline: Instant, count: Option<Count<'_>>, mut once: impl FnMut(Duration, &mut Call) -> Result<Value, ToolError>) -> Result<Value, ToolError> {
+    let mut tries = 0u32;
+    get_json_within(deadline, |left| {
+        let mut call = Call::start(count);
+        if tries > 0 {
+            call.retried();
+        }
+        tries = tries.saturating_add(1);
+        let got = once(left, &mut call);
+        call.finish(&got);
+        got
+    })
 }
 
 /// The retry loop `get_json` uses, with the call separate so a test can cut it short.
@@ -296,7 +316,7 @@ fn get_json_within(deadline: Instant, call: impl FnMut(Duration) -> Result<Value
 /// One GET attempt, with every phase bounded by the time left so a retry stays inside the caller's
 /// deadline. The phase timeouts keep their own kind (a reached-but-slow server still says so); the
 /// global timeout is a hair later so it only caps the whole attempt.
-fn get_json_once(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], left: Duration) -> Result<Value, ToolError> {
+fn get_json_once(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], left: Duration, call: &mut Call) -> Result<Value, ToolError> {
     let mut req = agent
         .get(url)
         .config()
@@ -313,6 +333,7 @@ fn get_json_once(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, S
     }
     let resp = req.call().map_err(|e| net_error(what, url, e))?;
     let status = resp.status().as_u16();
+    call.answered(status);
     let text = resp.into_body().read_to_string().map_err(|e| net_error(what, url, e))?;
     if !(200..300).contains(&status) {
         return Err(status_error(what, status, &text));
@@ -790,6 +811,25 @@ mod tests {
         assert_eq!(e.code, ErrorCode::NoPermission);
         assert!(e.message.contains("invalid x-api-key"));
         assert_eq!(status_error("x", 429, "slow down").code, ErrorCode::OverLimit);
+    }
+
+    #[test]
+    fn each_try_of_an_interrupted_read_is_counted_as_its_own_request() {
+        let tag = crate::requests::Tag::default();
+        let count = Count { backend: "Requests-interrupted", model: "", tag: &tag };
+        let mut tries = 0;
+        let read = get_counted(Instant::now() + Duration::from_secs(5), Some(count), |_, _| {
+            tries += 1;
+            if tries == 1 {
+                let cut = ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                Err(net_error("Stand-in", "http://127.0.0.1:1/v1/models", cut))
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        });
+        assert!(read.is_ok(), "{read:?}");
+        let made: Vec<bool> = crate::requests::live(Instant::now()).finished.iter().filter(|r| r.backend == "Requests-interrupted").map(|r| r.retry).collect();
+        assert_eq!(made, [true, false], "newest first");
     }
 
     #[test]

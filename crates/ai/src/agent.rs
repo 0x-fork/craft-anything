@@ -10,6 +10,7 @@ use crate::model::{Block, ChatModel, Delta, Effort, Msg, Speaker, Stop, StopReas
 use crate::price::{self, Meter};
 use crate::prompt;
 use crate::{AgentEvent, Conversation, TurnFailure};
+use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Engine, Registry, ToolOutput, Toolset};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
@@ -43,7 +44,6 @@ pub trait ToolHost: Send + Sync {
     fn toolset_of(&self, id: &str) -> Option<Toolset>;
     fn call(&self, id: &str, input: Value, consent: bool, cancel: CancelToken) -> Result<ToolOutput, ToolError>;
     fn journal(&self, kind: &str, entry: Value);
-    /// The folder of the open project, whose journal gets the records of its requests.
     fn project_root(&self) -> Option<std::path::PathBuf> {
         None
     }
@@ -305,8 +305,7 @@ pub struct LoopConfig {
     /// Detach any build workspace `investigation.cany` attached to the engine session before
     /// reading or writing investigation state in this chat (#2341).
     pub detach_workspace_investigation: bool,
-    /// The project whose journal gets the records of the requests, when the host's own session
-    /// has no project open (a question about a build).
+    /// For request records, when the host's session has no project open.
     pub project: Option<std::path::PathBuf>,
 }
 
@@ -445,6 +444,7 @@ pub struct AgentLoop {
     /// What each backend's server said its window is when asked ahead of time, by chain position:
     /// how many times it was asked and the window it named (see [`AgentLoop::ask_window`]).
     read_windows: BTreeMap<usize, (u8, Option<u64>)>,
+    resend: bool,
 }
 
 /// How many times a server is asked for its window: before the backend's first turn, and once
@@ -535,6 +535,7 @@ impl AgentLoop {
     /// continue the failed model request using the same history.
     fn handle_turn(&mut self, text: Option<&str>) {
         self.stop.reset();
+        self.resend = text.is_none();
         let cancel = CancelToken::default();
         *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel.clone();
         if self.cfg.detach_workspace_investigation {
@@ -714,8 +715,9 @@ impl AgentLoop {
         if window.is_some() || asked >= WINDOW_ASKS {
             return;
         }
+        let tag = self.tag();
         let Some(slot) = self.chain.get(self.current) else { return };
-        let read = slot.model.context_window();
+        let read = slot.model.context_window(&tag);
         if let Some(w) = read {
             self.host.journal("context", json!({"action": "window", "backend": slot.name, "window": w.tokens, "source": w.source}));
         }
@@ -757,7 +759,7 @@ impl AgentLoop {
         let cut = context::cut_point(&self.history)?;
         self.emit(AgentEvent::Status { text: "Making room: summarising the earlier work…".into() });
         let messages = context::with_summary_request(&self.history[..cut]);
-        let tag = self.tag();
+        let tag = self.tag().to(RequestType::Summary);
         let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS, tag };
         let (stop, events) = (self.stop.clone(), self.events.clone());
         let say = &mut |d| {
@@ -804,9 +806,8 @@ impl AgentLoop {
         accounted
     }
 
-    /// What the records of this conversation's requests say about them.
     fn tag(&self) -> crate::requests::Tag {
-        crate::requests::Tag { project: self.cfg.project.clone().or_else(|| self.host.project_root()) }
+        crate::requests::Tag { project: self.cfg.project.clone().or_else(|| self.host.project_root()), ..Default::default() }
     }
 
     /// The system prompt and tools for the backend now in use, its tool list chosen afresh.
@@ -842,7 +843,8 @@ impl AgentLoop {
             let events = self.events.clone();
             let mut produced = false;
             let stop = self.stop.clone();
-            let tag = self.tag();
+            let mut tag = self.tag();
+            tag.retry = std::mem::take(&mut self.resend);
             let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS, tag };
             let slot = self.chain.get_mut(self.current)?;
             let r = slot.model.turn(
@@ -897,6 +899,7 @@ impl AgentLoop {
                         }
                         // The same request would be refused the same way: ask again only when it changed.
                         if switched || context::estimate_tokens(&self.history) < before {
+                            self.resend = true;
                             continue;
                         }
                     }
@@ -1096,6 +1099,7 @@ impl ApiConversation {
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
+            resend: false,
         };
         let busy2 = busy.clone();
         std::thread::Builder::new()
@@ -1803,6 +1807,7 @@ pub(crate) mod tests {
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
+            resend: false,
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];
 
@@ -1862,6 +1867,7 @@ pub(crate) mod tests {
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
+            resend: false,
         };
         agent.fit_system();
         assert!(!agent.system_lean, "a 100k budget gets every tool");
@@ -1912,7 +1918,7 @@ pub(crate) mod tests {
         fn model(&self) -> String {
             "windowed".into()
         }
-        fn context_window(&self) -> Option<crate::window::Window> {
+        fn context_window(&self, _: &crate::requests::Tag) -> Option<crate::window::Window> {
             let n = self.asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.window.filter(|_| n > 0).map(|tokens| crate::window::Window { tokens, source: "test" })
         }
@@ -2069,8 +2075,8 @@ pub(crate) mod tests {
         fn model(&self) -> String {
             "recorded".into()
         }
-        fn context_window(&self) -> Option<crate::window::Window> {
-            self.windowed.context_window()
+        fn context_window(&self, tag: &crate::requests::Tag) -> Option<crate::window::Window> {
+            self.windowed.context_window(tag)
         }
     }
 
