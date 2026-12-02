@@ -345,6 +345,19 @@ fn request_spacing_is_held_time() {
 }
 
 #[test]
+fn the_request_rate_covers_the_last_60_seconds() {
+    let (url, _) = mock(vec![(200, "text/event-stream", reply(true))]);
+    let (h, _config, _dir) = hub_with_project();
+    add(&h, "Requests-rate", BackendKind::OpenaiCompatible, &url, None);
+    ask(&h, "Requests-rate");
+
+    let rate = |later: u64| crate::requests::live(Instant::now() + Duration::from_secs(later)).rates["Requests-rate"];
+    assert!(rate(0) > 0);
+    assert!(rate(30) == rate(0), "still inside the window");
+    assert_eq!(rate(61), 0);
+}
+
+#[test]
 fn the_tool_runs_in_clean_room_mode() {
     assert!(craft_anything_engine::clean_room::allows("project_ai_requests_show"));
 }

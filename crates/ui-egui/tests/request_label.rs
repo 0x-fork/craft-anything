@@ -1,0 +1,116 @@
+//! The request figures in the app without a screen, with an AI call against a stand-in server.
+//! The request table is the whole process's, so this binary holds one test.
+
+use craft_anything_ai::{BackendConfig, BackendKind, Conversation};
+use craft_anything_engine::Mode;
+use craft_anything_ui_egui::{CraftApp, demo};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::time::{Duration, Instant};
+
+const BACKEND: &str = "Stand-in";
+
+struct Server {
+    url: String,
+    /// How many HTTP requests arrived.
+    got: Arc<AtomicUsize>,
+    asked: Arc<AtomicUsize>,
+    /// Lets one held model request have its reply.
+    reply: Sender<()>,
+}
+
+fn server() -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (got, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (reply, wait) = channel();
+    let (counts, posts) = (got.clone(), asked.clone());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                continue;
+            }
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            counts.fetch_add(1, Ordering::SeqCst);
+            if first.starts_with("GET ") {
+                write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
+                continue;
+            }
+            posts.fetch_add(1, Ordering::SeqCst);
+            let _ = wait.recv_timeout(Duration::from_secs(60));
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    Server { url, got, asked, reply }
+}
+
+fn until(h: &mut Harness<'static, CraftApp>, what: &str, mut done: impl FnMut(&mut Harness<'static, CraftApp>) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        h.run_steps(2);
+        if done(h) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn send(h: &mut Harness<'static, CraftApp>, server: &Server) -> Box<dyn Conversation> {
+    let before = server.asked.load(Ordering::SeqCst);
+    let mut chat = h.state().hub.start(Some(BACKEND), false).unwrap();
+    chat.send("Hello");
+    until(h, "the model request arrives", |_| server.asked.load(Ordering::SeqCst) > before);
+    chat
+}
+
+fn finish(h: &mut Harness<'static, CraftApp>, chat: &mut Box<dyn Conversation>) {
+    until(h, "the turn ends", |_| {
+        chat.poll();
+        !chat.is_busy()
+    });
+}
+
+#[test]
+fn the_title_bar_shows_the_request_figures_after_the_first_request() {
+    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(|cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        demo::app(demo::engine(Mode::Beginner, true))
+    });
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("req/min").is_none(), "no label before the first request");
+
+    let server = server();
+    let config = BackendConfig {
+        name: BACKEND.into(),
+        kind: BackendKind::OpenaiCompatible,
+        model: "m".into(),
+        base_url: Some(server.url.clone()),
+        ssh_host: None,
+        enabled: true,
+    };
+    h.state().hub.add_backend(config, None).unwrap();
+    let mut chat = send(&mut h, &server);
+    server.reply.send(()).unwrap();
+    finish(&mut h, &mut chat);
+    let text = format!("{BACKEND} · {} req/min", server.got.load(Ordering::SeqCst));
+    h.run_steps(2);
+    h.get_by_label(&text);
+    h.state_mut().set_mode(Mode::Experienced);
+    h.run_steps(4);
+    h.get_by_label(&text);
+}
