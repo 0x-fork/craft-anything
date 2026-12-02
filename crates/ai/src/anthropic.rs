@@ -53,7 +53,6 @@ pub struct Anthropic {
     pub fallbacks: bool,
     /// The AI's own limit on one streamed answer; none uses the defaults.
     pub stream_limit: Option<std::time::Duration>,
-    /// None: its requests aren't counted.
     pub backend: Option<String>,
 }
 

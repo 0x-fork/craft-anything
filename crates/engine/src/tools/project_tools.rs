@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 
 pub const AI_REQUESTS_TOOL: &str = "project_ai_requests_show";
-const AI_REQUESTS_COVER: &str = "This covers finished requests to API backends. A request still in progress when the app ended has no record, and agent apps send their own requests, which aren't counted.";
+const AI_REQUESTS_COVER: &str = "This covers finished requests to API backends. A request still in progress when the app ended has no record, and agent apps send their own requests, which aren't counted. Requests outside a project, such as model lists and connection tests in Settings, aren't saved.";
 
 /// Sets an unreadable usage.json aside and starts counting again.
 pub const USAGE_RESET_TOOL: &str = "project_usage_reset";
@@ -266,7 +266,12 @@ fn project_ai_requests_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     if total == 0
         && let Some(o) = out.as_object_mut()
     {
-        o.insert("message".into(), json!("No AI requests are recorded here."));
+        let message = if found.unreadable > 0 {
+            "Some request records can't be read, and no other AI request is recorded here."
+        } else {
+            "No AI requests are recorded here."
+        };
+        o.insert("message".into(), json!(message));
     }
     Ok(ToolOutput::Value(out))
 }

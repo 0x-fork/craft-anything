@@ -264,6 +264,13 @@ type Waiters = Arc<Mutex<HashMap<String, Sender<Answer>>>>;
 /// A consent answer: allowed, or refused, with why when nobody was asked (`None`: the person said no).
 type Answer = Result<(), Option<String>>;
 
+/// The newest model request.
+#[derive(Default)]
+struct Asked {
+    backend: String,
+    got_429: bool,
+}
+
 /// One model with its display name (a link in a fallback chain).
 pub struct ModelSlot {
     pub name: String,
@@ -305,7 +312,7 @@ pub struct LoopConfig {
     /// Detach any build workspace `investigation.cany` attached to the engine session before
     /// reading or writing investigation state in this chat (#2341).
     pub detach_workspace_investigation: bool,
-    /// For request records, when the host's session has no project open.
+    /// Request records go to this project instead of the host's.
     pub project: Option<std::path::PathBuf>,
 }
 
@@ -436,7 +443,7 @@ pub struct AgentLoop {
     /// Estimated history size sent with that turn, before its reply and tool results were added.
     last_history_estimate: u64,
     failure: Arc<Mutex<Option<TurnFailure>>>,
-    asked: Arc<Mutex<String>>,
+    asked: Arc<Mutex<Asked>>,
     /// Build commands that failed in a row in this step (see [`MAX_FAILED_BUILDS`]).
     failed_builds: u32,
     /// Context windows servers said they have, by chain position: a request that didn't fit
@@ -849,7 +856,7 @@ impl AgentLoop {
             tag.retry = std::mem::take(&mut self.resend);
             let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS, tag };
             let slot = self.chain.get_mut(self.current)?;
-            self.asked.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&slot.name);
+            *self.asked.lock().unwrap_or_else(PoisonError::into_inner) = Asked { backend: slot.name.clone(), got_429: false };
             let r = slot.model.turn(
                 &req,
                 &mut |d| match d {
@@ -873,6 +880,8 @@ impl AgentLoop {
                 Err(e) => {
                     let name = slot.name.clone();
                     self.host.journal("error", json!({"backend": name, "code": e.code, "message": e.message}));
+                    self.asked.lock().unwrap_or_else(PoisonError::into_inner).got_429 =
+                        e.details.as_ref().and_then(|d| d.get("status")).and_then(Value::as_u64) == Some(429);
                     // The request didn't fit the server's context window, and it said how large that
                     // is: make room to fit it, measured with the server's own count, and ask once more.
                     let detail = |k: &str| e.details.as_ref().and_then(|d| d.get(k)).and_then(Value::as_u64);
@@ -1061,7 +1070,7 @@ pub struct ApiConversation {
     queued: Vec<AgentEvent>,
     resumed: bool,
     failure: Arc<Mutex<Option<TurnFailure>>>,
-    asked: Arc<Mutex<String>>,
+    asked: Arc<Mutex<Asked>>,
 }
 
 impl ApiConversation {
@@ -1076,7 +1085,7 @@ impl ApiConversation {
         }
         let (etx, erx) = std::sync::mpsc::channel();
         let (wtx, wrx) = std::sync::mpsc::channel::<(Option<String>, Duration)>();
-        let asked: Arc<Mutex<String>> = Arc::default();
+        let asked: Arc<Mutex<Asked>> = Arc::default();
         let busy = Arc::new(AtomicBool::new(false));
         let stop = Stop::default();
         let cancel = Arc::new(Mutex::new(CancelToken::default()));
@@ -1159,9 +1168,10 @@ impl Conversation for ApiConversation {
     }
 
     fn waiting_to_retry(&mut self, wait: Duration, refused: bool) -> Option<crate::requests::Shown> {
-        let backend = self.asked.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let at = std::time::Instant::now().checked_add(wait)?;
-        Some(if refused { crate::requests::retry_at(&backend, at) } else { crate::requests::held(&backend) })
+        let asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        // A rate limit that wasn't an HTTP 429, such as an error inside a stream, shows as held.
+        Some(if refused && asked.got_429 { crate::requests::retry_at(&asked.backend, at) } else { crate::requests::held(&asked.backend) })
     }
 
     fn waited_to_retry(&mut self, waited: Duration) {

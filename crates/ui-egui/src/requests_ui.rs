@@ -14,7 +14,6 @@ const LABEL: &str = "request-label";
 const FOCUS_LIST: &str = "request-list-takes-focus";
 const FOCUS_LABEL: &str = "request-list-gives-focus-back";
 
-/// Nothing until the first request of the app session.
 pub(crate) fn label(app: &mut CraftApp, ui: &mut Ui, height: f32, scale: f32) {
     let live = requests::live(Instant::now());
     let Some(text) = words(&live, Instant::now()) else { return };
@@ -88,20 +87,36 @@ fn words(live: &Live, now: Instant) -> Option<String> {
     Some(format!("{rate} · {state}"))
 }
 
-/// Says a new refusal or coming retry once: the text holds nothing that changes each second.
+#[derive(Clone, Default)]
+struct Announced {
+    refusal: String,
+    retrying: bool,
+    text: String,
+}
+
+/// Says a new refusal or coming retry once: the text holds nothing that changes each second, and an
+/// older refusal doesn't come back when its retry starts.
 fn announce(ui: &mut Ui, live: &Live) {
-    let retry = live.in_progress.iter().find(|r| matches!(r.progress, Progress::Retry(_)));
-    let said = match (retry, live.finished.first()) {
-        (Some(r), _) => trf("{backend}: HTTP 429. Craft Anything will send the request again.", &[("backend", &r.backend)]),
-        (None, Some(r)) if r.result == RequestResult::RateLimited => {
-            trf("{backend}: new HTTP 429 refusal of the request sent at {time}", &[("backend", &r.backend), ("time", time_of(r))])
+    let id = Id::new("request-announcement");
+    let mut said: Announced = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    if let Some(r) = live.finished.iter().find(|r| r.result == RequestResult::RateLimited) {
+        let refusal = trf("{backend}: new HTTP 429 refusal of the request sent at {time}", &[("backend", &r.backend), ("time", time_of(r))]);
+        if said.refusal != refusal {
+            said.text.clone_from(&refusal);
+            said.refusal = refusal;
         }
-        _ => String::new(),
-    };
-    let at = egui::Rect::from_min_size(ui.cursor().min, Vec2::ZERO);
-    let node = ui.interact(at, Id::new("request-announcement"), Sense::hover());
-    node.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
+    }
+    let retry = live.in_progress.iter().find(|r| matches!(r.progress, Progress::Retry(_)));
+    match retry {
+        Some(r) if !said.retrying => said.text = trf("{backend}: HTTP 429. Craft Anything will send the request again.", &[("backend", &r.backend)]),
+        None if said.retrying => said.text.clear(),
+        _ => {}
+    }
+    said.retrying = retry.is_some();
+    let node = ui.interact(egui::Rect::from_min_size(ui.cursor().min, Vec2::ZERO), id, Sense::hover());
+    node.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said.text));
     ui.ctx().accesskit_node_builder(node.id, |n| n.set_live(egui::accesskit::Live::Polite));
+    ui.data_mut(|d| d.insert_temp(id, said));
 }
 
 fn time_of(r: &AiRequest) -> &str {

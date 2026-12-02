@@ -11,7 +11,8 @@ use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 const RATE_WINDOW: Duration = Duration::from_secs(60);
-const KEPT: usize = 50;
+/// The tests share one table, so there it holds enough that theirs don't push each other out.
+const KEPT: usize = if cfg!(test) { 10_000 } else { 50 };
 
 /// One table for the whole process, so every chat, build and worker on a backend counts together.
 static TABLE: Mutex<Table> = Mutex::new(Table { starts: BTreeMap::new(), newest: None, finished: VecDeque::new(), open: BTreeMap::new(), next: 0 });

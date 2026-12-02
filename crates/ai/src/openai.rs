@@ -94,7 +94,6 @@ pub struct OpenAi {
     /// A server on this computer or its network, asked for its window in its own ways too; any
     /// other is asked only through its model list.
     pub on_this_network: bool,
-    /// None: its requests aren't counted.
     pub backend: Option<String>,
 }
 

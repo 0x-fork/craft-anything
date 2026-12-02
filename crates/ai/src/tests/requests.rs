@@ -220,10 +220,11 @@ fn looking_up_a_server_that_isnt_set_up_yet_is_not_counted() {
 }
 
 /// A server whose reply waits to be told to start, and then to be told to go on.
-fn stalls() -> (String, std::sync::mpsc::Sender<()>) {
+fn stalls() -> (String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (go, wait) = std::sync::mpsc::channel();
+    let (arrived, asked) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -240,6 +241,7 @@ fn stalls() -> (String, std::sync::mpsc::Sender<()>) {
                 write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
                 continue;
             }
+            let _ = arrived.send(());
             let _ = wait.recv_timeout(Duration::from_secs(20));
             let chunk = chat_sse(&[json!({"choices":[{"delta":{"content":REPLY}}]})]).replace("data: [DONE]\n\n", "");
             write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{chunk}").unwrap();
@@ -248,7 +250,7 @@ fn stalls() -> (String, std::sync::mpsc::Sender<()>) {
             let _ = write!(stream, "{chunk}");
         }
     });
-    (url, go)
+    (url, go, asked)
 }
 
 fn finish(chat: &mut Box<dyn Conversation>) {
@@ -306,7 +308,7 @@ fn a_refusal_is_its_own_result_with_the_retry_time_the_service_sent() {
 
 #[test]
 fn a_stopped_request_is_recorded_as_stopped() {
-    let (url, go) = stalls();
+    let (url, go, _) = stalls();
     let (h, _config, _dir) = hub_with_project();
     add(&h, "Requests-stop", BackendKind::OpenaiCompatible, &url, None);
     let mut chat = h.start(Some("Requests-stop"), false).unwrap();
@@ -337,7 +339,7 @@ fn request_spacing_is_held_time() {
         ssh_host: None,
         enabled: true,
     };
-    h.add_backend_with(BackendEntry { config, options: BackendOptions { requests_per_minute: Some(60), ..Default::default() } }, None).unwrap();
+    h.add_backend_with(BackendEntry { config, options: BackendOptions { requests_per_minute: Some(20), ..Default::default() } }, None).unwrap();
     let mut chat = h.start(Some("Requests-spaced"), false).unwrap();
     run(&mut chat, PROMPT);
     run(&mut chat, PROMPT);
@@ -380,7 +382,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 #[test]
 fn a_request_in_progress_goes_from_no_reply_to_receiving_to_gone() {
-    let (url, go) = stalls();
+    let (url, go, _) = stalls();
     let (h, _config) = hub();
     add(&h, "Requests-states", BackendKind::OpenaiCompatible, &url, None);
     let mut chat = h.start(Some("Requests-states"), false).unwrap();
@@ -396,7 +398,7 @@ fn a_request_in_progress_goes_from_no_reply_to_receiving_to_gone() {
 
 #[test]
 fn a_held_request_is_not_in_the_rate_and_the_oldest_delay_is_shown() {
-    let (url, go) = stalls();
+    let (url, go, asked) = stalls();
     let (answers, _) = mock(vec![(200, "text/event-stream", reply(true)), (200, "text/event-stream", reply(true))]);
     let (h, _config) = hub();
     add(&h, "Requests-oldest", BackendKind::OpenaiCompatible, &url, None);
@@ -413,6 +415,7 @@ fn a_held_request_is_not_in_the_rate_and_the_oldest_delay_is_shown() {
     run(&mut held, PROMPT);
     let mut oldest = h.start(Some("Requests-oldest"), false).unwrap();
     oldest.send(PROMPT);
+    asked.recv_timeout(Duration::from_secs(20)).unwrap();
     until("no reply yet", || progress("Requests-oldest") == [Progress::NoReply]);
     held.send(PROMPT);
     until("held", || progress("Requests-held") == [Progress::Held]);
