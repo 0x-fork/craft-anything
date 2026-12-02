@@ -384,7 +384,13 @@ impl OpenAi {
         let mut st = ChatStream::default();
         let streamed = http::parse_sse(reader, |ev| {
             stop.check()?;
-            st.apply(&ev, on_delta)?;
+            call.first_data();
+            st.apply(&ev, &mut |delta| {
+                if matches!(&delta, Delta::Text(text) if !text.is_empty()) {
+                    call.first_text();
+                }
+                on_delta(delta);
+            })?;
             Ok(!st.done)
         })
         .and_then(|()| stop.check());

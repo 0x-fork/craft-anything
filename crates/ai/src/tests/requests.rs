@@ -219,6 +219,131 @@ fn looking_up_a_server_that_isnt_set_up_yet_is_not_counted() {
     assert_eq!(live_of("Requests-added"), []);
 }
 
+/// A server whose reply starts, then waits to be told to go on.
+fn stalls() -> (String, std::sync::mpsc::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (go, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
+            reader.read_line(&mut first).unwrap();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            if first.starts_with("GET ") {
+                write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
+                continue;
+            }
+            let chunk = chat_sse(&[json!({"choices":[{"delta":{"content":REPLY}}]})]).replace("data: [DONE]\n\n", "");
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{chunk}").unwrap();
+            stream.flush().unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(20));
+            let _ = write!(stream, "{chunk}");
+        }
+    });
+    (url, go)
+}
+
+fn finish(chat: &mut Box<dyn Conversation>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while chat.is_busy() && Instant::now() < deadline {
+        chat.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!chat.is_busy(), "timed out");
+}
+
+fn ms(record: &Value, field: &str) -> u64 {
+    record[field].as_u64().unwrap_or_else(|| panic!("no {field} in {record}"))
+}
+
+#[test]
+fn first_data_comes_before_first_text_and_a_reply_with_only_tool_calls_has_none() {
+    let calls = chat_sse(&[
+        json!({"choices":[{"delta":{"reasoning_content":"thinking"}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"core_session_show","arguments":"{}"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let (url, _) = mock(vec![(200, "text/event-stream", calls), (200, "text/event-stream", reply(true))]);
+    let (h, _config, _dir) = hub_with_project();
+    add(&h, "Requests-times", BackendKind::OpenaiCompatible, &url, None);
+    ask(&h, "Requests-times");
+
+    let made = replies(&show(&h, json!({})));
+    let (answered, called) = (&made[0], &made[1]);
+    assert!(called["first_text_ms"].is_null(), "no readable text, so no time for it: {called}");
+    assert!(ms(called, "first_data_ms") <= ms(called, "total_ms"), "{called}");
+    assert!(ms(answered, "first_data_ms") <= ms(answered, "first_text_ms") && ms(answered, "first_text_ms") <= ms(answered, "total_ms"), "{answered}");
+    assert_eq!(ms(answered, "held_ms"), 0, "nothing held it");
+}
+
+#[test]
+fn a_refusal_is_its_own_result_with_the_retry_time_the_service_sent() {
+    let refusal = || json!({"error":{"message":"slow down"}}).to_string();
+    let (url, _) = mock(vec![(429, "application/json\r\nretry-after: 7", refusal()), (429, "application/json", refusal())]);
+    let (h, _config, _dir) = hub_with_project();
+    add(&h, "Requests-429", BackendKind::OpenaiCompatible, &url, None);
+    ask(&h, "Requests-429");
+    ask(&h, "Requests-429");
+
+    let shown = show(&h, json!({}));
+    let made = replies(&shown);
+    assert_eq!((&made[0]["result"], &made[1]["result"]), (&json!("rate_limited"), &json!("rate_limited")), "{shown}");
+    assert!(made[0]["retry_after_secs"].is_null(), "{shown}");
+    assert_eq!(made[1]["retry_after_secs"], 7);
+    assert!(made[1]["first_data_ms"].is_null(), "a refusal is no reply");
+    assert_eq!(shown["rate_limited_count"], 2);
+    let slowest: Vec<u64> = shown["slowest"].as_array().unwrap().iter().map(|r| ms(r, "total_ms")).collect();
+    assert!(!slowest.is_empty() && slowest.windows(2).all(|w| w[0] >= w[1]), "{shown}");
+}
+
+#[test]
+fn a_stopped_request_is_recorded_as_stopped() {
+    let (url, go) = stalls();
+    let (h, _config, _dir) = hub_with_project();
+    add(&h, "Requests-stop", BackendKind::OpenaiCompatible, &url, None);
+    let mut chat = h.start(Some("Requests-stop"), false).unwrap();
+    chat.send(PROMPT);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !chat.poll().iter().any(|e| matches!(e, AgentEvent::TextDelta { .. })) {
+        assert!(Instant::now() < deadline, "no text arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    chat.stop();
+    go.send(()).unwrap();
+    finish(&mut chat);
+    let made = replies(&show(&h, json!({})));
+    assert_eq!(made[0]["result"], "stopped", "{made:?}");
+    assert!(made[0]["first_text_ms"].is_u64(), "{made:?}");
+}
+
+#[test]
+fn request_spacing_is_held_time() {
+    let (url, _) = mock(vec![(200, "text/event-stream", reply(true)), (200, "text/event-stream", reply(true))]);
+    let (h, _config, _dir) = hub_with_project();
+    let config = BackendConfig {
+        name: "Requests-spaced".into(),
+        kind: BackendKind::OpenaiCompatible,
+        model: "m".into(),
+        base_url: Some(url),
+        ssh_host: None,
+        enabled: true,
+    };
+    h.add_backend_with(BackendEntry { config, options: BackendOptions { requests_per_minute: Some(60), ..Default::default() } }, None).unwrap();
+    let mut chat = h.start(Some("Requests-spaced"), false).unwrap();
+    run(&mut chat, PROMPT);
+    run(&mut chat, PROMPT);
+    let made = replies(&show(&h, json!({})));
+    assert_eq!(ms(&made[1], "held_ms"), 0, "the first goes at once: {made:?}");
+    assert!(ms(&made[0], "held_ms") > 0, "{made:?}");
+}
+
 #[test]
 fn the_tool_runs_in_clean_room_mode() {
     assert!(craft_anything_engine::clean_room::allows("project_ai_requests_show"));

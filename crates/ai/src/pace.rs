@@ -47,12 +47,16 @@ impl ChatModel for Paced {
             on_delta(Delta::Status(waiting(&self.backend, wait)));
         }
         // A stop ends the wait; the model itself then answers it as it does any stopped turn.
+        let began = Instant::now();
         while !stop.is_stopped()
             && let Some(left) = at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
         {
             std::thread::sleep(left.min(Duration::from_millis(100)));
         }
-        self.inner.turn(req, on_delta, stop)
+        if wait.is_zero() {
+            return self.inner.turn(req, on_delta, stop);
+        }
+        self.inner.turn(&TurnRequest { tag: req.tag.held_for(began.elapsed()), ..req.clone() }, on_delta, stop)
     }
 
     fn model(&self) -> String {

@@ -1545,8 +1545,10 @@ impl Worker {
                             seconds
                         }
                     };
+                    let began = Instant::now();
                     wait_for(&self.stop, seconds)?;
                     self.stop.check()?;
+                    agent.waited_to_retry(began.elapsed());
                     retry = true;
                 }
                 r => return r,

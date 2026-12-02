@@ -40,7 +40,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: AI_REQUESTS_TOOL,
             title: "Show AI requests",
-            summary: "The requests the open project sent to API backends, newest first (paged with offset/limit; one journal day with `day`): when each started, its backend, model and type, whether it was a retry, how long it took, how it ended, its HTTP status and the tokens the service reported (null: not reported). With a request count, and a count for each type.",
+            summary: "The requests the open project sent to API backends, newest first (paged with offset/limit; one journal day with `day`): when each started, its backend, model and type, whether it was a retry, how long Craft Anything held it, the time to first data and to first text, the total time, how it ended, its HTTP status, the retry time the service sent and the tokens it reported (null: unknown or none). With a request count, a count for each type, the count of HTTP 429 refusals and the slowest requests.",
             beginner: "Shows what Craft Anything asked your AI service, and how long each request took.",
             toolset: Toolset::Projects,
             effects: Effects::READ_ONLY,
@@ -243,6 +243,10 @@ fn project_ai_requests_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     for request in &found.requests {
         *by_type.entry(request.request_type).or_default() += 1;
     }
+    let rate_limited = found.requests.iter().filter(|r| r.result == ai_requests::RequestResult::RateLimited).count();
+    let mut slowest: Vec<&ai_requests::AiRequest> = found.requests.iter().collect();
+    slowest.sort_by_key(|r| std::cmp::Reverse(r.total_ms));
+    slowest.truncate(5);
     let limit = p.limit.unwrap_or(50).clamp(1, 500);
     let page: Vec<&ai_requests::AiRequest> = found.requests.iter().skip(p.offset).take(limit).collect();
     let next = p.offset.saturating_add(page.len());
@@ -252,6 +256,8 @@ fn project_ai_requests_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
         "days": days,
         "request_count": total,
         "by_type": by_type,
+        "rate_limited_count": rate_limited,
+        "slowest": slowest,
         "requests": page,
         "next_offset": (next < total).then_some(next),
         "partial": found.unreadable > 0,

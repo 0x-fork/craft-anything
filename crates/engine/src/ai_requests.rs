@@ -22,6 +22,9 @@ pub enum RequestType {
 #[serde(rename_all = "snake_case")]
 pub enum RequestResult {
     Success,
+    Stopped,
+    /// The service answered HTTP 429.
+    RateLimited,
     Failed,
 }
 
@@ -34,9 +37,13 @@ pub struct AiRequest {
     #[serde(rename = "type")]
     pub request_type: RequestType,
     pub retry: bool,
+    pub held_ms: u64,
+    pub first_data_ms: Option<u64>,
+    pub first_text_ms: Option<u64>,
     pub total_ms: u64,
     pub result: RequestResult,
     pub status: Option<u16>,
+    pub retry_after_secs: Option<u64>,
     /// Every input token the service reported, cached ones included.
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,

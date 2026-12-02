@@ -536,6 +536,8 @@ pub trait Conversation: Send {
         let prompt = if self.session_id().is_some() { failure::CONTINUE_TURN } else { text };
         self.send(prompt);
     }
+    /// Craft Anything waited this long before the next [`Conversation::retry`].
+    fn waited_to_retry(&mut self, _waited: Duration) {}
     /// Why the last turn failed, supplied by its protocol or process boundary. An unknown
     /// failure is never retried automatically. Cleared when the next turn starts.
     fn last_failure(&self) -> Option<TurnFailure> {
@@ -1853,4 +1855,4 @@ fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

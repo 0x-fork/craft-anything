@@ -3,7 +3,7 @@
 use crate::model::Usage;
 use craft_anything_engine::ai_requests::{self, AiRequest, RequestResult, RequestType};
 use craft_anything_engine::journal;
-use craft_anything_evidence::ToolError;
+use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -50,6 +50,7 @@ pub fn live(now: Instant) -> Live {
 pub struct Tag {
     pub request_type: RequestType,
     pub retry: bool,
+    pub held: Duration,
     pub project: Option<PathBuf>,
 }
 
@@ -59,11 +60,15 @@ impl Tag {
     }
 
     pub fn to(&self, request_type: RequestType) -> Tag {
-        Tag { request_type, retry: false, ..self.clone() }
+        Tag { request_type, retry: false, held: Duration::ZERO, ..self.clone() }
     }
 
     pub fn again(&self) -> Tag {
-        Tag { retry: true, ..self.clone() }
+        Tag { retry: true, held: Duration::ZERO, ..self.clone() }
+    }
+
+    pub fn held_for(&self, more: Duration) -> Tag {
+        Tag { held: self.held.saturating_add(more), ..self.clone() }
     }
 }
 
@@ -112,9 +117,13 @@ impl Call {
                 model: c.model.to_string(),
                 request_type: c.tag.request_type,
                 retry: c.tag.retry,
+                held_ms: millis(c.tag.held),
+                first_data_ms: None,
+                first_text_ms: None,
                 total_ms: 0,
                 result: RequestResult::Failed,
                 status: None,
+                retry_after_secs: None,
                 input_tokens: None,
                 output_tokens: None,
             };
@@ -143,6 +152,24 @@ impl Call {
         }
     }
 
+    pub(crate) fn first_data(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.record.first_data_ms.get_or_insert(millis(open.sent.elapsed()));
+        }
+    }
+
+    pub(crate) fn first_text(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.record.first_text_ms.get_or_insert(millis(open.sent.elapsed()));
+        }
+    }
+
+    pub(crate) fn retry_after(&mut self, secs: u64) {
+        if let Some(open) = &mut self.open {
+            open.record.retry_after_secs = Some(secs);
+        }
+    }
+
     pub(crate) fn tokens(&mut self, reported: Reported) {
         if let Some(open) = &mut self.open {
             open.record.input_tokens = reported.input;
@@ -151,14 +178,29 @@ impl Call {
     }
 
     pub(crate) fn finish<T>(mut self, result: &Result<T, ToolError>) {
-        self.close(if result.is_ok() { RequestResult::Success } else { RequestResult::Failed });
+        let refused = self.open.as_ref().is_some_and(|open| open.record.status == Some(429));
+        let how = match result {
+            Ok(_) => RequestResult::Success,
+            Err(e) if e.code == ErrorCode::Cancelled => RequestResult::Stopped,
+            Err(e) if refused => {
+                // Some services give the time only in their message.
+                if let Some(open) = &mut self.open
+                    && open.record.retry_after_secs.is_none()
+                {
+                    open.record.retry_after_secs = crate::failure::retry_after(&e.message);
+                }
+                RequestResult::RateLimited
+            }
+            Err(_) => RequestResult::Failed,
+        };
+        self.close(how);
     }
 
     fn close(&mut self, result: RequestResult) {
         let Some(open) = self.open.take() else { return };
         let Open { mut record, project, sent } = *open;
         record.result = result;
-        record.total_ms = u64::try_from(sent.elapsed().as_millis()).unwrap_or(u64::MAX);
+        record.total_ms = millis(sent.elapsed());
         if let Some(root) = project {
             ai_requests::record(&root, &record);
         }
@@ -166,6 +208,10 @@ impl Call {
         table.finished.push_front(record);
         table.finished.truncate(KEPT);
     }
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl Drop for Call {

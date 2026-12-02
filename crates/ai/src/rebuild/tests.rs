@@ -1270,6 +1270,43 @@ mod typed_retries {
         }
     }
 
+    #[test]
+    fn the_wait_before_a_builds_retry_is_held_time_of_the_next_request() {
+        use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+        use craft_anything_engine::ai_requests::RequestResult;
+        let reply = crate::tests::chat_sse(&[json!({"choices":[{"delta":{"content":"Built"}}]}), json!({"choices":[{"delta":{},"finish_reason":"stop"}]})]);
+        let refusal = json!({"error":{"message":"slow down"}}).to_string();
+        let (url, _) = crate::tests::mock(vec![(429, "application/json\r\nretry-after: 3", refusal), (200, "text/event-stream", reply)]);
+        let mut model = crate::openai::OpenAi::compatible("Stand-in", &url, None, "m");
+        model.backend = Some("Requests-wait".into());
+        let slot = ModelSlot {
+            name: "Requests-wait".into(),
+            model: Box::new(model),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+        let mut worker = check_worker(&ws, false);
+        worker.attach(&ws).unwrap();
+        let enabled = std::collections::BTreeSet::from([craft_anything_engine::Toolset::Core]);
+        let mut api = ApiConversation::start_with(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default(), enabled).unwrap();
+        let pause = Duration::from_millis(30);
+        worker
+            .turn_with_wait(&mut ws, &mut api, "Build the thing", true, None, |_, _| {
+                std::thread::sleep(pause);
+                Ok(())
+            })
+            .unwrap();
+        let made: Vec<_> = crate::requests::live(std::time::Instant::now()).finished.into_iter().filter(|r| r.backend == "Requests-wait").collect();
+        let (retried, refused) = (&made[0], &made[1]);
+        assert_eq!((refused.result, refused.retry_after_secs, refused.held_ms), (RequestResult::RateLimited, Some(3), 0), "{refused:?}");
+        assert!(retried.retry && u128::from(retried.held_ms) >= pause.as_millis(), "{retried:?}");
+    }
+
     /// Write an executable stand-in CLI and start a conversation with it.
     #[cfg(unix)]
     fn executable_cli(ws: &Workspace, model: &str, script: &str) -> crate::cli_agents::CliConversation {

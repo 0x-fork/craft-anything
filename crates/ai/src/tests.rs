@@ -82,7 +82,7 @@ fn opencode_go_lists_models_at_the_documented_url() {
 }
 
 #[derive(Debug, Clone)]
-struct Seen {
+pub(crate) struct Seen {
     path: String,
     headers: Vec<(String, String)>,
     body: Value,
@@ -95,7 +95,7 @@ impl Seen {
 }
 
 /// Serve canned responses `(status, content_type, body)` in order; record requests.
-fn mock(responses: Vec<(u16, &'static str, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+pub(crate) fn mock(responses: Vec<(u16, &'static str, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -531,7 +531,7 @@ fn sse(events: &[Value]) -> String {
     events.iter().map(|e| format!("event: {}\r\ndata: {}\r\n\r\n", e["type"].as_str().unwrap_or("message"), e)).collect()
 }
 
-fn chat_sse(chunks: &[Value]) -> String {
+pub(crate) fn chat_sse(chunks: &[Value]) -> String {
     let mut s: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
     s.push_str("data: [DONE]\n\n");
     s

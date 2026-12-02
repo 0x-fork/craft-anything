@@ -267,7 +267,10 @@ fn send_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, Strin
     let status = resp.status().as_u16();
     call.answered(status);
     if !(200..300).contains(&status) {
-        let retry_after = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+        let retry_after = retry_after_header(&resp);
+        if let Some(seconds) = retry_after {
+            call.retry_after(seconds);
+        }
         let text = resp.into_body().read_to_string().unwrap_or_default();
         let mut error = status_error(what, status, &text);
         if let (Some(seconds), Some(Value::Object(details))) = (retry_after, error.details.as_mut()) {
@@ -276,6 +279,10 @@ fn send_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, Strin
         return Err(error);
     }
     Ok(Box::new(resp.into_body().into_reader()))
+}
+
+fn retry_after_header<T>(resp: &ureq::http::Response<T>) -> Option<u64> {
+    resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 /// How many times a GET cut short by a signal is tried in all.
@@ -334,6 +341,11 @@ fn get_json_once(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, S
     let resp = req.call().map_err(|e| net_error(what, url, e))?;
     let status = resp.status().as_u16();
     call.answered(status);
+    if (200..300).contains(&status) {
+        call.first_data();
+    } else if let Some(seconds) = retry_after_header(&resp) {
+        call.retry_after(seconds);
+    }
     let text = resp.into_body().read_to_string().map_err(|e| net_error(what, url, e))?;
     if !(200..300).contains(&status) {
         return Err(status_error(what, status, &text));

@@ -378,7 +378,13 @@ impl ChatModel for Anthropic {
         let mut state = StreamState::default();
         let streamed = http::parse_sse(reader, |ev| {
             stop.check()?;
-            state.apply(&ev, on_delta)?;
+            call.first_data();
+            state.apply(&ev, &mut |delta| {
+                if matches!(&delta, Delta::Text(text) if !text.is_empty()) {
+                    call.first_text();
+                }
+                on_delta(delta);
+            })?;
             Ok(!state.done)
         })
         .and_then(|()| stop.check());

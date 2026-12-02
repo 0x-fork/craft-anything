@@ -445,6 +445,7 @@ pub struct AgentLoop {
     /// how many times it was asked and the window it named (see [`AgentLoop::ask_window`]).
     read_windows: BTreeMap<usize, (u8, Option<u64>)>,
     resend: bool,
+    held: Duration,
 }
 
 /// How many times a server is asked for its window: before the backend's first turn, and once
@@ -759,7 +760,7 @@ impl AgentLoop {
         let cut = context::cut_point(&self.history)?;
         self.emit(AgentEvent::Status { text: "Making room: summarising the earlier work…".into() });
         let messages = context::with_summary_request(&self.history[..cut]);
-        let tag = self.tag().to(RequestType::Summary);
+        let tag = self.tag().to(RequestType::Summary).held_for(std::mem::take(&mut self.held));
         let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS, tag };
         let (stop, events) = (self.stop.clone(), self.events.clone());
         let say = &mut |d| {
@@ -843,7 +844,7 @@ impl AgentLoop {
             let events = self.events.clone();
             let mut produced = false;
             let stop = self.stop.clone();
-            let mut tag = self.tag();
+            let mut tag = self.tag().held_for(std::mem::take(&mut self.held));
             tag.retry = std::mem::take(&mut self.resend);
             let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS, tag };
             let slot = self.chain.get_mut(self.current)?;
@@ -1048,7 +1049,8 @@ fn wait_answer(rx: &Receiver<Answer>, stop: &Stop) -> Option<Answer> {
 
 /// A conversation with an API backend: a worker thread runs [`AgentLoop`].
 pub struct ApiConversation {
-    to_worker: Sender<Option<String>>,
+    to_worker: Sender<(Option<String>, Duration)>,
+    waited: Duration,
     events: Receiver<AgentEvent>,
     busy: Arc<AtomicBool>,
     stop: Stop,
@@ -1070,7 +1072,7 @@ impl ApiConversation {
             return Err(ToolError::unavailable("No AI backend could be started.").with_remediation("Add one in Settings → AI."));
         }
         let (etx, erx) = std::sync::mpsc::channel();
-        let (wtx, wrx) = std::sync::mpsc::channel::<Option<String>>();
+        let (wtx, wrx) = std::sync::mpsc::channel::<(Option<String>, Duration)>();
         let busy = Arc::new(AtomicBool::new(false));
         let stop = Stop::default();
         let cancel = Arc::new(Mutex::new(CancelToken::default()));
@@ -1100,12 +1102,14 @@ impl ApiConversation {
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
             resend: false,
+            held: Duration::ZERO,
         };
         let busy2 = busy.clone();
         std::thread::Builder::new()
             .name("ai-agent".into())
             .spawn(move || {
-                while let Ok(text) = wrx.recv() {
+                while let Ok((text, held)) = wrx.recv() {
+                    agent.held = held;
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.handle_turn(text.as_deref())));
                     if r.is_err() {
                         let _ = etx.send(AgentEvent::Error {
@@ -1118,7 +1122,7 @@ impl ApiConversation {
                 }
             })
             .map_err(|e| ToolError::internal(format!("couldn't start the AI worker: {e}")))?;
-        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure })
+        Ok(ApiConversation { waited: Duration::ZERO, to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure })
     }
 
     /// It continues a conversation kept in its transcript file.
@@ -1129,7 +1133,7 @@ impl ApiConversation {
     fn submit(&mut self, text: Option<String>) {
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.busy.store(true, Ordering::SeqCst);
-        if self.to_worker.send(text).is_err() {
+        if self.to_worker.send((text, std::mem::take(&mut self.waited))).is_err() {
             self.busy.store(false, Ordering::SeqCst);
             self.queued.push(AgentEvent::Error {
                 message: "The assistant isn't running any more.".into(),
@@ -1147,6 +1151,10 @@ impl Conversation for ApiConversation {
 
     fn retry(&mut self, _text: &str) {
         self.submit(None);
+    }
+
+    fn waited_to_retry(&mut self, waited: Duration) {
+        self.waited = waited;
     }
 
     fn last_failure(&self) -> Option<TurnFailure> {
@@ -1808,6 +1816,7 @@ pub(crate) mod tests {
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
             resend: false,
+            held: Duration::ZERO,
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];
 
@@ -1868,6 +1877,7 @@ pub(crate) mod tests {
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
             resend: false,
+            held: Duration::ZERO,
         };
         agent.fit_system();
         assert!(!agent.system_lean, "a 100k budget gets every tool");
