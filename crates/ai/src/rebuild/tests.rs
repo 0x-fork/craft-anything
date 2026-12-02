@@ -1272,6 +1272,7 @@ mod typed_retries {
 
     #[test]
     fn the_wait_before_a_builds_retry_is_held_time_of_the_next_request() {
+        let _alone = crate::tests::requests::one_at_a_time();
         use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
         use craft_anything_engine::ai_requests::RequestResult;
         let reply = crate::tests::chat_sse(&[json!({"choices":[{"delta":{"content":"Built"}}]}), json!({"choices":[{"delta":{},"finish_reason":"stop"}]})]);

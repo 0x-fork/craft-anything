@@ -10,6 +10,12 @@ const PROMPT: &str = "zebra-prompt-9137";
 const REPLY: &str = "walrus-reply-4482";
 const KEY: &str = "sk-narwhal-key-7761";
 
+/// Tests that read the process's request table run one at a time (docs/pitfalls.md).
+pub(crate) fn one_at_a_time() -> craft_anything_platform::sync::MutexGuard<'static, ()> {
+    static TABLE_TESTS: craft_anything_platform::sync::Mutex<()> = craft_anything_platform::sync::Mutex::new(());
+    TABLE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn hub_with_project() -> (AiHub, tempfile::TempDir, tempfile::TempDir) {
     let (h, config) = hub();
     let dir = tempfile::tempdir().unwrap();
@@ -54,6 +60,7 @@ fn journal_files(project: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn a_model_reply_in_a_project_is_recorded_and_read_by_the_tool() {
+    let _alone = one_at_a_time();
     let (url, _) = mock(vec![(200, "text/event-stream", reply(true))]);
     let (h, _config, dir) = hub_with_project();
     add(&h, "Requests-ok", BackendKind::OpenaiCompatible, &url, Some(KEY));
@@ -86,6 +93,7 @@ fn a_model_reply_in_a_project_is_recorded_and_read_by_the_tool() {
 
 #[test]
 fn a_failed_request_and_unreported_tokens_are_recorded_as_such() {
+    let _alone = one_at_a_time();
     let refused = json!({"error":{"message":"walrus-error-text"}}).to_string();
     let (url, _) = mock(vec![(200, "text/event-stream", reply(false)), (500, "application/json", refused)]);
     let (h, _config, _dir) = hub_with_project();
@@ -108,6 +116,7 @@ fn a_failed_request_and_unreported_tokens_are_recorded_as_such() {
 
 #[test]
 fn the_tool_says_when_there_are_no_records_or_some_cannot_be_read() {
+    let _alone = one_at_a_time();
     let (url, _) = mock(vec![(200, "text/event-stream", reply(true))]);
     let (h, _config, dir) = hub_with_project();
     let empty = show(&h, json!({}));
@@ -128,6 +137,7 @@ fn the_tool_says_when_there_are_no_records_or_some_cannot_be_read() {
 
 #[test]
 fn every_call_to_a_backend_is_counted_with_its_type() {
+    let _alone = one_at_a_time();
     let (url, _) = mock(vec![
         (200, "text/event-stream", reply(true)),
         (200, "text/event-stream", reply(true)),
@@ -169,6 +179,7 @@ fn every_call_to_a_backend_is_counted_with_its_type() {
 
 #[test]
 fn a_resend_within_a_turn_and_a_retried_turn_are_marked_as_retries() {
+    let _alone = one_at_a_time();
     let no_tools = json!({"error":{"message":"this model does not support tools"}}).to_string();
     let busy = json!({"error":{"message":"busy"}}).to_string();
     let (url, _) = mock(vec![
@@ -196,6 +207,7 @@ fn a_resend_within_a_turn_and_a_retried_turn_are_marked_as_retries() {
 
 #[test]
 fn requests_outside_a_project_stay_in_memory_and_share_their_backends_count() {
+    let _alone = one_at_a_time();
     let (url, _) = mock(vec![(200, "text/event-stream", reply(true)), (200, "text/event-stream", reply(true))]);
     let (h, _config) = hub();
     add(&h, "Requests-outside", BackendKind::OpenaiCompatible, &url, None);
@@ -213,6 +225,7 @@ fn requests_outside_a_project_stay_in_memory_and_share_their_backends_count() {
 
 #[test]
 fn looking_up_a_server_that_isnt_set_up_yet_is_not_counted() {
+    let _alone = one_at_a_time();
     let (url, _) = mock(vec![(200, "application/json", model_list())]);
     let (h, _config) = hub();
     h.add_server("Requests-added", &url, None, None).unwrap();
@@ -268,6 +281,7 @@ fn ms(record: &Value, field: &str) -> u64 {
 
 #[test]
 fn first_data_comes_before_first_text_and_a_reply_with_only_tool_calls_has_none() {
+    let _alone = one_at_a_time();
     let calls = chat_sse(&[
         json!({"choices":[{"delta":{"reasoning_content":"thinking"}}]}),
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"core_session_show","arguments":"{}"}}]}}]}),
@@ -288,6 +302,7 @@ fn first_data_comes_before_first_text_and_a_reply_with_only_tool_calls_has_none(
 
 #[test]
 fn a_refusal_is_its_own_result_with_the_retry_time_the_service_sent() {
+    let _alone = one_at_a_time();
     let refusal = || json!({"error":{"message":"slow down"}}).to_string();
     let (url, _) = mock(vec![(429, "application/json\r\nretry-after: 7", refusal()), (429, "application/json", refusal())]);
     let (h, _config, _dir) = hub_with_project();
@@ -308,6 +323,7 @@ fn a_refusal_is_its_own_result_with_the_retry_time_the_service_sent() {
 
 #[test]
 fn a_stopped_request_is_recorded_as_stopped() {
+    let _alone = one_at_a_time();
     let (url, go, _) = stalls();
     let (h, _config, _dir) = hub_with_project();
     add(&h, "Requests-stop", BackendKind::OpenaiCompatible, &url, None);
@@ -329,6 +345,7 @@ fn a_stopped_request_is_recorded_as_stopped() {
 
 #[test]
 fn request_spacing_is_held_time() {
+    let _alone = one_at_a_time();
     let (url, _) = mock(vec![(200, "text/event-stream", reply(true)), (200, "text/event-stream", reply(true))]);
     let (h, _config, _dir) = hub_with_project();
     let config = BackendConfig {
@@ -350,6 +367,7 @@ fn request_spacing_is_held_time() {
 
 #[test]
 fn the_request_rate_covers_the_last_60_seconds() {
+    let _alone = one_at_a_time();
     let (url, _) = mock(vec![(200, "text/event-stream", reply(true))]);
     let (h, _config, _dir) = hub_with_project();
     add(&h, "Requests-rate", BackendKind::OpenaiCompatible, &url, None);
@@ -382,6 +400,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 #[test]
 fn a_request_in_progress_goes_from_no_reply_to_receiving_to_gone() {
+    let _alone = one_at_a_time();
     let (url, go, _) = stalls();
     let (h, _config) = hub();
     add(&h, "Requests-states", BackendKind::OpenaiCompatible, &url, None);
@@ -398,6 +417,7 @@ fn a_request_in_progress_goes_from_no_reply_to_receiving_to_gone() {
 
 #[test]
 fn a_held_request_is_not_in_the_rate_and_the_oldest_delay_is_shown() {
+    let _alone = one_at_a_time();
     let (url, go, asked) = stalls();
     let (answers, _) = mock(vec![(200, "text/event-stream", reply(true)), (200, "text/event-stream", reply(true))]);
     let (h, _config) = hub();
@@ -435,5 +455,6 @@ fn a_held_request_is_not_in_the_rate_and_the_oldest_delay_is_shown() {
 
 #[test]
 fn the_tool_runs_in_clean_room_mode() {
+    let _alone = one_at_a_time();
     assert!(craft_anything_engine::clean_room::allows("project_ai_requests_show"));
 }

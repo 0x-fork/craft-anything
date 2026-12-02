@@ -827,6 +827,7 @@ mod tests {
 
     #[test]
     fn each_try_of_an_interrupted_read_is_counted_as_its_own_request() {
+        let _alone = crate::tests::requests::one_at_a_time();
         let tag = crate::requests::Tag::default();
         let count = Count { backend: "Requests-interrupted", model: "", tag: &tag };
         let mut tries = 0;
