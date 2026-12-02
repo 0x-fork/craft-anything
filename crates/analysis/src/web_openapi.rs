@@ -265,10 +265,23 @@ impl OpAcc {
         for n in names {
             *self.query.entry(n).or_default() += 1;
         }
-        if let Some((mime, node)) = body_shape(e.get("request_body")) {
+        if let Some(declared) = e.get("request_mime").and_then(Value::as_str) {
             self.request.samples += 1;
-            if let Some(node) = node {
-                self.request.by_mime.entry(mime).or_default().add(&node);
+            let (mime, outline) = match body_shape(e.get("request_body")) {
+                Some(shape) => shape,
+                None => (declared.split(';').next().unwrap_or("").trim().to_ascii_lowercase(), None),
+            };
+            if !mime.is_empty() {
+                // A body with nothing to outline keeps its media type and counts as a missing
+                // observation, so no field is required on the strength of the other samples.
+                let node = self.request.by_mime.entry(mime).or_default();
+                match outline {
+                    Some(outline) => node.add(&outline),
+                    None => {
+                        node.seen += 1;
+                        node.missing += 1;
+                    }
+                }
             }
         }
         let status = e.get("status").and_then(Value::as_u64).filter(|s| (100..=599).contains(s)).map_or("default".to_string(), |s| s.to_string());
@@ -319,7 +332,7 @@ impl OpAcc {
     }
 }
 
-/// A request body worth a schema: JSON outlines and form or multipart field names.
+/// The shape of a request body that has one: JSON outlines and form or multipart field names.
 fn body_shape(body: Option<&Value>) -> Option<(String, Option<Outline<'_>>)> {
     let body = body?;
     match str_of(body, "kind") {
@@ -738,5 +751,27 @@ mod tests {
         let v = export_openapi(har.to_string().as_bytes(), &[], &[], 10).unwrap();
         let op = &doc(&v, "h.test")["paths"].as_object().unwrap().values().next().unwrap()["post"];
         assert!(op["requestBody"]["content"]["application/vnd.api+json"].is_object(), "{op}");
+    }
+
+    #[test]
+    fn a_request_body_without_an_outline_keeps_its_media_type_and_counts_as_missing() {
+        let post = |path: &str, post_data: Value| {
+            json!({"request":{"method":"POST","url":format!("https://h.test/{path}"),"headers":[],"postData":post_data},
+                "response":{"status":200,"headers":[],"content":{"size":0,"mimeType":""}}})
+        };
+        let har = json!({"log":{"version":"1.2","entries":[
+            post("a", json!({"mimeType":"application/json"})),
+            post("a", json!({"mimeType":"application/json","text":"{\"id\":1}"})),
+            post("b", json!({"mimeType":"Text/Plain; charset=utf-8","text":"hello"})),
+        ]}});
+        let v = export_openapi(har.to_string().as_bytes(), &[], &["a".into(), "b".into()], 10).unwrap();
+        let paths = &doc(&v, "h.test")["paths"];
+        let a = &paths["/a"]["post"]["requestBody"];
+        assert_eq!((a["required"].clone(), a["x-observed-samples"].clone()), (json!(true), json!(2)), "{a}");
+        let schema = &a["content"]["application/json"]["schema"];
+        assert!(schema["properties"]["id"].is_object() && schema.get("required").is_none(), "{a}");
+        let b = &paths["/b"]["post"]["requestBody"];
+        assert!(b["content"]["text/plain"].is_object(), "{b}");
+        assert!(!v.to_string().contains("hello"), "{v}");
     }
 }

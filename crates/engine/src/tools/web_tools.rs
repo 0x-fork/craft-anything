@@ -323,7 +323,9 @@ fn read_har_file(path_text: &str, format: CaptureFormat, hidden: &[String]) -> R
     let (path, bytes) = abs_path(path_text, "path")
         .and_then(|path| read_capped(&path, 512 * 1024 * 1024).map(|bytes| (path, bytes)))
         .map_err(|e| without_hidden_values(e, hidden))?;
-    let looks_json = bytes.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{');
+    // The HAR parser accepts a UTF-8 byte order mark, so auto-detection looks past one.
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let looks_json = text.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{');
     let lower = path.to_string_lossy().to_ascii_lowercase();
     let mitm_name = lower.ends_with(".mitm") || lower.ends_with(".flow") || lower.ends_with(".flows");
     if format == CaptureFormat::Mitmproxy || (format == CaptureFormat::Auto && (!looks_json || mitm_name)) {
@@ -1078,6 +1080,10 @@ mod tests {
         assert_eq!(hidden["params"]["literal_segments_rejected_as_hidden_values"], 1);
         assert!(hidden["limitations"].to_string().contains("literal_segments_dropped"), "{hidden}");
         assert!(!r.to_string().contains("private diary"));
+        // A HAR saved with a byte order mark is still detected as HAR.
+        let marked = dir.path().join("marked.har");
+        std::fs::write(&marked, [b"\xef\xbb\xbf".as_slice(), &serde_json::to_vec(&har).unwrap()].concat()).unwrap();
+        assert!(call(&e, "web_openapi_export", json!({"path": marked})).is_ok());
         let doc = &r["result"]["documents"][0]["openapi"];
         let schema = &doc["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
         assert_eq!(schema["required"], json!(["id"]));

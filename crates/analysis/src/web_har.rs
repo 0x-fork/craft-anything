@@ -511,6 +511,8 @@ fn entry_view(e: &HarEntry, red: &mut Redactor) -> Value {
         "request_cookie_names": e.request.cookie_names.iter().filter(|n| !red.contains(n)).collect::<Vec<_>>(),
         "response_cookie_names": e.response.cookie_names.iter().filter(|n| !red.contains(n)).collect::<Vec<_>>(),
         "request_body": req_body,
+        // Present whenever a request body was declared, even one whose text was not captured.
+        "request_mime": e.request.post.as_ref().map(|p| red.text(&format!("{base}/request/postData/mime"), p.mime.as_deref().unwrap_or(""))),
         "response_body": res_body,
         "response_mime": e.response.mime.as_deref().map(|value| red.text(&format!("{base}/response_mime"), value)),
         "response_bytes": e.response.content_size,
