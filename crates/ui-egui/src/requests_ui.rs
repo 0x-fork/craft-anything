@@ -1,28 +1,122 @@
-//! The live request figures: the label in the title bar.
+//! The live request figures: the label in the title bar and the list it opens.
 
-use crate::i18n::trf;
+use crate::CraftApp;
+use crate::i18n::{tr, trf};
+use crate::state::Modal;
 use crate::theme::{self, Tokens};
 use crate::widgets;
 use craft_anything_ai::requests::{self, Live};
-use egui::{Sense, Ui, Vec2};
+use craft_anything_engine::ai_requests::{AiRequest, RequestResult, RequestType};
+use egui::{Id, RichText, Sense, Ui, Vec2};
 use std::time::{Duration, Instant};
+
+const LABEL: &str = "request-label";
+const FOCUS_LIST: &str = "request-list-takes-focus";
+const FOCUS_LABEL: &str = "request-list-gives-focus-back";
 
 /// `Backend · 12 req/min`, from the first request of the app session on. `height` is the title
 /// bar's control height and `scale` its scale.
-pub(crate) fn label(ui: &mut Ui, height: f32, scale: f32) -> Option<egui::Response> {
+pub(crate) fn label(app: &mut CraftApp, ui: &mut Ui, height: f32, scale: f32) {
     let live = requests::live(Instant::now());
-    let text = words(&live)?;
+    let Some(text) = words(&live) else { return };
     if live.rates.values().any(|n| *n > 0) {
         // The rate falls with time, with nothing else to ask for a frame.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
-    Some(button(ui, &text, height, scale))
+    let resp = button(ui, &text, height, scale);
+    if resp.clicked() {
+        app.state.modal = Some(Modal::Requests);
+        ui.data_mut(|d| {
+            d.insert_temp(Id::new(FOCUS_LIST), true);
+            d.insert_temp(Id::new(FOCUS_LABEL), true);
+        });
+    } else if app.state.modal.is_none() && ui.data_mut(|d| d.remove_temp::<bool>(Id::new(FOCUS_LABEL))).is_some() {
+        resp.request_focus();
+    }
+}
+
+pub(crate) fn list(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
+    let t = Tokens::get(ui.ctx());
+    let live = requests::live(Instant::now());
+    ui.label(theme::heading(tr("AI requests"), theme::SECTION));
+    ui.add_space(theme::space::XS);
+    ui.label(RichText::new(tr("Requests from this window to API backends. Other apps and other Craft Anything processes aren't included.")).color(t.text_dim));
+    ui.add_space(theme::space::SM);
+    let done = widgets::primary(ui, "Close");
+    if ui.data_mut(|d| d.remove_temp::<bool>(Id::new(FOCUS_LIST))).is_some() {
+        done.request_focus();
+    }
+    if done.clicked() {
+        *close = true;
+    }
+    ui.add_space(theme::space::MD);
+    for (backend, rate) in &live.rates {
+        let mut line = rate_words(backend, *rate);
+        if let Some(limit) = app.backend_options.get(backend).and_then(|o| o.requests_per_minute).filter(|n| *n > 0) {
+            line = format!("{line} · {}", trf("request spacing: at most {n} per minute", &[("n", &limit.to_string())]));
+        }
+        ui.label(line);
+    }
+    ui.separator();
+    if live.finished.is_empty() {
+        ui.label(tr("No request is finished yet."));
+    }
+    for request in &live.finished {
+        let r = ui.add(egui::Label::new(row(request)).wrap().sense(Sense::focusable_noninteractive()));
+        widgets::focus_ring(ui, &r, r.rect);
+        if r.gained_focus() {
+            r.scroll_to_me(None);
+        }
+        ui.add_space(theme::space::SM);
+    }
 }
 
 fn words(live: &Live) -> Option<String> {
     let backend = live.newest.as_deref()?;
-    let rate = live.rates.get(backend).copied().unwrap_or(0);
-    Some(trf("{backend} · {n} req/min", &[("backend", backend), ("n", &rate.to_string())]))
+    Some(rate_words(backend, live.rates.get(backend).copied().unwrap_or(0)))
+}
+
+fn rate_words(backend: &str, rate: usize) -> String {
+    trf("{backend} · {n} req/min", &[("backend", backend), ("n", &rate.to_string())])
+}
+
+fn row(r: &AiRequest) -> String {
+    let time = r.started.split_once('T').map_or(r.started.as_str(), |(_, time)| time.trim_end_matches('Z'));
+    let kind = match r.request_type {
+        RequestType::ModelReply => tr("Model reply"),
+        RequestType::Summary => tr("Summary"),
+        RequestType::ModelList => tr("Model list"),
+        RequestType::ContextSize => tr("Context size lookup"),
+        RequestType::ConnectionTest => tr("Connection test"),
+    };
+    let mut head = [format!("{time} UTC"), r.backend.clone(), r.model.clone(), kind].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    if r.retry {
+        head.push(tr("retry"));
+    }
+    let seconds = |ms: u64| trf("{n} s", &[("n", &format!("{:.1}", Duration::from_millis(ms).as_secs_f64()))]);
+    let known = |ms: Option<u64>| ms.map_or_else(|| tr("unknown"), seconds);
+    let text = match r.first_text_ms {
+        None if r.result == RequestResult::Success => tr("none"),
+        ms => known(ms),
+    };
+    let times = trf(
+        "Held {held} · first data {data} · first text {text} · total {total}",
+        &[("held", &seconds(r.held_ms)), ("data", &known(r.first_data_ms)), ("text", &text), ("total", &seconds(r.total_ms))],
+    );
+    let result = match (r.result, r.status) {
+        (RequestResult::Success, _) => tr("Success"),
+        (RequestResult::Stopped, _) => tr("Stopped"),
+        (RequestResult::RateLimited, _) => tr("HTTP 429: the service refused the request. The cause can be your request rate or high demand."),
+        (RequestResult::Failed, Some(status)) => trf("Error (HTTP {status})", &[("status", &status.to_string())]),
+        (RequestResult::Failed, None) => tr("Error"),
+    };
+    let tokens = |n: Option<u64>| n.map_or_else(|| tr("unknown"), |n| n.to_string());
+    let used = trf("Tokens: {input} in, {output} out", &[("input", &tokens(r.input_tokens)), ("output", &tokens(r.output_tokens))]);
+    let mut lines = vec![head.join(" · "), times, result, used];
+    if let Some(secs) = r.retry_after_secs {
+        lines.push(trf("Retry time from the service: {n} s", &[("n", &secs.to_string())]));
+    }
+    lines.join("\n")
 }
 
 /// A pill that is a button, with a target as tall as the bar's other controls.
@@ -31,7 +125,9 @@ fn button(ui: &mut Ui, text: &str, height: f32, scale: f32) -> egui::Response {
     let size = theme::CAPTION * scale;
     let g = widgets::label_galley(ui, text, size, t.text_dim);
     let pill = Vec2::new(g.size().x + size * 18.0 / 11.0, g.size().y + size * 6.0 / 11.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill.x, height * scale), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(pill.x, height * scale), Sense::hover());
+    // A fixed id: the list gives focus back to it, whatever else the bar shows.
+    let resp = ui.interact(rect, Id::new(LABEL), Sense::click());
     let shape = egui::Rect::from_center_size(rect.center(), pill);
     let hover = widgets::hover_t(ui, &resp);
     ui.painter().rect_filled(shape, pill.y / 2.0, theme::mix(t.raised, t.hover, hover));

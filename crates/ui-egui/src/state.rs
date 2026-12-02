@@ -385,6 +385,8 @@ pub enum Fill {
 /// A friendly modal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Modal {
+    /// The recent requests to API backends.
+    Requests,
     ComingSoon {
         title: String,
         body: String,
