@@ -436,6 +436,7 @@ pub struct AgentLoop {
     /// Estimated history size sent with that turn, before its reply and tool results were added.
     last_history_estimate: u64,
     failure: Arc<Mutex<Option<TurnFailure>>>,
+    asked: Arc<Mutex<String>>,
     /// Build commands that failed in a row in this step (see [`MAX_FAILED_BUILDS`]).
     failed_builds: u32,
     /// Context windows servers said they have, by chain position: a request that didn't fit
@@ -848,6 +849,7 @@ impl AgentLoop {
             tag.retry = std::mem::take(&mut self.resend);
             let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS, tag };
             let slot = self.chain.get_mut(self.current)?;
+            self.asked.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&slot.name);
             let r = slot.model.turn(
                 &req,
                 &mut |d| match d {
@@ -1059,6 +1061,7 @@ pub struct ApiConversation {
     queued: Vec<AgentEvent>,
     resumed: bool,
     failure: Arc<Mutex<Option<TurnFailure>>>,
+    asked: Arc<Mutex<String>>,
 }
 
 impl ApiConversation {
@@ -1073,6 +1076,7 @@ impl ApiConversation {
         }
         let (etx, erx) = std::sync::mpsc::channel();
         let (wtx, wrx) = std::sync::mpsc::channel::<(Option<String>, Duration)>();
+        let asked: Arc<Mutex<String>> = Arc::default();
         let busy = Arc::new(AtomicBool::new(false));
         let stop = Stop::default();
         let cancel = Arc::new(Mutex::new(CancelToken::default()));
@@ -1098,6 +1102,7 @@ impl ApiConversation {
             last_input: 0,
             last_history_estimate: 0,
             failure: failure.clone(),
+            asked: asked.clone(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
@@ -1122,7 +1127,7 @@ impl ApiConversation {
                 }
             })
             .map_err(|e| ToolError::internal(format!("couldn't start the AI worker: {e}")))?;
-        Ok(ApiConversation { waited: Duration::ZERO, to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure })
+        Ok(ApiConversation { waited: Duration::ZERO, to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure, asked })
     }
 
     /// It continues a conversation kept in its transcript file.
@@ -1151,6 +1156,12 @@ impl Conversation for ApiConversation {
 
     fn retry(&mut self, _text: &str) {
         self.submit(None);
+    }
+
+    fn waiting_to_retry(&mut self, wait: Duration, refused: bool) -> Option<crate::requests::Shown> {
+        let backend = self.asked.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let at = std::time::Instant::now().checked_add(wait)?;
+        Some(if refused { crate::requests::retry_at(&backend, at) } else { crate::requests::held(&backend) })
     }
 
     fn waited_to_retry(&mut self, waited: Duration) {
@@ -1812,6 +1823,7 @@ pub(crate) mod tests {
             last_input: 0,
             last_history_estimate: 0,
             failure: Arc::default(),
+            asked: Arc::default(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
@@ -1873,6 +1885,7 @@ pub(crate) mod tests {
             last_input: 0,
             last_history_estimate: 0,
             failure: Arc::default(),
+            asked: Arc::default(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),

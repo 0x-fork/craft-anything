@@ -14,13 +14,73 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 const KEPT: usize = 50;
 
 /// One table for the whole process, so every chat, build and worker on a backend counts together.
-static TABLE: Mutex<Table> = Mutex::new(Table { starts: BTreeMap::new(), newest: None, finished: VecDeque::new() });
+static TABLE: Mutex<Table> = Mutex::new(Table { starts: BTreeMap::new(), newest: None, finished: VecDeque::new(), open: BTreeMap::new(), next: 0 });
 
 #[derive(Debug)]
 struct Table {
     starts: BTreeMap<String, VecDeque<Instant>>,
     newest: Option<String>,
     finished: VecDeque<AiRequest>,
+    open: BTreeMap<u64, InProgress>,
+    next: u64,
+}
+
+impl Table {
+    fn show(&mut self, backend: &str, progress: Progress, since: Instant) -> Shown {
+        self.next = self.next.wrapping_add(1);
+        self.open.insert(self.next, InProgress { backend: backend.to_string(), progress, since });
+        Shown(self.next)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    Held,
+    NoReply,
+    Receiving,
+    /// Refused with HTTP 429. Craft Anything sends it again at this time.
+    Retry(Instant),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InProgress {
+    pub backend: String,
+    pub progress: Progress,
+    pub since: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delay {
+    pub backend: String,
+    pub progress: Progress,
+    /// The time left before a retry, otherwise the time the delay has lasted.
+    pub seconds: u64,
+}
+
+/// An entry among the requests in progress, there until this is dropped.
+#[derive(Debug)]
+pub struct Shown(u64);
+
+impl Shown {
+    fn set(&self, progress: Progress) {
+        if let Some(entry) = table().open.get_mut(&self.0) {
+            entry.progress = progress;
+        }
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        table().open.remove(&self.0);
+    }
+}
+
+pub(crate) fn held(backend: &str) -> Shown {
+    table().show(backend, Progress::Held, Instant::now())
+}
+
+pub(crate) fn retry_at(backend: &str, at: Instant) -> Shown {
+    table().show(backend, Progress::Retry(at), Instant::now())
 }
 
 fn table() -> craft_anything_platform::sync::MutexGuard<'static, Table> {
@@ -34,6 +94,20 @@ pub struct Live {
     /// For each backend that sent a request: how many started in the 60 seconds before.
     pub rates: BTreeMap<String, usize>,
     pub finished: Vec<AiRequest>,
+    pub in_progress: Vec<InProgress>,
+}
+
+impl Live {
+    /// The delay to show: a coming retry after HTTP 429 first, then the one that began first.
+    pub fn delay(&self, now: Instant) -> Option<Delay> {
+        let retry = |r: &InProgress| matches!(r.progress, Progress::Retry(_));
+        let first = self.in_progress.iter().filter(|r| r.progress != Progress::Receiving).min_by_key(|r| (!retry(r), r.since))?;
+        let seconds = match first.progress {
+            Progress::Retry(at) => at.saturating_duration_since(now).as_millis().div_ceil(1000),
+            _ => now.saturating_duration_since(first.since).as_millis() / 1000,
+        };
+        Some(Delay { backend: first.backend.clone(), progress: first.progress, seconds: u64::try_from(seconds).unwrap_or(u64::MAX) })
+    }
 }
 
 pub fn live(now: Instant) -> Live {
@@ -43,6 +117,7 @@ pub fn live(now: Instant) -> Live {
         newest: table.newest.clone(),
         rates: table.starts.iter().map(|(backend, at)| (backend.clone(), at.iter().filter(within).count())).collect(),
         finished: table.finished.iter().cloned().collect(),
+        in_progress: table.open.values().cloned().collect(),
     }
 }
 
@@ -105,6 +180,7 @@ struct Open {
     record: AiRequest,
     project: Option<PathBuf>,
     sent: Instant,
+    shown: Shown,
 }
 
 impl Call {
@@ -135,7 +211,8 @@ impl Call {
             }
             starts.push_back(sent);
             table.newest = Some(record.backend.clone());
-            Box::new(Open { record, project: c.tag.project.clone(), sent })
+            let shown = table.show(&record.backend, Progress::NoReply, sent);
+            Box::new(Open { record, project: c.tag.project.clone(), sent, shown })
         });
         Call { open }
     }
@@ -153,8 +230,11 @@ impl Call {
     }
 
     pub(crate) fn first_data(&mut self) {
-        if let Some(open) = &mut self.open {
-            open.record.first_data_ms.get_or_insert(millis(open.sent.elapsed()));
+        if let Some(open) = &mut self.open
+            && open.record.first_data_ms.is_none()
+        {
+            open.record.first_data_ms = Some(millis(open.sent.elapsed()));
+            open.shown.set(Progress::Receiving);
         }
     }
 
@@ -198,7 +278,8 @@ impl Call {
 
     fn close(&mut self, result: RequestResult) {
         let Some(open) = self.open.take() else { return };
-        let Open { mut record, project, sent } = *open;
+        let Open { mut record, project, sent, shown } = *open;
+        drop(shown);
         record.result = result;
         record.total_ms = millis(sent.elapsed());
         if let Some(root) = project {

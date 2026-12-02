@@ -125,6 +125,9 @@ fn the_title_bar_shows_the_request_figures_after_the_first_request() {
     h.state().hub.add_backend_with(BackendEntry { config, options }, None).unwrap();
     h.state_mut().refresh_backends();
     let mut chat = send(&mut h, &server, "Hello");
+    until(&mut h, "the label shows the delay in words", |h| {
+        h.query_by_label_contains(&format!("{BACKEND} · ")).is_some() && h.query_by_label_contains("no reply ").is_some()
+    });
     server.reply.send(()).unwrap();
     finish(&mut h, &mut chat);
     let text = format!("{BACKEND} · {} req/min", server.got.load(Ordering::SeqCst));
@@ -138,6 +141,7 @@ fn the_title_bar_shows_the_request_figures_after_the_first_request() {
     finish(&mut h, &mut chat);
     let text = format!("{BACKEND} · {} req/min", server.got.load(Ordering::SeqCst));
     h.run_steps(2);
+    h.get_by_label_contains(&format!("{BACKEND}: new HTTP 429 refusal"));
     tab_to(&mut h, &text);
     h.key_press(egui::Key::Enter);
     until(&mut h, "the list shows the spacing setting", |h| h.query_by_label_contains("request spacing: at most 600 per minute").is_some());

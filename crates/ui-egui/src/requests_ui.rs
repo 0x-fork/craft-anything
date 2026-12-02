@@ -5,7 +5,7 @@ use crate::i18n::{tr, trf};
 use crate::state::Modal;
 use crate::theme::{self, Tokens};
 use crate::widgets;
-use craft_anything_ai::requests::{self, Live};
+use craft_anything_ai::requests::{self, Live, Progress};
 use craft_anything_engine::ai_requests::{AiRequest, RequestResult, RequestType};
 use egui::{Id, RichText, Sense, Ui, Vec2};
 use std::time::{Duration, Instant};
@@ -14,13 +14,13 @@ const LABEL: &str = "request-label";
 const FOCUS_LIST: &str = "request-list-takes-focus";
 const FOCUS_LABEL: &str = "request-list-gives-focus-back";
 
-/// `Backend · 12 req/min`, from the first request of the app session on. `height` is the title
-/// bar's control height and `scale` its scale.
+/// Nothing until the first request of the app session.
 pub(crate) fn label(app: &mut CraftApp, ui: &mut Ui, height: f32, scale: f32) {
     let live = requests::live(Instant::now());
-    let Some(text) = words(&live) else { return };
-    if live.rates.values().any(|n| *n > 0) {
-        // The rate falls with time, with nothing else to ask for a frame.
+    let Some(text) = words(&live, Instant::now()) else { return };
+    announce(ui, &live);
+    if !live.in_progress.is_empty() || live.rates.values().any(|n| *n > 0) {
+        // The figures change with time, with nothing else to ask for a frame.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
     let resp = button(ui, &text, height, scale);
@@ -71,9 +71,41 @@ pub(crate) fn list(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     }
 }
 
-fn words(live: &Live) -> Option<String> {
+fn words(live: &Live, now: Instant) -> Option<String> {
     let backend = live.newest.as_deref()?;
-    Some(rate_words(backend, live.rates.get(backend).copied().unwrap_or(0)))
+    let rate = rate_words(backend, live.rates.get(backend).copied().unwrap_or(0));
+    let Some(delay) = live.delay(now) else { return Some(rate) };
+    let seconds = delay.seconds.to_string();
+    let values = [("n", seconds.as_str())];
+    let mut state = match delay.progress {
+        Progress::Held => trf("held {n} s", &values),
+        Progress::Retry(_) => trf("429, retry in {n} s", &values),
+        Progress::NoReply | Progress::Receiving => trf("no reply {n} s", &values),
+    };
+    if delay.backend != backend {
+        state = format!("{}: {state}", delay.backend);
+    }
+    Some(format!("{rate} · {state}"))
+}
+
+/// Says a new refusal or coming retry once: the text holds nothing that changes each second.
+fn announce(ui: &mut Ui, live: &Live) {
+    let retry = live.in_progress.iter().find(|r| matches!(r.progress, Progress::Retry(_)));
+    let said = match (retry, live.finished.first()) {
+        (Some(r), _) => trf("{backend}: HTTP 429. Craft Anything will send the request again.", &[("backend", &r.backend)]),
+        (None, Some(r)) if r.result == RequestResult::RateLimited => {
+            trf("{backend}: new HTTP 429 refusal of the request sent at {time}", &[("backend", &r.backend), ("time", time_of(r))])
+        }
+        _ => String::new(),
+    };
+    let at = egui::Rect::from_min_size(ui.cursor().min, Vec2::ZERO);
+    let node = ui.interact(at, Id::new("request-announcement"), Sense::hover());
+    node.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
+    ui.ctx().accesskit_node_builder(node.id, |n| n.set_live(egui::accesskit::Live::Polite));
+}
+
+fn time_of(r: &AiRequest) -> &str {
+    r.started.split_once('T').map_or(r.started.as_str(), |(_, time)| time.trim_end_matches('Z'))
 }
 
 fn rate_words(backend: &str, rate: usize) -> String {
@@ -81,7 +113,7 @@ fn rate_words(backend: &str, rate: usize) -> String {
 }
 
 fn row(r: &AiRequest) -> String {
-    let time = r.started.split_once('T').map_or(r.started.as_str(), |(_, time)| time.trim_end_matches('Z'));
+    let time = time_of(r);
     let kind = match r.request_type {
         RequestType::ModelReply => tr("Model reply"),
         RequestType::Summary => tr("Summary"),
@@ -119,7 +151,6 @@ fn row(r: &AiRequest) -> String {
     lines.join("\n")
 }
 
-/// A pill that is a button, with a target as tall as the bar's other controls.
 fn button(ui: &mut Ui, text: &str, height: f32, scale: f32) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let size = theme::CAPTION * scale;

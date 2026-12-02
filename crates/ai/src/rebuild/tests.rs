@@ -1294,13 +1294,42 @@ mod typed_retries {
         worker.attach(&ws).unwrap();
         let enabled = std::collections::BTreeSet::from([craft_anything_engine::Toolset::Core]);
         let mut api = ApiConversation::start_with(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default(), enabled).unwrap();
+        // A request to another backend that has waited longer for its reply.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut other = crate::openai::OpenAi::compatible("Stand-in", &format!("http://{}", silent.local_addr().unwrap()), None, "m");
+        other.backend = Some("Requests-older".into());
+        let slot_of = ModelSlot {
+            name: "Requests-older".into(),
+            model: Box::new(other),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 100_000,
+            tools: Default::default(),
+        };
+        let mut older =
+            ApiConversation::start_with(Arc::new(EngineHost(worker.engine.clone())), vec![slot_of], LoopConfig::default(), Default::default()).unwrap();
+        older.send("Hello");
+        let both = || crate::tests::requests::in_progress(&["Requests-older", "Requests-wait"]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while both().in_progress.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the older request never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let pause = Duration::from_millis(30);
         worker
-            .turn_with_wait(&mut ws, &mut api, "Build the thing", true, None, |_, _| {
+            .turn_with_wait(&mut ws, &mut api, "Build the thing", true, None, |_, seconds| {
+                let now = std::time::Instant::now();
+                let shown = both().delay(now).unwrap();
+                assert!(matches!(shown.progress, crate::requests::Progress::Retry(_)), "a coming retry after a 429 goes first: {shown:?}");
+                assert_eq!(shown.backend, "Requests-wait");
+                assert!(shown.seconds > 0 && shown.seconds <= seconds, "{shown:?}");
                 std::thread::sleep(pause);
                 Ok(())
             })
             .unwrap();
+        assert!(crate::tests::requests::in_progress(&["Requests-wait"]).in_progress.is_empty(), "the retry is no longer coming");
+        older.stop();
         let made: Vec<_> = crate::requests::live(std::time::Instant::now()).finished.into_iter().filter(|r| r.backend == "Requests-wait").collect();
         let (retried, refused) = (&made[0], &made[1]);
         assert_eq!((refused.result, refused.retry_after_secs, refused.held_ms), (RequestResult::RateLimited, Some(3), 0), "{refused:?}");

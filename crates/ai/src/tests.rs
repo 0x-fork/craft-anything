@@ -525,7 +525,7 @@ fn a_local_server_is_reachable_only_when_it_lists_models() {
     assert!(of("Real").is_ok(), "{reach:?}");
 }
 
-mod requests;
+pub(crate) mod requests;
 
 fn sse(events: &[Value]) -> String {
     events.iter().map(|e| format!("event: {}\r\ndata: {}\r\n\r\n", e["type"].as_str().unwrap_or("message"), e)).collect()

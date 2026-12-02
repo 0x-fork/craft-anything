@@ -1,7 +1,7 @@
 //! AI work against a stand-in server, then what the live table and `project_ai_requests_show` say.
 
 use super::*;
-use crate::requests::live;
+use crate::requests::{Live, Progress, live};
 use craft_anything_engine::ai_requests::{AiRequest, RequestType};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::{CallOptions, Caller};
@@ -219,7 +219,7 @@ fn looking_up_a_server_that_isnt_set_up_yet_is_not_counted() {
     assert_eq!(live_of("Requests-added"), []);
 }
 
-/// A server whose reply starts, then waits to be told to go on.
+/// A server whose reply waits to be told to start, and then to be told to go on.
 fn stalls() -> (String, std::sync::mpsc::Sender<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -240,6 +240,7 @@ fn stalls() -> (String, std::sync::mpsc::Sender<()>) {
                 write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
                 continue;
             }
+            let _ = wait.recv_timeout(Duration::from_secs(20));
             let chunk = chat_sse(&[json!({"choices":[{"delta":{"content":REPLY}}]})]).replace("data: [DONE]\n\n", "");
             write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{chunk}").unwrap();
             stream.flush().unwrap();
@@ -310,6 +311,7 @@ fn a_stopped_request_is_recorded_as_stopped() {
     add(&h, "Requests-stop", BackendKind::OpenaiCompatible, &url, None);
     let mut chat = h.start(Some("Requests-stop"), false).unwrap();
     chat.send(PROMPT);
+    go.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while !chat.poll().iter().any(|e| matches!(e, AgentEvent::TextDelta { .. })) {
         assert!(Instant::now() < deadline, "no text arrived");
@@ -355,6 +357,77 @@ fn the_request_rate_covers_the_last_60_seconds() {
     assert!(rate(0) > 0);
     assert!(rate(30) == rate(0), "still inside the window");
     assert_eq!(rate(61), 0);
+}
+
+/// The live data with only these backends' requests in progress: other tests have their own.
+pub(crate) fn in_progress(backends: &[&str]) -> Live {
+    let mut live = crate::requests::live(Instant::now());
+    live.in_progress.retain(|r| backends.contains(&r.backend.as_str()));
+    live
+}
+
+fn progress(backend: &str) -> Vec<Progress> {
+    in_progress(&[backend]).in_progress.iter().map(|r| r.progress).collect()
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_request_in_progress_goes_from_no_reply_to_receiving_to_gone() {
+    let (url, go) = stalls();
+    let (h, _config) = hub();
+    add(&h, "Requests-states", BackendKind::OpenaiCompatible, &url, None);
+    let mut chat = h.start(Some("Requests-states"), false).unwrap();
+    chat.send(PROMPT);
+    until("no reply yet", || progress("Requests-states") == [Progress::NoReply]);
+    go.send(()).unwrap();
+    until("receiving", || progress("Requests-states") == [Progress::Receiving]);
+    assert_eq!(in_progress(&["Requests-states"]).delay(Instant::now()), None, "a reply that started is no delay");
+    go.send(()).unwrap();
+    finish(&mut chat);
+    assert_eq!(progress("Requests-states"), []);
+}
+
+#[test]
+fn a_held_request_is_not_in_the_rate_and_the_oldest_delay_is_shown() {
+    let (url, go) = stalls();
+    let (answers, _) = mock(vec![(200, "text/event-stream", reply(true)), (200, "text/event-stream", reply(true))]);
+    let (h, _config) = hub();
+    add(&h, "Requests-oldest", BackendKind::OpenaiCompatible, &url, None);
+    let config = BackendConfig {
+        name: "Requests-held".into(),
+        kind: BackendKind::OpenaiCompatible,
+        model: "m".into(),
+        base_url: Some(answers),
+        ssh_host: None,
+        enabled: true,
+    };
+    h.add_backend_with(BackendEntry { config, options: BackendOptions { requests_per_minute: Some(20), ..Default::default() } }, None).unwrap();
+    let mut held = h.start(Some("Requests-held"), false).unwrap();
+    run(&mut held, PROMPT);
+    let mut oldest = h.start(Some("Requests-oldest"), false).unwrap();
+    oldest.send(PROMPT);
+    until("no reply yet", || progress("Requests-oldest") == [Progress::NoReply]);
+    held.send(PROMPT);
+    until("held", || progress("Requests-held") == [Progress::Held]);
+    let rate = || live(Instant::now()).rates["Requests-held"];
+    let while_held = rate();
+    let shown = in_progress(&["Requests-held", "Requests-oldest"]).delay(Instant::now()).unwrap();
+    assert_eq!((shown.backend.as_str(), shown.progress), ("Requests-oldest", Progress::NoReply));
+    finish(&mut held);
+    assert!(rate() > while_held, "a held request counts only once it starts");
+    oldest.stop();
+    go.send(()).unwrap();
+    go.send(()).unwrap();
+    finish(&mut oldest);
+    assert_eq!(progress("Requests-held"), []);
+    assert_eq!(progress("Requests-oldest"), []);
 }
 
 #[test]

@@ -172,3 +172,8 @@ Error (HTTP {status})
 Error
 Tokens: {input} in, {output} out
 Retry time from the service: {n} s
+held {n} s
+429, retry in {n} s
+no reply {n} s
+{backend}: HTTP 429. Craft Anything will send the request again.
+{backend}: new HTTP 429 refusal of the request sent at {time}
