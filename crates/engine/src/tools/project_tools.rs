@@ -2,10 +2,10 @@
 //! agent — can list them, read one with its conversation, and answer its questions without the
 //! app. Ids follow docs/tool-ids.md.
 
-use crate::feed;
 use crate::inbox::{Answer, Inbox};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::workspace::{ACTION_KINDS, ActionKind, Approval, ProjectUsage, USAGE_FILE, Workspace};
+use crate::{ai_requests, feed, journal};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
@@ -14,6 +14,11 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
+
+/// Reads the records of the requests the open project sent to AI backends.
+pub const AI_REQUESTS_TOOL: &str = "project_ai_requests_show";
+/// What the summary of the records covers.
+const AI_REQUESTS_COVER: &str = "This covers finished requests to API backends. A request still in progress when the app ended has no record, and agent apps send their own requests, which aren't counted.";
 
 /// Sets an unreadable usage.json aside and starts counting again.
 pub const USAGE_RESET_TOOL: &str = "project_usage_reset";
@@ -33,6 +38,17 @@ pub fn specs() -> Vec<ToolSpec> {
             requires: Requires::Nothing,
             input_schema: schema_of::<ListParams>,
             run: project_list,
+        },
+        ToolSpec {
+            id: AI_REQUESTS_TOOL,
+            title: "Show AI requests",
+            summary: "The requests the open project sent to API backends, newest first (paged with offset/limit; one journal day with `day`): when each started, its backend, model and type, how long it took, how it ended, its HTTP status and the tokens the service reported (null: not reported). With a request count.",
+            beginner: "Shows what Craft Anything asked your AI service, and how long each request took.",
+            toolset: Toolset::Projects,
+            effects: Effects::READ_ONLY,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<AiRequestsParams>,
+            run: project_ai_requests_show,
         },
         ToolSpec {
             id: "project_show",
@@ -200,6 +216,50 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_usage_reset,
         },
     ]
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiRequestsParams {
+    /// Only this journal day (`YYYY-MM-DD`, UTC); every day when omitted.
+    #[serde(default)]
+    pub day: Option<String>,
+    /// How many of the newest records to skip.
+    #[serde(default)]
+    pub offset: usize,
+    /// At most 500; default 50.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+fn project_ai_requests_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: AiRequestsParams = parse_params(params)?;
+    let root = ctx.session.project.as_ref().map(|pr| pr.root.clone()).ok_or_else(|| {
+        ToolError::unavailable("Request records are kept per project, and no project is open.").with_remediation("Open or create a project (.cany) first.")
+    })?;
+    let days = journal::days(&root);
+    let wanted: Vec<String> = days.iter().filter(|d| p.day.as_ref().is_none_or(|day| day == *d)).cloned().collect();
+    let found = ai_requests::read(&root, &wanted, || ctx.cancel.check())?;
+    let total = found.requests.len();
+    let limit = p.limit.unwrap_or(50).clamp(1, 500);
+    let page: Vec<&ai_requests::AiRequest> = found.requests.iter().skip(p.offset).take(limit).collect();
+    let next = p.offset.saturating_add(page.len());
+    let mut out = json!({
+        "covers": AI_REQUESTS_COVER,
+        "day": p.day,
+        "days": days,
+        "request_count": total,
+        "requests": page,
+        "next_offset": (next < total).then_some(next),
+        "partial": found.unreadable > 0,
+        "unreadable_entries": found.unreadable,
+    });
+    if total == 0
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("message".into(), json!("No AI requests are recorded here."));
+    }
+    Ok(ToolOutput::Value(out))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

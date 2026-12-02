@@ -1,5 +1,6 @@
 //! HTTP plumbing: one ureq agent (rustls), JSON POST with streamed responses, and an SSE parser.
 
+use crate::requests::{Call, Count};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::retry;
 use serde_json::Value;
@@ -236,14 +237,36 @@ fn response_detail(value: &Value) -> Option<String> {
     }
 }
 
-/// POST JSON and return a reader over the (streamed) body; errors on non-2xx.
-pub fn post_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], body: &Value) -> Result<Box<dyn Read + Send>, ToolError> {
+/// POST JSON and return a reader over the (streamed) body; errors on non-2xx. The request is
+/// recorded as `count` says: finish the returned [`Call`] once the body is read.
+pub fn post_json(
+    agent: &ureq::Agent,
+    what: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &Value,
+    count: Option<Count<'_>>,
+) -> Result<(Box<dyn Read + Send>, Call), ToolError> {
+    let mut call = Call::start(count);
+    let sent = send_json(agent, what, url, headers, body, &mut call);
+    match sent {
+        Ok(reader) => Ok((reader, call)),
+        Err(e) => {
+            let failed = Err(e);
+            call.finish(&failed);
+            failed
+        }
+    }
+}
+
+fn send_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], body: &Value, call: &mut Call) -> Result<Box<dyn Read + Send>, ToolError> {
     let mut req = agent.post(url).header("content-type", "application/json");
     for (k, v) in headers {
         req = req.header(*k, v.as_str());
     }
     let resp = req.send(body.to_string()).map_err(|e| net_error(what, url, e))?;
     let status = resp.status().as_u16();
+    call.answered(status);
     if !(200..300).contains(&status) {
         let retry_after = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
         let text = resp.into_body().read_to_string().unwrap_or_default();
@@ -795,7 +818,7 @@ mod tests {
             let body = r#"{"error":{"type":"rate_limit_error","message":"服务限流"}}"#;
             write!(stream, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
-        let result = post_json(&quick_agent(Duration::from_secs(5)), "Stand-in", &url, &[], &serde_json::json!({}));
+        let result = post_json(&quick_agent(Duration::from_secs(5)), "Stand-in", &url, &[], &serde_json::json!({}), None);
         let error = match result {
             Err(error) => error,
             Ok(_) => panic!("a rate limit is not a response stream"),

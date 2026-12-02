@@ -4,6 +4,7 @@
 
 use crate::http::{self, SseEvent};
 use crate::model::{Block, ChatModel, Delta, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
+use crate::requests::{Count, Reported};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -92,6 +93,9 @@ pub struct OpenAi {
     /// A server on this computer or its network, asked for its window in its own ways too; any
     /// other is asked only through its model list.
     pub on_this_network: bool,
+    /// The backend its requests are counted under; none for a client that isn't a set-up AI, whose
+    /// requests aren't counted.
+    pub backend: Option<String>,
 }
 
 /// An answer cap smaller than this would cut a builder's file writes short: such a refusal stays one.
@@ -183,6 +187,7 @@ impl OpenAi {
             sends_effort: false,
             asks_window: false,
             on_this_network: false,
+            backend: None,
         }
     }
 
@@ -363,15 +368,20 @@ impl OpenAi {
 
     fn stream_once(&self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
         let agent = http::stream_agent(self.stream_limit);
-        let reader = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req)).map_err(|e| self.explain_key(e))?;
+        let count = self.backend.as_deref().map(|backend| Count { backend, model: &self.model, tag: &req.tag });
+        let (reader, mut call) =
+            http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req), count).map_err(|e| self.explain_key(e))?;
         let mut st = ChatStream::default();
-        http::parse_sse(reader, |ev| {
+        let streamed = http::parse_sse(reader, |ev| {
             stop.check()?;
             st.apply(&ev, on_delta)?;
             Ok(!st.done)
-        })?;
-        stop.check()?;
-        let mut r = st.finish(&self.model)?;
+        })
+        .and_then(|()| stop.check());
+        call.tokens(st.reported());
+        let finished = streamed.and_then(|()| st.finish(&self.model));
+        call.finish(&finished);
+        let mut r = finished?;
         if self.react || self.auto_react {
             react_postprocess(&mut r, req.tools, self.react);
         }
@@ -542,12 +552,18 @@ pub struct ChatStream {
     text: String,
     calls: BTreeMap<u64, CallAcc>,
     pub usage: Usage,
+    /// Whether the service said how many input and output tokens it used.
+    said: (bool, bool),
     pub finish: Option<String>,
     pub model: String,
     pub done: bool,
 }
 
 impl ChatStream {
+    fn reported(&self) -> Reported {
+        Reported::from_usage(self.usage, self.said)
+    }
+
     pub fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError> {
         let data = ev.data.trim();
         if data.is_empty() {
@@ -570,6 +586,8 @@ impl ChatStream {
             self.model = m.to_string();
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            self.said.0 |= u.get("prompt_tokens").and_then(Value::as_u64).is_some();
+            self.said.1 |= u.get("completion_tokens").and_then(Value::as_u64).is_some();
             self.usage.output_tokens = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(self.usage.output_tokens);
             let cached = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64);
             if let Some(c) = cached {
@@ -1464,8 +1482,8 @@ mod tests {
         use crate::model::{Effort, ToolDef, TurnRequest};
         let tools = [ToolDef { name: "look".into(), description: "d".into(), schema: json!({"type": "object"}) }];
         let messages = [Msg::user_text("hi")];
-        let with_tools = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
-        let without = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
+        let with_tools = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+        let without = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
         let router = OpenAi::openrouter(None, "k".into(), "moonshotai/kimi-k3");
         assert_eq!(router.body(&with_tools)["provider"], json!({"require_parameters": true}));
         assert!(router.body(&without).get("provider").is_none(), "nothing to require without tools");
@@ -1506,7 +1524,7 @@ mod tests {
         };
         let msgs = vec![Msg::user_text("q"), assistant, results];
         let tools = vec![ToolDef { name: "t".into(), description: "d".into(), schema: json!({"type":"object"}) }];
-        let b = local.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100 });
+        let b = local.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m[0]["role"], "system");
         assert_eq!(m[2]["tool_calls"][0]["function"]["arguments"], "{\"a\":1}");
@@ -1516,7 +1534,7 @@ mod tests {
         assert_eq!(b["tool_choice"], "auto");
         let mut react = local.clone();
         react.react = true;
-        let b = react.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100 });
+        let b = react.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         assert!(b.get("tools").is_none());
         assert!(b["messages"][0]["content"].as_str().unwrap().contains("Action Input:"));
         // A call made natively before the switch is sent as the protocol's lines, never as an empty
@@ -1587,7 +1605,7 @@ mod tests {
         let mut o = OpenAi::compatible("Kimi", "http://127.0.0.1:9", Some("sk-test".into()), "kimi");
         o.react = true;
         let msgs = [user("first"), blank, user("second")];
-        let b = o.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = o.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         assert_eq!(b["messages"].as_array().map(Vec::len), Some(2), "system, then the joined user turn");
         let wire = b["messages"].as_array().unwrap();
         assert!(wire.iter().all(|m| m["role"] != "assistant"), "{wire:?}");
@@ -1624,7 +1642,7 @@ mod tests {
     fn dropped_empty_assistant_merges_adjacent_user_text_messages() {
         let client = OpenAi::compatible("test", "http://127.0.0.1", None, "test-model");
         let msgs = vec![Msg::user_text("First instruction"), Msg { role: Speaker::Assistant, blocks: vec![] }, Msg::user_text("Second instruction")];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 2, "system + 1 merged user message expected, got: {m:?}");
         assert_eq!(m[0]["role"], "system");
@@ -1640,7 +1658,7 @@ mod tests {
             Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "Acknowledged".into() }] },
             Msg::user_text("Second instruction"),
         ];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 4, "system + user + assistant + user expected: {m:?}");
         assert_eq!(m[1]["content"], "First instruction");
@@ -1652,7 +1670,7 @@ mod tests {
     fn adjacent_user_messages_without_dropped_assistant_stay_separate() {
         let client = OpenAi::compatible("test", "http://127.0.0.1", None, "test-model");
         let msgs = vec![Msg::user_text("First instruction"), Msg::user_text("Second instruction")];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 3, "system + 2 separate user messages expected: {m:?}");
         assert_eq!(m[1]["content"], "First instruction");

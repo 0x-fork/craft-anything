@@ -89,7 +89,7 @@ mod tests {
     fn ask(backend: &str, gap: Duration, stop: &Stop) -> Vec<String> {
         let mut paced = Paced { inner: Box::new(Refuses), backend: backend.into(), gap };
         assert_eq!(paced.model(), "m");
-        let req = TurnRequest { system: "", messages: &[], tools: &[], effort: Effort::Low, max_tokens: 1 };
+        let req = TurnRequest { system: "", messages: &[], tools: &[], effort: Effort::Low, max_tokens: 1, tag: Default::default() };
         let mut said = Vec::new();
         let mut on_delta = |d| {
             if let Delta::Status(text) = d {

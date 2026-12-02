@@ -13,6 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Longest params/payload kept per entry (bytes of JSON). Longer values are replaced by a note.
 pub const MAX_FIELD_BYTES: usize = 4096;
 
+/// The kind of the entry that records one request to an AI backend ([`crate::ai_requests`]).
+pub const AI_REQUEST: &str = "ai_request";
+
 /// Seconds since the Unix epoch and the UTC civil date (`YYYY-MM-DD`) and time (`hh:mm:ss`).
 pub fn now_utc() -> (u64, String, String) {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);

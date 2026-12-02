@@ -43,6 +43,10 @@ pub trait ToolHost: Send + Sync {
     fn toolset_of(&self, id: &str) -> Option<Toolset>;
     fn call(&self, id: &str, input: Value, consent: bool, cancel: CancelToken) -> Result<ToolOutput, ToolError>;
     fn journal(&self, kind: &str, entry: Value);
+    /// The folder of the open project, whose journal gets the records of its requests.
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     /// `core_investigation_show` as compact JSON text.
     fn investigation(&self) -> String;
     fn clean_room(&self) -> bool;
@@ -133,6 +137,10 @@ impl ToolHost for EngineHost {
         self.0.journal(kind, entry);
     }
 
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        self.0.session().project.as_ref().map(|p| p.root.clone())
+    }
+
     fn investigation(&self) -> String {
         match self.0.call("core_investigation_show", json!({}), CallOptions::new(Caller::Agent)) {
             Ok(o) => {
@@ -189,6 +197,9 @@ impl ToolHost for ReadOnlyHost {
     }
     fn journal(&self, kind: &str, entry: Value) {
         self.0.journal(kind, entry);
+    }
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        self.0.project_root()
     }
     fn investigation(&self) -> String {
         self.0.investigation()
@@ -294,6 +305,9 @@ pub struct LoopConfig {
     /// Detach any build workspace `investigation.cany` attached to the engine session before
     /// reading or writing investigation state in this chat (#2341).
     pub detach_workspace_investigation: bool,
+    /// The project whose journal gets the records of the requests, when the host's own session
+    /// has no project open (a question about a build).
+    pub project: Option<std::path::PathBuf>,
 }
 
 impl Default for LoopConfig {
@@ -309,6 +323,7 @@ impl Default for LoopConfig {
             logs: None,
             notes: None,
             detach_workspace_investigation: false,
+            project: None,
         }
     }
 }
@@ -742,7 +757,8 @@ impl AgentLoop {
         let cut = context::cut_point(&self.history)?;
         self.emit(AgentEvent::Status { text: "Making room: summarising the earlier work…".into() });
         let messages = context::with_summary_request(&self.history[..cut]);
-        let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS };
+        let tag = self.tag();
+        let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS, tag };
         let (stop, events) = (self.stop.clone(), self.events.clone());
         let say = &mut |d| {
             if let Delta::Status(text) = d {
@@ -788,6 +804,11 @@ impl AgentLoop {
         accounted
     }
 
+    /// What the records of this conversation's requests say about them.
+    fn tag(&self) -> crate::requests::Tag {
+        crate::requests::Tag { project: self.cfg.project.clone().or_else(|| self.host.project_root()) }
+    }
+
     /// The system prompt and tools for the backend now in use, its tool list chosen afresh.
     fn offer(&mut self) -> (String, Vec<ToolDef>) {
         self.fit_system();
@@ -821,7 +842,8 @@ impl AgentLoop {
             let events = self.events.clone();
             let mut produced = false;
             let stop = self.stop.clone();
-            let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS };
+            let tag = self.tag();
+            let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS, tag };
             let slot = self.chain.get_mut(self.current)?;
             let r = slot.model.turn(
                 &req,

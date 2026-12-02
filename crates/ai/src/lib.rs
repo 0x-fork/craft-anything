@@ -28,6 +28,7 @@ pub mod prompt;
 pub mod providers;
 pub mod raw;
 pub mod rebuild;
+pub mod requests;
 pub mod ssh;
 pub mod window;
 
@@ -1361,6 +1362,7 @@ impl AiHub {
         let limit = stream_limit(&e.options);
         let sends_effort = effort_in_use(c, Some(&e.options)).is_some();
         let with_limit = |mut o: openai::OpenAi| {
+            o.backend = Some(c.name.clone());
             o.stream_limit = limit;
             o.sends_effort = sends_effort;
             Box::new(o) as Box<dyn ChatModel>
@@ -1370,6 +1372,7 @@ impl AiHub {
                 let mut a = anthropic::Anthropic::new(base, self.key_for(e, explicit, stored)?, &c.model);
                 a.fallbacks = e.options.fallbacks_enabled.unwrap_or(true);
                 a.stream_limit = limit;
+                a.backend = Some(c.name.clone());
                 Box::new(a)
             }
             BackendKind::Openai => with_limit(openai::OpenAi::official(base, self.key_for(e, explicit, stored)?, &c.model)),
@@ -1766,7 +1769,14 @@ fn req_parts() -> Vec<Msg> {
 }
 
 fn req_owned(msgs: &[Msg]) -> TurnRequest<'_> {
-    TurnRequest { system: "You are a connectivity check. Answer in one word.", messages: msgs, tools: &[], effort: Effort::High, max_tokens: 2048 }
+    TurnRequest {
+        system: "You are a connectivity check. Answer in one word.",
+        messages: msgs,
+        tools: &[],
+        effort: Effort::High,
+        max_tokens: 2048,
+        tag: Default::default(),
+    }
 }
 
 fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
