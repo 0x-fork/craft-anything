@@ -39,7 +39,10 @@ pub(crate) fn list(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     let live = requests::live(Instant::now());
     ui.label(theme::heading(tr("AI requests"), theme::SECTION));
     ui.add_space(theme::space::XS);
-    ui.label(RichText::new(tr("Requests from this window to API backends. Other apps and other Craft Anything processes aren't included.")).color(t.text_dim));
+    paragraph(
+        ui,
+        RichText::new(tr("Requests from this window to API backends. Other apps and other Craft Anything processes aren't included.")).color(t.text_dim),
+    );
     ui.add_space(theme::space::SM);
     let done = widgets::primary(ui, "Close");
     if ui.data_mut(|d| d.remove_temp::<bool>(Id::new(FOCUS_LIST))).is_some() {
@@ -61,13 +64,19 @@ pub(crate) fn list(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
         ui.label(tr("No request is finished yet."));
     }
     for request in &live.finished {
-        let r = ui.add(egui::Label::new(row(request)).wrap().sense(Sense::focusable_noninteractive()));
+        let r = paragraph(ui, RichText::new(row(request)));
         widgets::focus_ring(ui, &r, r.rect);
         if r.gained_focus() {
             r.scroll_to_me(None);
         }
         ui.add_space(theme::space::SM);
     }
+}
+
+/// Text that wraps, and that the keyboard can reach.
+fn paragraph(ui: &mut Ui, text: RichText) -> egui::Response {
+    let text = text.size(theme::BODY).line_height(Some(theme::leading(theme::BODY)));
+    ui.add(egui::Label::new(text).wrap().sense(Sense::focusable_noninteractive()))
 }
 
 fn words(live: &Live, now: Instant) -> Option<String> {
@@ -95,18 +104,41 @@ struct Announced {
     text: String,
 }
 
+impl Announced {
+    fn update(&mut self, refusal: Option<String>, retry: Option<String>) {
+        if let Some(refusal) = refusal
+            && self.refusal != refusal
+        {
+            self.text.clone_from(&refusal);
+            self.refusal = refusal;
+        }
+        match retry {
+            Some(retry) if self.retry != retry => {
+                self.text.clone_from(&retry);
+                self.retry = retry;
+            }
+            None if !self.retry.is_empty() => {
+                // A refusal said in this same frame stays.
+                if self.text == self.retry {
+                    self.text.clear();
+                }
+                self.retry.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Says a new refusal or coming retry once: the text holds nothing that changes each second, and an
 /// older refusal doesn't come back when its retry starts.
 fn announce(ui: &mut Ui, live: &Live) {
     let id = Id::new("request-announcement");
     let mut said: Announced = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    if let Some(r) = live.finished.iter().find(|r| r.result == RequestResult::RateLimited) {
-        let refusal = trf("{backend}: new HTTP 429 refusal of the request sent at {time}", &[("backend", &r.backend), ("time", time_of(r))]);
-        if said.refusal != refusal {
-            said.text.clone_from(&refusal);
-            said.refusal = refusal;
-        }
-    }
+    let refusal = live
+        .finished
+        .iter()
+        .find(|r| r.result == RequestResult::RateLimited)
+        .map(|r| trf("{backend}: new HTTP 429 refusal of the request sent at {time}", &[("backend", &r.backend), ("time", time_of(r))]));
     let coming = live.in_progress.iter().filter_map(|r| match r.progress {
         Progress::Retry { refused, .. } => Some((refused, &r.backend)),
         _ => None,
@@ -119,17 +151,7 @@ fn announce(ui: &mut Ui, live: &Live) {
             trf("{backend}: Craft Anything will send the request again.", &values)
         }
     });
-    match retry {
-        Some(text) if said.retry != text => {
-            said.text.clone_from(&text);
-            said.retry = text;
-        }
-        None if !said.retry.is_empty() => {
-            said.text.clear();
-            said.retry.clear();
-        }
-        _ => {}
-    }
+    said.update(refusal, retry);
     let node = ui.interact(egui::Rect::from_min_size(ui.cursor().min, Vec2::ZERO), id, Sense::hover());
     node.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said.text));
     ui.ctx().accesskit_node_builder(node.id, |n| n.set_live(egui::accesskit::Live::Polite));
@@ -196,9 +218,23 @@ fn button(ui: &mut Ui, text: &str, height: f32, scale: f32) -> egui::Response {
     let resp = ui.interact(rect, Id::new(LABEL), Sense::click());
     let shape = egui::Rect::from_center_size(rect.center(), pill);
     let hover = widgets::hover_t(ui, &resp);
-    ui.painter().rect_filled(shape, pill.y / 2.0, theme::mix(t.raised, t.hover, hover));
+    let fill = if resp.is_pointer_button_down_on() { t.pressed } else { theme::mix(t.raised, t.hover, hover) };
+    ui.painter().rect_filled(shape, pill.y / 2.0, fill);
     ui.painter().galley_with_override_text_color(shape.center() - g.size() / 2.0, g, t.text_dim);
     widgets::focus_ring(ui, &resp, shape);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Announced;
+
+    #[test]
+    fn a_refusal_that_ends_a_coming_retry_is_still_said() {
+        let mut said = Announced::default();
+        said.update(None, Some("coming".into()));
+        said.update(Some("refused".into()), None);
+        assert_eq!(said.text, "refused");
+    }
 }

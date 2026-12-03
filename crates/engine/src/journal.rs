@@ -198,6 +198,11 @@ pub fn days(project_root: &Path) -> Vec<String> {
     list_days(project_root).0
 }
 
+/// Whether `day` is written as a journal day, `YYYY-MM-DD`.
+pub fn is_day(day: &str) -> bool {
+    day.len() == 10 && day.chars().all(|c| c.is_ascii_digit() || c == '-')
+}
+
 /// [`days`], with how many reads of the journal folder or of its entries failed.
 pub fn list_days(project_root: &Path) -> (Vec<String>, u64) {
     let (mut out, mut failed) = (Vec::new(), 0u64);
@@ -209,7 +214,7 @@ pub fn list_days(project_root: &Path) -> (Vec<String>, u64) {
                     continue;
                 };
                 let day = entry.file_name().to_str().and_then(|n| n.strip_suffix(".jsonl")).map(str::to_string);
-                out.extend(day.filter(|n| n.len() == 10 && n.chars().all(|c| c.is_ascii_digit() || c == '-')));
+                out.extend(day.filter(|day| is_day(day)));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -221,7 +226,7 @@ pub fn list_days(project_root: &Path) -> (Vec<String>, u64) {
 
 /// Read entries of one day (unparseable lines are skipped).
 pub fn read_day(project_root: &Path, day: &str) -> Vec<Value> {
-    if day.len() != 10 || !day.chars().all(|c| c.is_ascii_digit() || c == '-') {
+    if !is_day(day) {
         return Vec::new();
     }
     let text = std::fs::read_to_string(journal_dir(project_root).join(format!("{day}.jsonl"))).unwrap_or_default();

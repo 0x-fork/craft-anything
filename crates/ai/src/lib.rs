@@ -839,7 +839,7 @@ impl AiHub {
         cancel.check()?;
         let model = match model.map(str::trim).filter(|m| !m.is_empty()) {
             Some(m) => m.to_string(),
-            None => chat_model_of(name, kind, address, key.clone(), &models, true, false)?,
+            None => chat_model_of(name, kind, address, key.clone(), &models, true, None)?,
         };
         let config = BackendConfig { name: name.to_string(), kind, model: model.clone(), base_url: Some(address.to_string()), ssh_host: None, enabled: true };
         self.add_backend(config, key)?;
@@ -1642,7 +1642,7 @@ impl AiHub {
         if config.kind == BackendKind::OpenaiCompatible && config.model.trim().is_empty() {
             let address = config.base_url.clone().unwrap_or_default();
             let models = Self::list_models_within(BackendKind::OpenaiCompatible, Some(&address), key.clone(), SERVER_ANSWER_WAIT, Some(&config.name))?;
-            config.model = chat_model_of(&config.name, config.kind, &address, key.clone(), &models, false, true)?;
+            config.model = chat_model_of(&config.name, config.kind, &address, key.clone(), &models, false, Some(RequestType::ConnectionTest))?;
         }
         self.test_entry(&BackendEntry { config, options: BackendOptions::default() }, key, false)
     }
@@ -1753,14 +1753,25 @@ impl AiHub {
 /// in use (#1434). With none loaded and several chat models listed, `ask` makes it an error that
 /// carries the list in `details.choose_model` for the form to offer; otherwise (or with one) the
 /// first model it lists that can chat.
-fn chat_model_of(name: &str, kind: BackendKind, address: &str, key: Option<String>, models: &[String], ask: bool, testing: bool) -> Result<String, ToolError> {
+fn chat_model_of(
+    name: &str,
+    kind: BackendKind,
+    address: &str,
+    key: Option<String>,
+    models: &[String],
+    ask: bool,
+    counted: Option<RequestType>,
+) -> Result<String, ToolError> {
     let loaded = || {
         if kind == BackendKind::Anthropic || openai::is_opencode_go(address) {
             return None;
         }
         let server = openai::OpenAi::compatible(name, address, key, "");
         let wait = Duration::from_secs(5);
-        let loaded = if testing { server.named(name).loaded_models_as(RequestType::ConnectionTest, wait) } else { server.loaded_models(wait) };
+        let loaded = match counted {
+            Some(request_type) => server.named(name).loaded_models_as(request_type, wait),
+            None => server.loaded_models(wait),
+        };
         detect::chat_model(&loaded)
     };
     if let Some(m) = loaded() {
@@ -1807,21 +1818,21 @@ fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
     let start = Instant::now();
     let t = Duration::from_secs(8);
     let name = e.config.name.as_str();
-    let ask = RequestType::ConnectionTest;
+    let test = RequestType::ConnectionTest;
     let base = e.config.base_url.as_deref().filter(|b| !b.trim().is_empty());
     let need =
         |k: Option<String>| k.ok_or_else(|| format!("no API key (set it in Settings → AI or {})", keys::env_var(e.config.kind).unwrap_or("the environment")));
     let r: Result<(), String> = match e.config.kind {
         BackendKind::Anthropic => {
-            anthropic::Anthropic::new(base, need(key)?, &e.config.model).named(name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+            anthropic::Anthropic::new(base, need(key)?, &e.config.model).named(name).list_models_as(test, t).map(|_| ()).map_err(|x| x.message)
         }
         BackendKind::Openai => {
-            openai::OpenAi::official(base, need(key)?, &e.config.model).named(name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+            openai::OpenAi::official(base, need(key)?, &e.config.model).named(name).list_models_as(test, t).map(|_| ()).map_err(|x| x.message)
         }
         BackendKind::Openrouter => {
-            openai::OpenAi::openrouter(base, need(key)?, &e.config.model).named(name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+            openai::OpenAi::openrouter(base, need(key)?, &e.config.model).named(name).list_models_as(test, t).map(|_| ()).map_err(|x| x.message)
         }
-        BackendKind::Gemini => openai::OpenAi::gemini(base, need(key)?, &e.config.model).named(name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message),
+        BackendKind::Gemini => openai::OpenAi::gemini(base, need(key)?, &e.config.model).named(name).list_models_as(test, t).map(|_| ()).map_err(|x| x.message),
         BackendKind::OpenaiCompatible | BackendKind::AgentCli if e.config.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) => {
             let host = e.config.ssh_host.clone().unwrap_or_default();
             craft_anything_platform::Process::new("ssh")
@@ -1840,14 +1851,14 @@ fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
                 let key = need(key)?;
                 compatible_client(&e.config.name, &opencode_go_models_base(b), Some(key), "", "")
                     .named(name)
-                    .list_models_as(ask, t)
+                    .list_models_as(test, t)
                     .map(|_| ())
                     .map_err(|x| x.message)
             } else if !b.starts_with("https://") && !detect::port_open(b, Duration::from_millis(500)) {
                 Err(format!("nothing is listening at {b}"))
             } else {
                 // An open port isn't a model server: another program may hold it (#37).
-                compatible_client(&e.config.name, b, key, &e.config.model, "").named(name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+                compatible_client(&e.config.name, b, key, &e.config.model, "").named(name).list_models_as(test, t).map(|_| ()).map_err(|x| x.message)
             }
         }
         BackendKind::AgentCli => match cli_agents::program_of(&e.config, &e.options) {

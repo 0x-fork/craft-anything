@@ -307,7 +307,7 @@ pub(crate) fn read_reply<R: Reply>(
         stop.check()?;
         call.first_data();
         reply.apply(&ev, &mut |delta| {
-            if matches!(&delta, Delta::Text(text) if !text.is_empty()) {
+            if matches!(&delta, Delta::Text(text) if !text.trim().is_empty()) {
                 call.first_text();
             }
             on_delta(delta);

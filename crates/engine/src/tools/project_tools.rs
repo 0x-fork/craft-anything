@@ -235,6 +235,9 @@ fn project_ai_requests_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let root = ctx.session.project.as_ref().map(|pr| pr.root.clone()).ok_or_else(|| {
         ToolError::unavailable("Request records are kept per project, and no project is open.").with_remediation("Open or create a project (.cany) first.")
     })?;
+    if p.day.as_deref().is_some_and(|day| !journal::is_day(day)) {
+        return Err(ToolError::invalid("`day` is a journal day, written as YYYY-MM-DD."));
+    }
     let (days, unlisted) = journal::list_days(&root);
     let wanted: Vec<String> = days.iter().filter(|d| p.day.as_ref().is_none_or(|day| day == *d)).cloned().collect();
     let mut found = ai_requests::read(&root, &wanted, || ctx.cancel.check())?;
@@ -267,10 +270,10 @@ fn project_ai_requests_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     if total == 0
         && let Some(o) = out.as_object_mut()
     {
-        let message = if found.unreadable > 0 {
-            "Some request records can't be read, and no other AI request is recorded here."
-        } else {
-            "No AI requests are recorded here."
+        let message = match &p.day {
+            _ if found.unreadable > 0 => "Some request records can't be read, and no other AI request is recorded here.".to_string(),
+            Some(day) => format!("No AI requests are recorded for {day}."),
+            None => "No AI requests are recorded here.".to_string(),
         };
         o.insert("message".into(), json!(message));
     }

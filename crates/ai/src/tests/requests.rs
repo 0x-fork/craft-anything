@@ -5,6 +5,7 @@ use crate::requests::{Live, Progress, live};
 use craft_anything_engine::ai_requests::{AiRequest, RequestType};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::{CallOptions, Caller};
+use craft_anything_testkit::http::read_request;
 use std::net::TcpStream;
 
 const PROMPT: &str = "zebra-prompt-9137";
@@ -143,7 +144,11 @@ fn the_tool_says_when_there_are_no_records_or_some_cannot_be_read() {
     std::fs::write(&file, text).unwrap();
     let shown = show(&h, json!({"day": day}));
     assert_eq!((&shown["by_type"]["model_reply"], &shown["partial"], &shown["unreadable_entries"]), (&json!(1), &json!(true), &json!(1)), "{shown}");
-    assert_eq!(show(&h, json!({"day": "2001-01-01"}))["request_count"], 0);
+    let other = show(&h, json!({"day": "2001-01-01"}));
+    assert_eq!(other["request_count"], 0);
+    assert!(other["message"].as_str().unwrap().contains("for 2001-01-01"), "{other}");
+    let bad = h.engine.call("project_ai_requests_show", json!({"day": "2001-1-1"}), CallOptions::new(Caller::Cli));
+    assert!(bad.is_err(), "a day that isn't written as a day is refused, not read as an empty one");
 }
 
 #[test]
@@ -243,23 +248,18 @@ fn looking_up_a_server_that_isnt_set_up_yet_is_not_counted() {
     assert_eq!(live_of("Requests-added"), []);
 }
 
-/// The request line and body. The header is read whole, with a size cap and a deadline (docs/pitfalls.md).
-fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let (mut head, mut byte) = (Vec::new(), [0u8]);
-    while !head.ends_with(b"\r\n\r\n") {
-        let left = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
-        stream.set_read_timeout(Some(left)).ok()?;
-        if head.len() >= 16 * 1024 || stream.read(&mut byte).ok()? == 0 {
-            return None;
+/// The model requests that arrive. A context size lookup is answered with 404.
+fn model_requests(listener: TcpListener) -> impl Iterator<Item = TcpStream> {
+    std::iter::from_fn(move || {
+        loop {
+            let (mut stream, _) = listener.accept().ok()?;
+            let Some((first, _)) = read_request(&mut stream) else { continue };
+            if !first.starts_with("GET ") {
+                return Some(stream);
+            }
+            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
         }
-        head.push(byte[0]);
-    }
-    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
-    let length: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|n| n.trim().parse().ok()).unwrap_or(0);
-    let mut body = vec![0; length.min(1 << 20)];
-    stream.read_exact(&mut body).ok()?;
-    Some((head.lines().next().unwrap_or_default().to_string(), body))
+    })
 }
 
 /// A server whose reply waits to be told to start, and then to be told to go on.
@@ -269,12 +269,7 @@ fn stalls() -> (String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<(
     let (go, wait) = std::sync::mpsc::channel();
     let (arrived, asked) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let Some((first, _)) = read_request(&mut stream) else { continue };
-            if first.starts_with("get ") {
-                write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
-                continue;
-            }
+        for mut stream in model_requests(listener) {
             let _ = arrived.send(());
             let _ = wait.recv_timeout(Duration::from_secs(20));
             let chunk = chat_sse(&[json!({"choices":[{"delta":{"content":REPLY}}]})]).replace("data: [DONE]\n\n", "");
@@ -305,6 +300,7 @@ fn first_data_comes_before_first_text_and_a_reply_with_only_tool_calls_has_none(
     let _alone = one_at_a_time();
     let calls = chat_sse(&[
         json!({"choices":[{"delta":{"reasoning_content":"thinking"}}]}),
+        json!({"choices":[{"delta":{"content":"\n\n"}}]}),
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"core_session_show","arguments":"{}"}}]}}]}),
         json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
     ]);
@@ -371,12 +367,7 @@ fn silent() -> (String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<(
     let (close, wait) = std::sync::mpsc::channel();
     let (arrived, asked) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let Some((first, _)) = read_request(&mut stream) else { continue };
-            if first.starts_with("get ") {
-                write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
-                continue;
-            }
+        for _unanswered in model_requests(listener) {
             let _ = arrived.send(());
             let _ = wait.recv_timeout(Duration::from_secs(20));
         }

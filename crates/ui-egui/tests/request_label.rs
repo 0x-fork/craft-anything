@@ -3,11 +3,12 @@
 
 use craft_anything_ai::{BackendConfig, BackendEntry, BackendKind, BackendOptions, Conversation};
 use craft_anything_engine::Mode;
+use craft_anything_testkit::http::read_request;
 use craft_anything_ui_egui::{CraftApp, demo};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
-use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::io::Write as _;
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -26,25 +27,6 @@ struct Server {
     reply: Sender<()>,
 }
 
-/// The request line and body. The header is read whole, with a size cap and a deadline (docs/pitfalls.md).
-fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let (mut head, mut byte) = (Vec::new(), [0u8]);
-    while !head.ends_with(b"\r\n\r\n") {
-        let left = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
-        stream.set_read_timeout(Some(left)).ok()?;
-        if head.len() >= 16 * 1024 || stream.read(&mut byte).ok()? == 0 {
-            return None;
-        }
-        head.push(byte[0]);
-    }
-    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
-    let length: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|n| n.trim().parse().ok()).unwrap_or(0);
-    let mut body = vec![0; length.min(1 << 20)];
-    stream.read_exact(&mut body).ok()?;
-    Some((head.lines().next().unwrap_or_default().to_string(), body))
-}
-
 fn server() -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -55,7 +37,7 @@ fn server() -> Server {
         for mut stream in listener.incoming().flatten() {
             let Some((first, body)) = read_request(&mut stream) else { continue };
             counts.fetch_add(1, Ordering::SeqCst);
-            if first.starts_with("get ") {
+            if first.starts_with("GET ") {
                 write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
                 continue;
             }
