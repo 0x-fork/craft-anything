@@ -78,7 +78,8 @@ fn words(live: &Live, now: Instant) -> Option<String> {
     let values = [("n", seconds.as_str())];
     let mut state = match delay.progress {
         Progress::Held => trf("held {n} s", &values),
-        Progress::Retry(_) => trf("429, retry in {n} s", &values),
+        Progress::Retry { refused: true, .. } => trf("429, retry in {n} s", &values),
+        Progress::Retry { refused: false, .. } => trf("retry in {n} s", &values),
         Progress::NoReply | Progress::Receiving => trf("no reply {n} s", &values),
     };
     if delay.backend != backend {
@@ -90,7 +91,7 @@ fn words(live: &Live, now: Instant) -> Option<String> {
 #[derive(Clone, Default)]
 struct Announced {
     refusal: String,
-    retrying: bool,
+    retry: String,
     text: String,
 }
 
@@ -106,13 +107,29 @@ fn announce(ui: &mut Ui, live: &Live) {
             said.refusal = refusal;
         }
     }
-    let retry = live.in_progress.iter().find(|r| matches!(r.progress, Progress::Retry(_)));
+    let coming = live.in_progress.iter().filter_map(|r| match r.progress {
+        Progress::Retry { refused, .. } => Some((refused, &r.backend)),
+        _ => None,
+    });
+    let retry = coming.min_by_key(|(refused, _)| !refused).map(|(refused, backend)| {
+        let values = [("backend", backend.as_str())];
+        if refused {
+            trf("{backend}: HTTP 429. Craft Anything will send the request again.", &values)
+        } else {
+            trf("{backend}: Craft Anything will send the request again.", &values)
+        }
+    });
     match retry {
-        Some(r) if !said.retrying => said.text = trf("{backend}: HTTP 429. Craft Anything will send the request again.", &[("backend", &r.backend)]),
-        None if said.retrying => said.text.clear(),
+        Some(text) if said.retry != text => {
+            said.text.clone_from(&text);
+            said.retry = text;
+        }
+        None if !said.retry.is_empty() => {
+            said.text.clear();
+            said.retry.clear();
+        }
         _ => {}
     }
-    said.retrying = retry.is_some();
     let node = ui.interact(egui::Rect::from_min_size(ui.cursor().min, Vec2::ZERO), id, Sense::hover());
     node.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said.text));
     ui.ctx().accesskit_node_builder(node.id, |n| n.set_live(egui::accesskit::Live::Polite));
@@ -150,12 +167,15 @@ fn row(r: &AiRequest) -> String {
         "Held {held} · first data {data} · first text {text} · total {total}",
         &[("held", &seconds(r.held_ms)), ("data", &known(r.first_data_ms)), ("text", &text), ("total", &seconds(r.total_ms))],
     );
-    let result = match (r.result, r.status) {
-        (RequestResult::Success, _) => tr("Success"),
-        (RequestResult::Stopped, _) => tr("Stopped"),
-        (RequestResult::RateLimited, _) => tr("HTTP 429: the service refused the request. The cause can be your request rate or high demand."),
-        (RequestResult::Failed, Some(status)) => trf("Error (HTTP {status})", &[("status", &status.to_string())]),
-        (RequestResult::Failed, None) => tr("Error"),
+    let result = match r.result {
+        RequestResult::Success => tr("Success"),
+        RequestResult::Stopped => tr("Stopped"),
+        RequestResult::RateLimited => tr("HTTP 429: the service refused the request. The cause can be your request rate or high demand."),
+        RequestResult::Failed => tr("Error"),
+    };
+    let result = match r.status.filter(|_| r.result != RequestResult::RateLimited) {
+        Some(status) => trf("{result} (HTTP {status})", &[("result", &result), ("status", &status.to_string())]),
+        None => result,
     };
     let tokens = |n: Option<u64>| n.map_or_else(|| tr("unknown"), |n| n.to_string());
     let used = trf("Tokens: {input} in, {output} out", &[("input", &tokens(r.input_tokens)), ("output", &tokens(r.output_tokens))]);
@@ -170,7 +190,7 @@ fn button(ui: &mut Ui, text: &str, height: f32, scale: f32) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let size = theme::CAPTION * scale;
     let g = widgets::label_galley(ui, text, size, t.text_dim);
-    let pill = Vec2::new(g.size().x + size * 18.0 / 11.0, g.size().y + size * 6.0 / 11.0);
+    let pill = widgets::pill_size(g.size(), size);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(pill.x, height * scale), Sense::hover());
     // A fixed id: the list gives focus back to it, whatever else the bar shows.
     let resp = ui.interact(rect, Id::new(LABEL), Sense::click());

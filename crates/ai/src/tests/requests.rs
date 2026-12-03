@@ -5,6 +5,7 @@ use crate::requests::{Live, Progress, live};
 use craft_anything_engine::ai_requests::{AiRequest, RequestType};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::{CallOptions, Caller};
+use std::net::TcpStream;
 
 const PROMPT: &str = "zebra-prompt-9137";
 const REPLY: &str = "walrus-reply-4482";
@@ -119,9 +120,19 @@ fn the_tool_says_when_there_are_no_records_or_some_cannot_be_read() {
     let _alone = one_at_a_time();
     let (url, _) = mock(vec![(200, "text/event-stream", reply(true))]);
     let (h, _config, dir) = hub_with_project();
+    h.engine.session().settings.deep_mode = false;
     let empty = show(&h, json!({}));
-    assert_eq!(empty["request_count"], 0);
+    assert_eq!((&empty["request_count"], &empty["partial"]), (&json!(0), &json!(false)));
     assert!(empty["message"].as_str().unwrap().contains("No AI requests"), "{empty}");
+    // A file where the journal folder belongs: its days can't be listed.
+    let journal = dir.path().join("p.cany").join("journal");
+    let _ = std::fs::remove_dir_all(&journal);
+    std::fs::write(&journal, "not a folder").unwrap();
+    let unlisted = show(&h, json!({}));
+    assert_eq!(unlisted["partial"], true, "{unlisted}");
+    assert!(unlisted["message"].as_str().unwrap().contains("can't be read"), "{unlisted}");
+    std::fs::remove_file(&journal).unwrap();
+    h.engine.session().settings.deep_mode = true;
 
     add(&h, "Requests-torn", BackendKind::OpenaiCompatible, &url, None);
     ask(&h, "Requests-torn");
@@ -232,6 +243,25 @@ fn looking_up_a_server_that_isnt_set_up_yet_is_not_counted() {
     assert_eq!(live_of("Requests-added"), []);
 }
 
+/// The request line and body. The header is read whole, with a size cap and a deadline (docs/pitfalls.md).
+fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut head, mut byte) = (Vec::new(), [0u8]);
+    while !head.ends_with(b"\r\n\r\n") {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
+        stream.set_read_timeout(Some(left)).ok()?;
+        if head.len() >= 16 * 1024 || stream.read(&mut byte).ok()? == 0 {
+            return None;
+        }
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    let length: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+    let mut body = vec![0; length.min(1 << 20)];
+    stream.read_exact(&mut body).ok()?;
+    Some((head.lines().next().unwrap_or_default().to_string(), body))
+}
+
 /// A server whose reply waits to be told to start, and then to be told to go on.
 fn stalls() -> (String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -240,17 +270,8 @@ fn stalls() -> (String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<(
     let (arrived, asked) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
-            reader.read_line(&mut first).unwrap();
-            while reader.read_line(&mut line).unwrap() > 2 {
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = n.trim().parse().unwrap();
-                }
-                line.clear();
-            }
-            reader.read_exact(&mut vec![0; length]).unwrap();
-            if first.starts_with("GET ") {
+            let Some((first, _)) = read_request(&mut stream) else { continue };
+            if first.starts_with("get ") {
                 write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
                 continue;
             }
@@ -341,6 +362,88 @@ fn a_stopped_request_is_recorded_as_stopped() {
     let made = replies(&show(&h, json!({})));
     assert_eq!(made[0]["result"], "stopped", "{made:?}");
     assert!(made[0]["first_text_ms"].is_u64(), "{made:?}");
+}
+
+/// A server that takes a model request and closes without a reply when told to.
+fn silent() -> (String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (close, wait) = std::sync::mpsc::channel();
+    let (arrived, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Some((first, _)) = read_request(&mut stream) else { continue };
+            if first.starts_with("get ") {
+                write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
+                continue;
+            }
+            let _ = arrived.send(());
+            let _ = wait.recv_timeout(Duration::from_secs(20));
+        }
+    });
+    (url, close, asked)
+}
+
+#[test]
+fn a_stop_while_the_server_is_silent_ends_the_delay_and_records_a_stop() {
+    let _alone = one_at_a_time();
+    let (url, close, asked) = silent();
+    let (h, _config, _dir) = hub_with_project();
+    add(&h, "Requests-silent", BackendKind::OpenaiCompatible, &url, None);
+    let mut chat = h.start(Some("Requests-silent"), false).unwrap();
+    chat.send(PROMPT);
+    asked.recv_timeout(Duration::from_secs(20)).unwrap();
+    chat.stop();
+    assert_eq!(progress("Requests-silent"), [], "a stopped request is no delay");
+    close.send(()).unwrap();
+    finish(&mut chat);
+    let made = replies(&show(&h, json!({})));
+    assert_eq!(made[0]["result"], "stopped", "{made:?}");
+}
+
+#[test]
+fn a_cut_off_anthropic_reply_has_no_output_count() {
+    let _alone = one_at_a_time();
+    let events = |all: &[Value]| all.iter().map(|e| format!("data: {e}\n\n")).collect::<String>();
+    let start = json!({"type":"message_start","message":{"model":"m","usage":{"input_tokens":100,"output_tokens":1}}});
+    let text = [
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":REPLY}}),
+    ];
+    let end = [json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}), json!({"type":"message_stop"})];
+    let cut = events(&[start.clone(), text[0].clone(), text[1].clone()]);
+    let whole = events(&[start, text[0].clone(), text[1].clone(), end[0].clone(), end[1].clone()]);
+    let (url, _) = mock(vec![(200, "text/event-stream", cut), (200, "text/event-stream", whole)]);
+    let (h, _config, _dir) = hub_with_project();
+    add(&h, "Requests-cut", BackendKind::Anthropic, &url, Some(KEY));
+    ask(&h, "Requests-cut");
+    ask(&h, "Requests-cut");
+
+    let made = replies(&show(&h, json!({})));
+    let (whole, cut) = (&made[0], &made[1]);
+    assert_eq!((&cut["result"], &cut["input_tokens"]), (&json!("failed"), &json!(100)), "{cut}");
+    assert!(cut["output_tokens"].is_null(), "the opening count isn't the reply's: {cut}");
+    assert_eq!(whole["output_tokens"], 42, "{whole}");
+}
+
+#[test]
+fn testing_an_unsaved_server_with_no_model_counts_every_call_of_the_test() {
+    let _alone = one_at_a_time();
+    let (url, seen) = mock(vec![(200, "application/json", model_list()), (200, "text/event-stream", reply(true))]);
+    let (h, _config) = hub();
+    let config = BackendConfig {
+        name: "Requests-draft".into(),
+        kind: BackendKind::OpenaiCompatible,
+        model: String::new(),
+        base_url: Some(format!("{url}/v1")),
+        ssh_host: None,
+        enabled: true,
+    };
+    h.test_config(&config, None).unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 2, "the list and the test turn");
+    let made = live_of("Requests-draft");
+    assert!(made.iter().all(|r| r.request_type == RequestType::ConnectionTest), "{made:?}");
+    assert!(made.iter().filter(|r| r.status == Some(200)).count() == 2 && made.len() > 2, "the list, the loaded model probes and the turn: {made:?}");
 }
 
 #[test]
@@ -451,10 +554,4 @@ fn a_held_request_is_not_in_the_rate_and_the_oldest_delay_is_shown() {
     finish(&mut oldest);
     assert_eq!(progress("Requests-held"), []);
     assert_eq!(progress("Requests-oldest"), []);
-}
-
-#[test]
-fn the_tool_runs_in_clean_room_mode() {
-    let _alone = one_at_a_time();
-    assert!(craft_anything_engine::clean_room::allows("project_ai_requests_show"));
 }

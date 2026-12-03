@@ -314,16 +314,6 @@ fn compatible_client(name: &str, base: &str, key: Option<String>, model: &str, s
     o
 }
 
-fn named(mut o: openai::OpenAi, name: &str) -> openai::OpenAi {
-    o.backend = Some(name.to_string());
-    o
-}
-
-fn named_anthropic(mut a: anthropic::Anthropic, name: &str) -> anthropic::Anthropic {
-    a.backend = Some(name.to_string());
-    a
-}
-
 /// Where OpenCode Go lists its models: the chat base ends in `/openai/v1`, while the list answers at
 /// the same service root with `/v1` (https://opencode.ai/inference/go/v1/models).
 /// Run a blocking request on a helper thread and wait for its answer, giving up as soon as `cancel`
@@ -849,7 +839,7 @@ impl AiHub {
         cancel.check()?;
         let model = match model.map(str::trim).filter(|m| !m.is_empty()) {
             Some(m) => m.to_string(),
-            None => chat_model_of(name, kind, address, key.clone(), &models, true)?,
+            None => chat_model_of(name, kind, address, key.clone(), &models, true, false)?,
         };
         let config = BackendConfig { name: name.to_string(), kind, model: model.clone(), base_url: Some(address.to_string()), ssh_host: None, enabled: true };
         self.add_backend(config, key)?;
@@ -1380,17 +1370,16 @@ impl AiHub {
         let limit = stream_limit(&e.options);
         let sends_effort = effort_in_use(c, Some(&e.options)).is_some();
         let with_limit = |mut o: openai::OpenAi| {
-            o.backend = Some(c.name.clone());
+            o = o.named(&c.name);
             o.stream_limit = limit;
             o.sends_effort = sends_effort;
             Box::new(o) as Box<dyn ChatModel>
         };
         let model: Box<dyn ChatModel> = match c.kind {
             BackendKind::Anthropic => {
-                let mut a = anthropic::Anthropic::new(base, self.key_for(e, explicit, stored)?, &c.model);
+                let mut a = anthropic::Anthropic::new(base, self.key_for(e, explicit, stored)?, &c.model).named(&c.name);
                 a.fallbacks = e.options.fallbacks_enabled.unwrap_or(true);
                 a.stream_limit = limit;
-                a.backend = Some(c.name.clone());
                 Box::new(a)
             }
             BackendKind::Openai => with_limit(openai::OpenAi::official(base, self.key_for(e, explicit, stored)?, &c.model)),
@@ -1551,10 +1540,10 @@ impl AiHub {
         let t = Duration::from_secs(10);
         let name = e.config.name.as_str();
         match e.config.kind {
-            BackendKind::Anthropic => named_anthropic(anthropic::Anthropic::new(base, self.key_for(&e, None, true)?, &e.config.model), name).list_models(t),
-            BackendKind::Openai => named(openai::OpenAi::official(base, self.key_for(&e, None, true)?, &e.config.model), name).list_models(t),
-            BackendKind::Openrouter => named(openai::OpenAi::openrouter(base, self.key_for(&e, None, true)?, &e.config.model), name).list_models(t),
-            BackendKind::Gemini => named(openai::OpenAi::gemini(base, self.key_for(&e, None, true)?, &e.config.model), name).list_models(t),
+            BackendKind::Anthropic => anthropic::Anthropic::new(base, self.key_for(&e, None, true)?, &e.config.model).named(name).list_models(t),
+            BackendKind::Openai => openai::OpenAi::official(base, self.key_for(&e, None, true)?, &e.config.model).named(name).list_models(t),
+            BackendKind::Openrouter => openai::OpenAi::openrouter(base, self.key_for(&e, None, true)?, &e.config.model).named(name).list_models(t),
+            BackendKind::Gemini => openai::OpenAi::gemini(base, self.key_for(&e, None, true)?, &e.config.model).named(name).list_models(t),
             BackendKind::OpenaiCompatible => {
                 if e.config.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) {
                     return Err(ToolError::unavailable("Listing models on a remote server isn't supported yet.").with_remediation("Type the model name."));
@@ -1563,9 +1552,9 @@ impl AiHub {
                 let key = self.keys.get(&e.config.name).or_else(|| go_env_key(b).or_else(|| providers::env_key(b)));
                 if openai::is_opencode_go(b) {
                     // The chat base ends in /openai/v1; the model list answers at /v1 instead.
-                    return named(compatible_client(&e.config.name, &opencode_go_models_base(b), key, "", ""), name).list_models(t);
+                    return compatible_client(&e.config.name, &opencode_go_models_base(b), key, "", "").named(name).list_models(t);
                 }
-                named(compatible_client(&e.config.name, b, key, "", ""), name).list_models(t)
+                compatible_client(&e.config.name, b, key, "", "").named(name).list_models(t)
             }
             BackendKind::AgentCli => self.model_choices(name),
         }
@@ -1576,7 +1565,7 @@ impl AiHub {
     /// gets 10 s; a server gets [`SERVER_CONNECT_WAIT`] to be reached and [`SERVER_ANSWER_WAIT`]
     /// to answer); run it off the UI thread.
     pub fn list_models_at(&self, kind: BackendKind, base_url: Option<&str>, key: Option<String>) -> Result<Vec<String>, ToolError> {
-        Self::list_models_within(kind, base_url, key, SERVER_ANSWER_WAIT)
+        Self::list_models_within(kind, base_url, key, SERVER_ANSWER_WAIT, None)
     }
 
     /// [`AiHub::list_models_at`] with what each entry says: OpenRouter's list marks free models,
@@ -1591,7 +1580,14 @@ impl AiHub {
     }
 
     /// [`AiHub::list_models_at`], giving a server `wait` to list its models once reached.
-    fn list_models_within(kind: BackendKind, base_url: Option<&str>, key: Option<String>, wait: Duration) -> Result<Vec<String>, ToolError> {
+    /// `test_of`: the name of the AI whose connection test asks for the list, so that it is counted.
+    fn list_models_within(
+        kind: BackendKind,
+        base_url: Option<&str>,
+        key: Option<String>,
+        wait: Duration,
+        test_of: Option<&str>,
+    ) -> Result<Vec<String>, ToolError> {
         let base = base_url.map(|b| b.trim().trim_end_matches('/')).filter(|b| !b.is_empty());
         let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
         let t = Duration::from_secs(10);
@@ -1609,7 +1605,12 @@ impl AiHub {
                 let key = key.or_else(|| go_env_key(b).or_else(|| providers::env_key(b)));
                 // OpenCode Go lists its models at /v1, not under the chat path a person would paste.
                 let probe = if openai::is_opencode_go(b) { opencode_go_models_base(b) } else { b.to_string() };
-                compatible_client(b, &probe, key, "", "").list_models_within(SERVER_CONNECT_WAIT, wait).map_err(|e| {
+                let client = compatible_client(b, &probe, key, "", "");
+                let listed = match test_of {
+                    Some(name) => client.named(name).catalog_as(RequestType::ConnectionTest, SERVER_CONNECT_WAIT, wait).map(|catalog| catalog.ids),
+                    None => client.list_models_within(SERVER_CONNECT_WAIT, wait),
+                };
+                listed.map_err(|e| {
                     // A server that took the request has the right address: it may still be
                     // starting, or loading a model before it answers (#1429).
                     if http::was_reached(&e) {
@@ -1640,8 +1641,8 @@ impl AiHub {
         // An own server with no model named answers with the model adding it would pick.
         if config.kind == BackendKind::OpenaiCompatible && config.model.trim().is_empty() {
             let address = config.base_url.clone().unwrap_or_default();
-            let models = self.list_models_at(BackendKind::OpenaiCompatible, Some(&address), key.clone())?;
-            config.model = chat_model_of(&config.name, config.kind, &address, key.clone(), &models, false)?;
+            let models = Self::list_models_within(BackendKind::OpenaiCompatible, Some(&address), key.clone(), SERVER_ANSWER_WAIT, Some(&config.name))?;
+            config.model = chat_model_of(&config.name, config.kind, &address, key.clone(), &models, false, true)?;
         }
         self.test_entry(&BackendEntry { config, options: BackendOptions::default() }, key, false)
     }
@@ -1752,12 +1753,15 @@ impl AiHub {
 /// in use (#1434). With none loaded and several chat models listed, `ask` makes it an error that
 /// carries the list in `details.choose_model` for the form to offer; otherwise (or with one) the
 /// first model it lists that can chat.
-fn chat_model_of(name: &str, kind: BackendKind, address: &str, key: Option<String>, models: &[String], ask: bool) -> Result<String, ToolError> {
+fn chat_model_of(name: &str, kind: BackendKind, address: &str, key: Option<String>, models: &[String], ask: bool, testing: bool) -> Result<String, ToolError> {
     let loaded = || {
         if kind == BackendKind::Anthropic || openai::is_opencode_go(address) {
             return None;
         }
-        detect::chat_model(&openai::OpenAi::compatible(name, address, key, "").loaded_models(Duration::from_secs(5)))
+        let server = openai::OpenAi::compatible(name, address, key, "");
+        let wait = Duration::from_secs(5);
+        let loaded = if testing { server.named(name).loaded_models_as(RequestType::ConnectionTest, wait) } else { server.loaded_models(wait) };
+        detect::chat_model(&loaded)
     };
     if let Some(m) = loaded() {
         return Ok(m);
@@ -1809,15 +1813,15 @@ fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
         |k: Option<String>| k.ok_or_else(|| format!("no API key (set it in Settings → AI or {})", keys::env_var(e.config.kind).unwrap_or("the environment")));
     let r: Result<(), String> = match e.config.kind {
         BackendKind::Anthropic => {
-            named_anthropic(anthropic::Anthropic::new(base, need(key)?, &e.config.model), name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+            anthropic::Anthropic::new(base, need(key)?, &e.config.model).named(name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
         }
         BackendKind::Openai => {
-            named(openai::OpenAi::official(base, need(key)?, &e.config.model), name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+            openai::OpenAi::official(base, need(key)?, &e.config.model).named(name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
         }
         BackendKind::Openrouter => {
-            named(openai::OpenAi::openrouter(base, need(key)?, &e.config.model), name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+            openai::OpenAi::openrouter(base, need(key)?, &e.config.model).named(name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
         }
-        BackendKind::Gemini => named(openai::OpenAi::gemini(base, need(key)?, &e.config.model), name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message),
+        BackendKind::Gemini => openai::OpenAi::gemini(base, need(key)?, &e.config.model).named(name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message),
         BackendKind::OpenaiCompatible | BackendKind::AgentCli if e.config.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) => {
             let host = e.config.ssh_host.clone().unwrap_or_default();
             craft_anything_platform::Process::new("ssh")
@@ -1834,7 +1838,8 @@ fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
                 // The list answers at /v1, not under the chat path's /openai/v1. A key is still
                 // required here, so "reachable" never means "callable without one".
                 let key = need(key)?;
-                named(compatible_client(&e.config.name, &opencode_go_models_base(b), Some(key), "", ""), name)
+                compatible_client(&e.config.name, &opencode_go_models_base(b), Some(key), "", "")
+                    .named(name)
                     .list_models_as(ask, t)
                     .map(|_| ())
                     .map_err(|x| x.message)
@@ -1842,7 +1847,7 @@ fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
                 Err(format!("nothing is listening at {b}"))
             } else {
                 // An open port isn't a model server: another program may hold it (#37).
-                named(compatible_client(&e.config.name, b, key, &e.config.model, ""), name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
+                compatible_client(&e.config.name, b, key, &e.config.model, "").named(name).list_models_as(ask, t).map(|_| ()).map_err(|x| x.message)
             }
         }
         BackendKind::AgentCli => match cli_agents::program_of(&e.config, &e.options) {

@@ -3,7 +3,7 @@
 
 use crate::http::{self, SseEvent};
 use crate::model::{Block, ChatModel, Delta, Effort, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
-use crate::requests::{Count, Reported, Tag};
+use crate::requests::{Count, Reported, Said, Tag};
 use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde_json::{Value, json};
@@ -122,6 +122,12 @@ impl Anthropic {
         body
     }
 
+    /// Count its requests for the backend `name`.
+    pub fn named(mut self, name: &str) -> Self {
+        self.backend = Some(name.to_string());
+        self
+    }
+
     /// Model ids available to this key.
     pub fn list_models(&self, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
         self.list_models_as(RequestType::ModelList, timeout)
@@ -129,7 +135,7 @@ impl Anthropic {
 
     pub(crate) fn list_models_as(&self, request_type: RequestType, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
         let tag = Tag::of(request_type);
-        let count = self.backend.as_deref().map(|backend| Count { backend, model: "", tag: &tag });
+        let count = Count::of(&self.backend, "", &tag);
         let agent = http::quick_agent(timeout);
         let deadline = std::time::Instant::now() + timeout;
         let v = http::get_json(&agent, "Anthropic", &self.url("models"), &self.headers(), deadline, count)?;
@@ -210,17 +216,13 @@ enum Partial {
 pub struct StreamState {
     blocks: Vec<Partial>,
     pub usage: Usage,
-    said: (bool, bool),
+    said: Said,
     pub stop: Option<StopReason>,
     pub model: String,
     pub done: bool,
 }
 
 impl StreamState {
-    fn reported(&self) -> Reported {
-        Reported::from_usage(self.usage, self.said)
-    }
-
     fn slot(&mut self, index: usize) -> Option<&mut Partial> {
         if index >= MAX_BLOCKS {
             return None;
@@ -303,6 +305,8 @@ impl StreamState {
                 }
                 if let Some(u) = v.get("usage") {
                     self.read_usage(u);
+                    // The count in `message_start` is only the opening one.
+                    self.said.output |= u.get("output_tokens").and_then(Value::as_u64).is_some();
                 }
             }
             "message_stop" => self.done = true,
@@ -326,8 +330,7 @@ impl StreamState {
 
     fn read_usage(&mut self, u: &Value) {
         let g = |k: &str| u.get(k).and_then(Value::as_u64);
-        self.said.0 |= g("input_tokens").is_some();
-        self.said.1 |= g("output_tokens").is_some();
+        self.said.input |= g("input_tokens").is_some();
         if let Some(n) = g("input_tokens") {
             self.usage.input_tokens = n;
         }
@@ -369,28 +372,30 @@ impl StreamState {
     }
 }
 
+impl http::Reply for StreamState {
+    fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError> {
+        self.apply(ev, on_delta)
+    }
+
+    fn done(&self) -> bool {
+        self.done
+    }
+
+    fn reported(&self) -> Reported {
+        Reported::from_usage(self.usage, self.said)
+    }
+
+    fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError> {
+        self.finish(fallback_model)
+    }
+}
+
 impl ChatModel for Anthropic {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
         let agent = http::stream_agent(self.stream_limit);
-        let count = self.backend.as_deref().map(|backend| Count { backend, model: &self.model, tag: &req.tag });
-        let (reader, mut call) = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req), count)?;
-        let mut state = StreamState::default();
-        let streamed = http::parse_sse(reader, |ev| {
-            stop.check()?;
-            call.first_data();
-            state.apply(&ev, &mut |delta| {
-                if matches!(&delta, Delta::Text(text) if !text.is_empty()) {
-                    call.first_text();
-                }
-                on_delta(delta);
-            })?;
-            Ok(!state.done)
-        })
-        .and_then(|()| stop.check());
-        call.tokens(state.reported());
-        let finished = streamed.and_then(|()| state.finish(&self.model));
-        call.finish(&finished);
-        finished
+        let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
+        let (body, call) = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req), count)?;
+        http::read_reply(body, call, StreamState::default(), &self.model, on_delta, stop)
     }
 
     fn model(&self) -> String {

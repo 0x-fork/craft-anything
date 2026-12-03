@@ -235,9 +235,10 @@ fn project_ai_requests_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let root = ctx.session.project.as_ref().map(|pr| pr.root.clone()).ok_or_else(|| {
         ToolError::unavailable("Request records are kept per project, and no project is open.").with_remediation("Open or create a project (.cany) first.")
     })?;
-    let days = journal::days(&root);
+    let (days, unlisted) = journal::list_days(&root);
     let wanted: Vec<String> = days.iter().filter(|d| p.day.as_ref().is_none_or(|day| day == *d)).cloned().collect();
-    let found = ai_requests::read(&root, &wanted, || ctx.cancel.check())?;
+    let mut found = ai_requests::read(&root, &wanted, || ctx.cancel.check())?;
+    found.unreadable = found.unreadable.saturating_add(unlisted);
     let total = found.requests.len();
     let mut by_type = BTreeMap::<ai_requests::RequestType, usize>::new();
     for request in &found.requests {

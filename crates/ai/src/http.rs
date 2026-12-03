@@ -1,6 +1,7 @@
 //! HTTP plumbing: one ureq agent (rustls), JSON POST with streamed responses, and an SSE parser.
 
-use crate::requests::{Call, Count};
+use crate::model::{Delta, Stop, TurnResult};
+use crate::requests::{Call, Count, Reported};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::retry;
 use serde_json::Value;
@@ -283,6 +284,41 @@ fn send_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, Strin
 
 fn retry_after_header<T>(resp: &ureq::http::Response<T>) -> Option<u64> {
     resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// One streamed reply, as the parser of an API collects it.
+pub(crate) trait Reply {
+    fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError>;
+    fn done(&self) -> bool;
+    fn reported(&self) -> Reported;
+    fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError>;
+}
+
+/// Read a reply to its end, with its times and tokens in the record of the request.
+pub(crate) fn read_reply<R: Reply>(
+    body: Box<dyn Read + Send>,
+    mut call: Call,
+    mut reply: R,
+    model: &str,
+    on_delta: &mut dyn FnMut(Delta),
+    stop: &Stop,
+) -> Result<TurnResult, ToolError> {
+    let streamed = parse_sse(body, |ev| {
+        stop.check()?;
+        call.first_data();
+        reply.apply(&ev, &mut |delta| {
+            if matches!(&delta, Delta::Text(text) if !text.is_empty()) {
+                call.first_text();
+            }
+            on_delta(delta);
+        })?;
+        Ok(!reply.done())
+    })
+    .and_then(|()| stop.check());
+    call.tokens(reply.reported());
+    let finished = streamed.and_then(|()| reply.finish(model));
+    call.finish(&finished);
+    finished
 }
 
 /// How many times a GET cut short by a signal is tried in all.
@@ -829,7 +865,7 @@ mod tests {
     fn each_try_of_an_interrupted_read_is_counted_as_its_own_request() {
         let _alone = crate::tests::requests::one_at_a_time();
         let tag = crate::requests::Tag::default();
-        let count = Count { backend: "Requests-interrupted", model: "", tag: &tag };
+        let count = Count { backend: "Requests-interrupted", model: "", tag: &tag, stop: None };
         let mut tries = 0;
         let read = get_counted(Instant::now() + Duration::from_secs(5), Some(count), |_, _| {
             tries += 1;

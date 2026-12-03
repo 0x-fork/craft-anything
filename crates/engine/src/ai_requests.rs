@@ -59,7 +59,7 @@ pub fn record(root: &Path, request: &AiRequest) {
 #[derive(Debug, Default)]
 pub struct Recorded {
     pub requests: Vec<AiRequest>,
-    /// Journal entries, or whole journal days, that couldn't be read.
+    /// Journal entries, whole journal days or reads of the journal folder that failed.
     pub unreadable: u64,
 }
 

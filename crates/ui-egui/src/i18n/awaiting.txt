@@ -168,12 +168,14 @@ Held {held} · first data {data} · first text {text} · total {total}
 Success
 Stopped
 HTTP 429: the service refused the request. The cause can be your request rate or high demand.
-Error (HTTP {status})
+{result} (HTTP {status})
 Error
 Tokens: {input} in, {output} out
 Retry time from the service: {n} s
 held {n} s
 429, retry in {n} s
+retry in {n} s
 no reply {n} s
 {backend}: HTTP 429. Craft Anything will send the request again.
+{backend}: Craft Anything will send the request again.
 {backend}: new HTTP 429 refusal of the request sent at {time}

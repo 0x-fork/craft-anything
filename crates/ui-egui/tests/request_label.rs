@@ -6,8 +6,8 @@ use craft_anything_engine::Mode;
 use craft_anything_ui_egui::{CraftApp, demo};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::net::TcpListener;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -26,6 +26,25 @@ struct Server {
     reply: Sender<()>,
 }
 
+/// The request line and body. The header is read whole, with a size cap and a deadline (docs/pitfalls.md).
+fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut head, mut byte) = (Vec::new(), [0u8]);
+    while !head.ends_with(b"\r\n\r\n") {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
+        stream.set_read_timeout(Some(left)).ok()?;
+        if head.len() >= 16 * 1024 || stream.read(&mut byte).ok()? == 0 {
+            return None;
+        }
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    let length: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+    let mut body = vec![0; length.min(1 << 20)];
+    stream.read_exact(&mut body).ok()?;
+    Some((head.lines().next().unwrap_or_default().to_string(), body))
+}
+
 fn server() -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -34,21 +53,9 @@ fn server() -> Server {
     let (counts, posts) = (got.clone(), asked.clone());
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
-            if reader.read_line(&mut first).unwrap_or(0) == 0 {
-                continue;
-            }
-            while reader.read_line(&mut line).unwrap() > 2 {
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = n.trim().parse().unwrap();
-                }
-                line.clear();
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
+            let Some((first, body)) = read_request(&mut stream) else { continue };
             counts.fetch_add(1, Ordering::SeqCst);
-            if first.starts_with("GET ") {
+            if first.starts_with("get ") {
                 write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
                 continue;
             }
@@ -149,6 +156,7 @@ fn the_title_bar_shows_the_request_figures_after_the_first_request() {
     h.get_by_label_contains("Other apps and other Craft Anything processes aren't included");
     h.key_press(egui::Key::Tab);
     h.run_steps(2);
+    assert!(h.query_all_by_label_contains("Success (HTTP 200)").next().is_some(), "a row shows the status of a success too");
     let newest = h.get_by_label_contains("HTTP 429: the service refused the request. The cause can be your request rate or high demand.");
     assert!(newest.is_focused(), "the newest request is the first row after Close");
     let node = newest.accesskit_node();

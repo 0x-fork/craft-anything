@@ -241,8 +241,7 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
 /// The width a modal body asks for; the scroll area around it must reserve the same width.
 fn modal_width(modal: &Modal) -> f32 {
     match modal {
-        Modal::Requests => 640.0,
-        Modal::ExistingFiles | Modal::Pin => 560.0,
+        Modal::ExistingFiles | Modal::Pin | Modal::Requests => 560.0,
         Modal::Engine(_) | Modal::Assets | Modal::Ghidra | Modal::NeedBuilder { .. } => 520.0,
         _ => 440.0,
     }

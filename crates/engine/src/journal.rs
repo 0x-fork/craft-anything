@@ -195,16 +195,28 @@ pub fn append(project_root: &Path, kind: &str, entry: Value) {
 
 /// Journal days available, oldest first (`YYYY-MM-DD`).
 pub fn days(project_root: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(journal_dir(project_root))
-        .map(|d| {
-            d.flatten()
-                .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".jsonl")).map(str::to_string))
-                .filter(|n| n.len() == 10 && n.chars().all(|c| c.is_ascii_digit() || c == '-'))
-                .collect()
-        })
-        .unwrap_or_default();
+    list_days(project_root).0
+}
+
+/// [`days`], with how many reads of the journal folder or of its entries failed.
+pub fn list_days(project_root: &Path) -> (Vec<String>, u64) {
+    let (mut out, mut failed) = (Vec::new(), 0u64);
+    match std::fs::read_dir(journal_dir(project_root)) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    failed = failed.saturating_add(1);
+                    continue;
+                };
+                let day = entry.file_name().to_str().and_then(|n| n.strip_suffix(".jsonl")).map(str::to_string);
+                out.extend(day.filter(|n| n.len() == 10 && n.chars().all(|c| c.is_ascii_digit() || c == '-')));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => failed = 1,
+    }
     out.sort();
-    out
+    (out, failed)
 }
 
 /// Read entries of one day (unparseable lines are skipped).

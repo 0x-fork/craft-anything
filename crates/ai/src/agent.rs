@@ -768,7 +768,7 @@ impl AgentLoop {
         let cut = context::cut_point(&self.history)?;
         self.emit(AgentEvent::Status { text: "Making room: summarising the earlier work…".into() });
         let messages = context::with_summary_request(&self.history[..cut]);
-        let tag = self.tag().to(RequestType::Summary).held_for(std::mem::take(&mut self.held));
+        let tag = self.tag().new_request(RequestType::Summary).held_for(std::mem::take(&mut self.held));
         let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS, tag };
         let (stop, events) = (self.stop.clone(), self.events.clone());
         let say = &mut |d| {
@@ -1170,8 +1170,8 @@ impl Conversation for ApiConversation {
     fn waiting_to_retry(&mut self, wait: Duration, refused: bool) -> Option<crate::requests::Shown> {
         let at = std::time::Instant::now().checked_add(wait)?;
         let asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        // A rate limit that wasn't an HTTP 429, such as an error inside a stream, shows as held.
-        Some(if refused && asked.got_429 { crate::requests::retry_at(&asked.backend, at) } else { crate::requests::held(&asked.backend) })
+        // A rate limit can also be an error inside a stream: only an HTTP 429 is shown as one.
+        Some(crate::requests::retry_at(&asked.backend, at, refused && asked.got_429))
     }
 
     fn waited_to_retry(&mut self, waited: Duration) {

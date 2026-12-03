@@ -1,6 +1,6 @@
 //! One record for each HTTP call to an API backend. Recording never fails the call.
 
-use crate::model::Usage;
+use crate::model::{Stop, Usage};
 use craft_anything_engine::ai_requests::{self, AiRequest, RequestResult, RequestType};
 use craft_anything_engine::journal;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -22,14 +22,20 @@ struct Table {
     starts: BTreeMap<String, VecDeque<Instant>>,
     newest: Option<String>,
     finished: VecDeque<AiRequest>,
-    open: BTreeMap<u64, InProgress>,
+    open: BTreeMap<u64, Open>,
     next: u64,
 }
 
+#[derive(Debug)]
+struct Open {
+    request: InProgress,
+    stop: Option<Stop>,
+}
+
 impl Table {
-    fn show(&mut self, backend: &str, progress: Progress, since: Instant) -> Shown {
+    fn show(&mut self, backend: &str, progress: Progress, since: Instant, stop: Option<Stop>) -> Shown {
         self.next = self.next.wrapping_add(1);
-        self.open.insert(self.next, InProgress { backend: backend.to_string(), progress, since });
+        self.open.insert(self.next, Open { request: InProgress { backend: backend.to_string(), progress, since }, stop });
         Shown(self.next)
     }
 }
@@ -39,8 +45,11 @@ pub enum Progress {
     Held,
     NoReply,
     Receiving,
-    /// Refused with HTTP 429. Craft Anything sends it again at this time.
-    Retry(Instant),
+    /// It failed, and Craft Anything sends it again at this time. `refused`: with HTTP 429.
+    Retry {
+        at: Instant,
+        refused: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +74,7 @@ pub struct Shown(u64);
 impl Shown {
     fn set(&self, progress: Progress) {
         if let Some(entry) = table().open.get_mut(&self.0) {
-            entry.progress = progress;
+            entry.request.progress = progress;
         }
     }
 }
@@ -77,11 +86,11 @@ impl Drop for Shown {
 }
 
 pub(crate) fn held(backend: &str) -> Shown {
-    table().show(backend, Progress::Held, Instant::now())
+    table().show(backend, Progress::Held, Instant::now(), None)
 }
 
-pub(crate) fn retry_at(backend: &str, at: Instant) -> Shown {
-    table().show(backend, Progress::Retry(at), Instant::now())
+pub(crate) fn retry_at(backend: &str, at: Instant, refused: bool) -> Shown {
+    table().show(backend, Progress::Retry { at, refused }, Instant::now(), None)
 }
 
 fn table() -> craft_anything_platform::sync::MutexGuard<'static, Table> {
@@ -101,10 +110,10 @@ pub struct Live {
 impl Live {
     /// The delay to show: a coming retry after HTTP 429 first, then the one that began first.
     pub fn delay(&self, now: Instant) -> Option<Delay> {
-        let retry = |r: &InProgress| matches!(r.progress, Progress::Retry(_));
-        let first = self.in_progress.iter().filter(|r| r.progress != Progress::Receiving).min_by_key(|r| (!retry(r), r.since))?;
+        let refused = |r: &InProgress| matches!(r.progress, Progress::Retry { refused: true, .. });
+        let first = self.in_progress.iter().filter(|r| r.progress != Progress::Receiving).min_by_key(|r| (!refused(r), r.since))?;
         let seconds = match first.progress {
-            Progress::Retry(at) => at.saturating_duration_since(now).as_millis().div_ceil(1000),
+            Progress::Retry { at, .. } => at.saturating_duration_since(now).as_millis().div_ceil(1000),
             _ => now.saturating_duration_since(first.since).as_millis() / 1000,
         };
         Some(Delay { backend: first.backend.clone(), progress: first.progress, seconds: u64::try_from(seconds).unwrap_or(u64::MAX) })
@@ -118,7 +127,8 @@ pub fn live(now: Instant) -> Live {
         newest: table.newest.clone(),
         rates: table.starts.iter().map(|(backend, at)| (backend.clone(), at.iter().filter(within).count())).collect(),
         finished: table.finished.iter().cloned().collect(),
-        in_progress: table.open.values().cloned().collect(),
+        // A stopped request can still wait for its server, but nobody waits for it.
+        in_progress: table.open.values().filter(|open| !open.stop.as_ref().is_some_and(Stop::is_stopped)).map(|open| open.request.clone()).collect(),
     }
 }
 
@@ -135,7 +145,7 @@ impl Tag {
         Tag { request_type, ..Tag::default() }
     }
 
-    pub fn to(&self, request_type: RequestType) -> Tag {
+    pub fn new_request(&self, request_type: RequestType) -> Tag {
         Tag { request_type, retry: false, held: Duration::ZERO, ..self.clone() }
     }
 
@@ -154,6 +164,21 @@ pub struct Count<'a> {
     pub backend: &'a str,
     pub model: &'a str,
     pub tag: &'a Tag,
+    pub stop: Option<&'a Stop>,
+}
+
+impl<'a> Count<'a> {
+    /// `None` for a client with no backend name.
+    pub(crate) fn of(backend: &'a Option<String>, model: &'a str, tag: &'a Tag) -> Option<Count<'a>> {
+        backend.as_deref().map(|backend| Count { backend, model, tag, stop: None })
+    }
+}
+
+/// Which token counts the service sent.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Said {
+    pub input: bool,
+    pub output: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -164,24 +189,25 @@ pub struct Reported {
 
 impl Reported {
     /// `Usage::input_tokens` leaves out the cached ones, so they are added back.
-    pub(crate) fn from_usage(usage: Usage, said: (bool, bool)) -> Reported {
+    pub(crate) fn from_usage(usage: Usage, said: Said) -> Reported {
         let input = usage.input_tokens.saturating_add(usage.cache_read_tokens).saturating_add(usage.cache_write_tokens);
-        Reported { input: said.0.then_some(input), output: said.1.then_some(usage.output_tokens) }
+        Reported { input: said.input.then_some(input), output: said.output.then_some(usage.output_tokens) }
     }
 }
 
 /// Records itself once: when finished, or as failed if dropped first.
 #[derive(Debug)]
 pub struct Call {
-    open: Option<Box<Open>>,
+    open: Option<Box<Sent>>,
 }
 
 #[derive(Debug)]
-struct Open {
+struct Sent {
     record: AiRequest,
     project: Option<PathBuf>,
     sent: Instant,
     shown: Shown,
+    stop: Option<Stop>,
 }
 
 impl Call {
@@ -212,8 +238,9 @@ impl Call {
             }
             starts.push_back(sent);
             table.newest = Some(record.backend.clone());
-            let shown = table.show(&record.backend, Progress::NoReply, sent);
-            Box::new(Open { record, project: c.tag.project.clone(), sent, shown })
+            let stop = c.stop.cloned();
+            let shown = table.show(&record.backend, Progress::NoReply, sent, stop.clone());
+            Box::new(Sent { record, project: c.tag.project.clone(), sent, shown, stop })
         });
         Call { open }
     }
@@ -259,10 +286,14 @@ impl Call {
     }
 
     pub(crate) fn finish<T>(mut self, result: &Result<T, ToolError>) {
-        let refused = self.open.as_ref().is_some_and(|open| open.record.status == Some(429));
+        let status = self.open.as_ref().and_then(|open| open.record.status);
+        let refused = status == Some(429);
+        // After a stop, a send or a read can fail in its own way. A refusal stays one.
+        let stopped =
+            self.open.as_ref().is_some_and(|open| open.stop.as_ref().is_some_and(Stop::is_stopped)) && status.is_none_or(|status| (200..300).contains(&status));
         let how = match result {
             Ok(_) => RequestResult::Success,
-            Err(e) if e.code == ErrorCode::Cancelled => RequestResult::Stopped,
+            Err(e) if e.code == ErrorCode::Cancelled || stopped => RequestResult::Stopped,
             Err(e) if refused => {
                 // Some services give the time only in their message.
                 if let Some(open) = &mut self.open
@@ -279,7 +310,7 @@ impl Call {
 
     fn close(&mut self, result: RequestResult) {
         let Some(open) = self.open.take() else { return };
-        let Open { mut record, project, sent, shown } = *open;
+        let Sent { mut record, project, sent, shown, .. } = *open;
         drop(shown);
         record.result = result;
         record.total_ms = millis(sent.elapsed());

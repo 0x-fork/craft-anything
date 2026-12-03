@@ -4,7 +4,7 @@
 
 use crate::http::{self, SseEvent};
 use crate::model::{Block, ChatModel, Delta, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
-use crate::requests::{Count, Reported, Tag};
+use crate::requests::{Count, Reported, Said, Tag};
 use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde_json::{Value, json};
@@ -171,6 +171,12 @@ impl OpenAi {
         Self::compatible("Gemini", base.unwrap_or(GEMINI_BASE), Some(key), if model.is_empty() { GEMINI_DEFAULT_MODEL } else { model })
     }
 
+    /// Count its requests for the backend `name`.
+    pub fn named(mut self, name: &str) -> Self {
+        self.backend = Some(name.to_string());
+        self
+    }
+
     pub fn compatible(label: &str, base: &str, key: Option<String>, model: &str) -> Self {
         OpenAi {
             label: label.to_string(),
@@ -284,11 +290,16 @@ impl OpenAi {
     /// end in `/v1`, or the server answers neither: `/models` may list every model a server has
     /// downloaded or can download, and asking for another loads or downloads it (#1434).
     pub fn loaded_models(&self, timeout: std::time::Duration) -> Vec<String> {
+        self.loaded_models_as(RequestType::ModelList, timeout)
+    }
+
+    pub(crate) fn loaded_models_as(&self, request_type: RequestType, timeout: std::time::Duration) -> Vec<String> {
+        let tag = Tag::of(request_type);
         let Some(root) = self.base_url.strip_suffix("/v1") else { return Vec::new() };
         let agent = http::quick_agent(timeout);
         let get = |path: &str| {
             let deadline = std::time::Instant::now() + timeout;
-            http::get_json(&agent, &self.label, &format!("{root}{path}"), &self.headers(), deadline, None).ok()
+            http::get_json(&agent, &self.label, &format!("{root}{path}"), &self.headers(), deadline, Count::of(&self.backend, "", &tag)).ok()
         };
         let ids = |entries: Vec<&Value>, keys: &[&str]| {
             let mut out: Vec<String> = Vec::new();
@@ -346,9 +357,9 @@ impl OpenAi {
         self.catalog_as(request_type, timeout, timeout).map(|catalog| catalog.ids)
     }
 
-    fn catalog_as(&self, request_type: RequestType, connect: std::time::Duration, wait: std::time::Duration) -> Result<ModelCatalog, ToolError> {
+    pub(crate) fn catalog_as(&self, request_type: RequestType, connect: std::time::Duration, wait: std::time::Duration) -> Result<ModelCatalog, ToolError> {
         let tag = Tag::of(request_type);
-        let count = self.backend.as_deref().map(|backend| Count { backend, model: "", tag: &tag });
+        let count = Count::of(&self.backend, "", &tag);
         let agent = http::agent(connect, wait, wait);
         let deadline = std::time::Instant::now() + wait;
         let v = http::get_json(&agent, &self.label, &self.url("models"), &self.headers(), deadline, count).map_err(|e| self.explain_key(e))?;
@@ -377,26 +388,10 @@ impl OpenAi {
 
     fn stream_once(&self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
         let agent = http::stream_agent(self.stream_limit);
-        let count = self.backend.as_deref().map(|backend| Count { backend, model: &self.model, tag: &req.tag });
-        let (reader, mut call) =
+        let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
+        let (body, call) =
             http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req), count).map_err(|e| self.explain_key(e))?;
-        let mut st = ChatStream::default();
-        let streamed = http::parse_sse(reader, |ev| {
-            stop.check()?;
-            call.first_data();
-            st.apply(&ev, &mut |delta| {
-                if matches!(&delta, Delta::Text(text) if !text.is_empty()) {
-                    call.first_text();
-                }
-                on_delta(delta);
-            })?;
-            Ok(!st.done)
-        })
-        .and_then(|()| stop.check());
-        call.tokens(st.reported());
-        let finished = streamed.and_then(|()| st.finish(&self.model));
-        call.finish(&finished);
-        let mut r = finished?;
+        let mut r = http::read_reply(body, call, ChatStream::default(), &self.model, on_delta, stop)?;
         if self.react || self.auto_react {
             react_postprocess(&mut r, req.tools, self.react);
         }
@@ -443,8 +438,8 @@ impl ChatModel for OpenAi {
             return None;
         }
         let server = crate::window::Server { base: &self.base_url, model: &self.model };
-        let tag = tag.to(RequestType::ContextSize);
-        let count = self.backend.as_deref().map(|backend| Count { backend, model: &self.model, tag: &tag });
+        let tag = tag.new_request(RequestType::ContextSize);
+        let count = Count::of(&self.backend, &self.model, &tag);
         crate::window::read_from_server(&server, &self.headers(), self.on_this_network, count)
     }
 }
@@ -569,17 +564,31 @@ pub struct ChatStream {
     text: String,
     calls: BTreeMap<u64, CallAcc>,
     pub usage: Usage,
-    said: (bool, bool),
+    said: Said,
     pub finish: Option<String>,
     pub model: String,
     pub done: bool,
 }
 
-impl ChatStream {
+impl http::Reply for ChatStream {
+    fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError> {
+        self.apply(ev, on_delta)
+    }
+
+    fn done(&self) -> bool {
+        self.done
+    }
+
     fn reported(&self) -> Reported {
         Reported::from_usage(self.usage, self.said)
     }
 
+    fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError> {
+        self.finish(fallback_model)
+    }
+}
+
+impl ChatStream {
     pub fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError> {
         let data = ev.data.trim();
         if data.is_empty() {
@@ -602,8 +611,8 @@ impl ChatStream {
             self.model = m.to_string();
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-            self.said.0 |= u.get("prompt_tokens").and_then(Value::as_u64).is_some();
-            self.said.1 |= u.get("completion_tokens").and_then(Value::as_u64).is_some();
+            self.said.input |= u.get("prompt_tokens").and_then(Value::as_u64).is_some();
+            self.said.output |= u.get("completion_tokens").and_then(Value::as_u64).is_some();
             self.usage.output_tokens = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(self.usage.output_tokens);
             let cached = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64);
             if let Some(c) = cached {
