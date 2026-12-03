@@ -1609,6 +1609,11 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
             }
             None if c == '\\' && chars.peek().is_some_and(|n| n.is_whitespace()) => {
                 if let Some(n) = chars.next() {
+                    if n == '\n' {
+                        // A line continuation: a POSIX shell drops both and joins the next line on.
+                        word.push(c);
+                        escaped = true;
+                    }
                     word.push(n);
                 }
                 started = true;
@@ -2802,7 +2807,7 @@ mod tests {
         let moved = format!("cd ./a && mv {}/app/a link && rm -rf ../Documents", w.root.display());
         assert!(command_deletes_outside(&moved, &w, &w.app_dir()), "{moved}");
         // #2746: the agent's Bash removes a backslash on Windows too, so `.\./victim` is `../victim`.
-        for cmd in ["rm -rf reports/v\\ictim", "rm -rf .\\./victim", "cd app && rm -rf .\\./.\\./victim", "rm -rf \".\\\n./victim\""] {
+        for cmd in ["rm -rf reports/v\\ictim", "rm -rf .\\./victim", "cd app && rm -rf .\\./.\\./victim", "rm -rf \".\\\n./victim\"", "rm -rf .\\\n./victim"] {
             assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
         }
         for cmd in [
