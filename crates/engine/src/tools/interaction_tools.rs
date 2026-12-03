@@ -687,6 +687,15 @@ fn kinds_of_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Option
         return vec![kind_of(ws, tool, input)];
     }
     let command = input.get("command").and_then(Value::as_str).unwrap_or_default();
+    // The agent's Bash is a POSIX shell on Windows too; a shell that may be either is read both ways.
+    let escapes = cfg!(not(windows)) || matches!(CommandShell::of_tool(tool), Some(CommandShell::Posix | CommandShell::Unknown));
+    let joined;
+    let command = if escapes {
+        joined = joined_lines(command);
+        joined.as_str()
+    } else {
+        command
+    };
     let c = command.to_ascii_lowercase();
     let mut kinds = Vec::new();
     if publishes(&c) {
@@ -705,8 +714,6 @@ fn kinds_of_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Option
     // isn't `/users/x`.
     let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
     let names_delete = DELETES.iter().any(|k| c.contains(k) || plain.contains(k)) || shell_words_spoken(command).iter().any(|word| names_a_delete(&word.text));
-    // The agent's Bash is a POSIX shell on Windows too; a shell that may be either is read both ways.
-    let escapes = cfg!(not(windows)) || matches!(CommandShell::of_tool(tool), Some(CommandShell::Posix | CommandShell::Unknown));
     if names_delete && deletes_outside(command, ws, from, escapes) {
         kinds.push(ActionKind::DeleteOutside);
     }
@@ -1190,10 +1197,10 @@ fn names_a_shell(word: &str) -> bool {
 }
 
 /// Whether a word names a delete command, with quotes and Unix escapes taken out, so `r\m`,
-/// `"rm"`, `r""m` and `r\<newline>m` (a line continuation) are seen as `rm`. Only a bare name
-/// counts: `./rm` or `app/rm` is the project's own program, and the guard can't know what it does.
+/// `"rm"` and `r""m` are seen as `rm`. Only a bare name counts: `./rm` or `app/rm` is the
+/// project's own program, and the guard can't know what it does.
 fn names_a_delete(word: &str) -> bool {
-    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^' | '\n')).collect();
+    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
     matches!(plain.trim_matches(['"', '\'']).to_ascii_lowercase().as_str(), "rm" | "rmdir" | "rd" | "del" | "erase" | "remove-item" | "ri" | "unlink")
 }
 
@@ -1250,6 +1257,13 @@ fn windows_normalizes(path: &str) -> bool {
 /// `escapes`: the shell removes a backslash before opening a path (a POSIX shell, Git Bash on
 /// Windows too); cmd keeps it as a separator.
 fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, escapes: bool) -> bool {
+    let joined;
+    let command = if escapes {
+        joined = joined_lines(command);
+        joined.as_str()
+    } else {
+        command
+    };
     let words = shell_words_spoken(command);
     let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
     let text_delete = DELETES.iter().any(|k| plain.contains(k)) || words.iter().any(|word| names_a_delete(&word.text));
@@ -1563,6 +1577,35 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
 
 /// Whether a command's delete operands reach outside, from the folder it will run in. Used again
 /// immediately before a build command runs.
+/// The command as a POSIX shell reads it after joining its line continuations: a backslash before
+/// a line break goes, with the line break, outside single quotes (`r\<newline>m` is `rm`).
+fn joined_lines(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut quote = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                quote = (c != '\'').then_some('\'');
+                out.push(c);
+            }
+            _ if c == '\\' => match chars.next() {
+                Some('\n') => {}
+                next => out.extend([Some(c), next].into_iter().flatten()),
+            },
+            Some(_) => {
+                quote = (c != '"').then_some('"');
+                out.push(c);
+            }
+            None => {
+                quote = matches!(c, '"' | '\'').then_some(c);
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn command_deletes_outside(command: &str, ws: &Workspace, from: &Path) -> bool {
     deletes_outside(command, Some(ws), Some(from), CommandShell::for_build_commands() == CommandShell::Posix)
 }
@@ -1597,11 +1640,7 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
     while let Some(c) = chars.next() {
         match quote {
             Some(q) if c == q => quote = None,
-            Some(q) => {
-                // In double quotes a POSIX shell still removes a backslash before a line break.
-                escaped |= q == '"' && c == '\\' && chars.peek() == Some(&'\n');
-                word.push(c);
-            }
+            Some(_) => word.push(c),
             None if c == '"' || c == '\'' => {
                 quote = Some(c);
                 quoted = true;
@@ -1609,11 +1648,6 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
             }
             None if c == '\\' && chars.peek().is_some_and(|n| n.is_whitespace()) => {
                 if let Some(n) = chars.next() {
-                    if n == '\n' {
-                        // A line continuation: a POSIX shell drops both and joins the next line on.
-                        word.push(c);
-                        escaped = true;
-                    }
                     word.push(n);
                 }
                 started = true;
@@ -2811,9 +2845,10 @@ mod tests {
             "rm -rf reports/v\\ictim",
             "rm -rf .\\./victim",
             "cd app && rm -rf .\\./.\\./victim",
-            "rm -rf \".\\\n./victim\"",
-            "rm -rf .\\\n./victim",
-            "r\\\nm -rf ../victim",
+            // Bash joins a line continuation first, also inside double quotes; a quoted line break stays.
+            "builtin cd && r\\\nm -rf Documents",
+            "builtin cd && \"r\\\nm\" -rf Documents",
+            "builtin cd && rm -rf \"r\nm\"",
         ] {
             assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
         }
