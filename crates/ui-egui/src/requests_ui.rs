@@ -39,14 +39,15 @@ pub(crate) fn list(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     let live = requests::live(Instant::now());
     ui.label(theme::heading(tr("AI requests"), theme::SECTION));
     ui.add_space(theme::space::XS);
-    paragraph(
-        ui,
-        RichText::new(tr("Requests from this window to API backends. Other apps and other Craft Anything processes aren't included.")).color(t.text_dim),
-    );
+    let scope = tr("Requests from this window to API backends. Other apps and other Craft Anything processes aren't included.");
+    ui.add(wrapped(RichText::new(scope).color(t.text_dim)));
     ui.add_space(theme::space::SM);
     let done = widgets::primary(ui, "Close");
     if ui.data_mut(|d| d.remove_temp::<bool>(Id::new(FOCUS_LIST))).is_some() {
         done.request_focus();
+    }
+    if done.gained_focus() {
+        done.scroll_to_me(None);
     }
     if done.clicked() {
         *close = true;
@@ -64,7 +65,7 @@ pub(crate) fn list(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
         ui.label(tr("No request is finished yet."));
     }
     for request in &live.finished {
-        let r = paragraph(ui, RichText::new(row(request)));
+        let r = ui.add(wrapped(RichText::new(row(request))).sense(Sense::focusable_noninteractive()));
         widgets::focus_ring(ui, &r, r.rect);
         if r.gained_focus() {
             r.scroll_to_me(None);
@@ -73,10 +74,13 @@ pub(crate) fn list(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     }
 }
 
-/// Text that wraps, and that the keyboard can reach.
-fn paragraph(ui: &mut Ui, text: RichText) -> egui::Response {
-    let text = text.size(theme::BODY).line_height(Some(theme::leading(theme::BODY)));
-    ui.add(egui::Label::new(text).wrap().sense(Sense::focusable_noninteractive()))
+fn wrapped(text: RichText) -> egui::Label {
+    egui::Label::new(text.size(theme::BODY).line_height(Some(theme::leading(theme::BODY)))).wrap()
+}
+
+/// The name to show for a backend: a connection test of a server not yet named has none.
+fn named(backend: &str) -> String {
+    if backend.trim().is_empty() { tr("AI without a name") } else { backend.to_string() }
 }
 
 fn words(live: &Live, now: Instant) -> Option<String> {
@@ -92,7 +96,7 @@ fn words(live: &Live, now: Instant) -> Option<String> {
         Progress::NoReply | Progress::Receiving => trf("no reply {n} s", &values),
     };
     if delay.backend != backend {
-        state = format!("{}: {state}", delay.backend);
+        state = format!("{}: {state}", named(&delay.backend));
     }
     Some(format!("{rate} · {state}"))
 }
@@ -138,12 +142,13 @@ fn announce(ui: &mut Ui, live: &Live) {
         .finished
         .iter()
         .find(|r| r.result == RequestResult::RateLimited)
-        .map(|r| trf("{backend}: new HTTP 429 refusal of the request sent at {time}", &[("backend", &r.backend), ("time", time_of(r))]));
+        .map(|r| trf("{backend}: new HTTP 429 refusal of the request sent at {time}", &[("backend", &named(&r.backend)), ("time", time_of(r))]));
     let coming = live.in_progress.iter().filter_map(|r| match r.progress {
         Progress::Retry { refused, .. } => Some((refused, &r.backend)),
         _ => None,
     });
     let retry = coming.min_by_key(|(refused, _)| !refused).map(|(refused, backend)| {
+        let backend = named(backend);
         let values = [("backend", backend.as_str())];
         if refused {
             trf("{backend}: HTTP 429. Craft Anything will send the request again.", &values)
@@ -163,7 +168,7 @@ fn time_of(r: &AiRequest) -> &str {
 }
 
 fn rate_words(backend: &str, rate: usize) -> String {
-    trf("{backend} · {n} req/min", &[("backend", backend), ("n", &rate.to_string())])
+    trf("{backend} · {n} req/min", &[("backend", &named(backend)), ("n", &rate.to_string())])
 }
 
 fn row(r: &AiRequest) -> String {
@@ -175,7 +180,7 @@ fn row(r: &AiRequest) -> String {
         RequestType::ContextSize => tr("Context size lookup"),
         RequestType::ConnectionTest => tr("Connection test"),
     };
-    let mut head = [format!("{time} UTC"), r.backend.clone(), r.model.clone(), kind].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    let mut head = [format!("{time} UTC"), named(&r.backend), r.model.clone(), kind].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
     if r.retry {
         head.push(tr("retry"));
     }
@@ -228,7 +233,12 @@ fn button(ui: &mut Ui, text: &str, height: f32, scale: f32) -> egui::Response {
 
 #[cfg(test)]
 mod tests {
-    use super::Announced;
+    use super::{Announced, rate_words};
+
+    #[test]
+    fn a_test_of_a_server_with_no_name_yet_is_not_shown_as_blank() {
+        assert!(!rate_words("", 1).starts_with(' '));
+    }
 
     #[test]
     fn a_refusal_that_ends_a_coming_retry_is_still_said() {

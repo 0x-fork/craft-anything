@@ -151,6 +151,7 @@ coding agents other than OpenCode
 the server at {address}
 Show AI requests
 {backend} · {n} req/min
+AI without a name
 AI requests
 Requests from this window to API backends. Other apps and other Craft Anything processes aren't included.
 request spacing: at most {n} per minute

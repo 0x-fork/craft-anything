@@ -147,8 +147,10 @@ fn the_tool_says_when_there_are_no_records_or_some_cannot_be_read() {
     let other = show(&h, json!({"day": "2001-01-01"}));
     assert_eq!(other["request_count"], 0);
     assert!(other["message"].as_str().unwrap().contains("for 2001-01-01"), "{other}");
-    let bad = h.engine.call("project_ai_requests_show", json!({"day": "2001-1-1"}), CallOptions::new(Caller::Cli));
-    assert!(bad.is_err(), "a day that isn't written as a day is refused, not read as an empty one");
+    for bad in ["2001-1-1", "01-01-2001"] {
+        let refused = h.engine.call("project_ai_requests_show", json!({"day": bad}), CallOptions::new(Caller::Cli));
+        assert!(refused.is_err(), "{bad} isn't written as a day, so it is refused, not read as an empty one");
+    }
 }
 
 #[test]

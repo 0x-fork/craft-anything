@@ -200,7 +200,7 @@ pub fn days(project_root: &Path) -> Vec<String> {
 
 /// Whether `day` is written as a journal day, `YYYY-MM-DD`.
 pub fn is_day(day: &str) -> bool {
-    day.len() == 10 && day.chars().all(|c| c.is_ascii_digit() || c == '-')
+    day.len() == 10 && day.bytes().enumerate().all(|(at, b)| if at == 4 || at == 7 { b == b'-' } else { b.is_ascii_digit() })
 }
 
 /// [`days`], with how many reads of the journal folder or of its entries failed.
