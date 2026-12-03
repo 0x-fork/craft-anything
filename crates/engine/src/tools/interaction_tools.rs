@@ -1190,10 +1190,10 @@ fn names_a_shell(word: &str) -> bool {
 }
 
 /// Whether a word names a delete command, with quotes and Unix escapes taken out, so `r\m`,
-/// `"rm"` and `r""m` are seen as `rm`. Only a bare name counts: `./rm` or `app/rm` is the
-/// project's own program, and the guard can't know what it does.
+/// `"rm"`, `r""m` and `r\<newline>m` (a line continuation) are seen as `rm`. Only a bare name
+/// counts: `./rm` or `app/rm` is the project's own program, and the guard can't know what it does.
 fn names_a_delete(word: &str) -> bool {
-    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
+    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^' | '\n')).collect();
     matches!(plain.trim_matches(['"', '\'']).to_ascii_lowercase().as_str(), "rm" | "rmdir" | "rd" | "del" | "erase" | "remove-item" | "ri" | "unlink")
 }
 
@@ -2807,8 +2807,19 @@ mod tests {
         let moved = format!("cd ./a && mv {}/app/a link && rm -rf ../Documents", w.root.display());
         assert!(command_deletes_outside(&moved, &w, &w.app_dir()), "{moved}");
         // #2746: the agent's Bash removes a backslash on Windows too, so `.\./victim` is `../victim`.
-        for cmd in ["rm -rf reports/v\\ictim", "rm -rf .\\./victim", "cd app && rm -rf .\\./.\\./victim", "rm -rf \".\\\n./victim\"", "rm -rf .\\\n./victim"] {
+        for cmd in [
+            "rm -rf reports/v\\ictim",
+            "rm -rf .\\./victim",
+            "cd app && rm -rf .\\./.\\./victim",
+            "rm -rf \".\\\n./victim\"",
+            "rm -rf .\\\n./victim",
+            "r\\\nm -rf ../victim",
+        ] {
             assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
+        }
+        // Build commands run in a POSIX shell there, which removes the backslash too.
+        if cfg!(not(windows)) {
+            assert!(command_deletes_outside("rm -rf reports/v\\ictim", &w, &w.app_dir()));
         }
         for cmd in [
             "rm -rf Documents",
