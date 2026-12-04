@@ -138,7 +138,7 @@ impl ToolHost for EngineHost {
     }
 
     fn project_root(&self) -> Option<std::path::PathBuf> {
-        self.0.session().project.as_ref().map(|p| p.root.clone())
+        self.0.shown_project_root()
     }
 
     fn investigation(&self) -> String {
