@@ -179,14 +179,17 @@ pub fn append(project_root: &Path, kind: &str, entry: Value) {
     map.insert("time".into(), json!(format!("{date}T{time}Z")));
     map.insert("kind".into(), json!(kind));
     let dir = journal_dir(project_root);
-    let line = match serde_json::to_string(&Value::Object(map)) {
+    let mut line = match serde_json::to_string(&Value::Object(map)) {
         Ok(l) => l,
         Err(_) => return,
     };
+    // The record and its newline go in one `write_all` call. It retries short writes, but a failed write
+    // can leave a partial record, and another process can append between its writes. This narrows the
+    // window; it is not a lock.
+    line.push('\n');
     let result = std::fs::create_dir_all(&dir).and_then(|_| {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{date}.jsonl")))?;
-        f.write_all(line.as_bytes())?;
-        f.write_all(b"\n")
+        f.write_all(line.as_bytes())
     });
     if let Err(e) = result {
         log::warn!("journal write failed: {e}");
