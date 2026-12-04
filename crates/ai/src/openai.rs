@@ -1469,6 +1469,18 @@ mod tests {
         assert!(fix.contains("Try again in a minute."));
     }
 
+    #[test]
+    fn an_error_inside_a_stream_is_not_marked_as_an_http_status() {
+        let data = json!({"error": {"code": 429, "message": "slow down"}}).to_string();
+        let mut chat = ChatStream::default();
+        let err = chat.apply(&SseEvent { event: None, data }, &mut |_| {}).unwrap_err();
+        let details = err.details.as_ref().unwrap();
+        assert!(details.get(crate::http::HTTP_STATUS_KEY).is_none(), "{details}");
+        assert_eq!(crate::http::HTTP_STATUS_KEY, "http_status", "the wire name is part of the record");
+        assert_eq!(details.get("status").and_then(Value::as_u64), Some(429));
+        assert!(!crate::agent::answered_429(&err), "{err:?}");
+    }
+
     /// #369: OpenRouter routes to an upstream provider per request, and one without tool calling
     /// answered "400: Provider returned error". With tools in the request, only providers that
     /// support every parameter are used; nothing else changes.

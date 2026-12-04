@@ -108,6 +108,10 @@ pub(crate) fn host_of(url: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// The detail that holds the HTTP status of a response, and only of one: a stream error keeps its code in
+/// `status`, which is not an HTTP status.
+pub(crate) const HTTP_STATUS_KEY: &str = "http_status";
+
 /// Turn a non-2xx response into a plain error. Keys are never echoed.
 pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
     // Gemini's OpenAI-compatible endpoint wraps its error in a one-item array.
@@ -149,6 +153,7 @@ pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
     };
     ToolError::new(code, format!("{what} answered {status}: {detail}")).with_remediation(remediation).with_details(serde_json::json!({
         "status": status,
+        (HTTP_STATUS_KEY): status,
         "provider_error": provider,
         "context_window": overflow.map(|o| o.0),
         "prompt_tokens": overflow.and_then(|o| o.1),

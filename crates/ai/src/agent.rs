@@ -880,8 +880,7 @@ impl AgentLoop {
                 Err(e) => {
                     let name = slot.name.clone();
                     self.host.journal("error", json!({"backend": name, "code": e.code, "message": e.message}));
-                    self.asked.lock().unwrap_or_else(PoisonError::into_inner).got_429 =
-                        e.details.as_ref().and_then(|d| d.get("status")).and_then(Value::as_u64) == Some(429);
+                    self.asked.lock().unwrap_or_else(PoisonError::into_inner).got_429 = answered_429(&e);
                     // The request didn't fit the server's context window, and it said how large that
                     // is: make room to fit it, measured with the server's own count, and ask once more.
                     let detail = |k: &str| e.details.as_ref().and_then(|d| d.get(k)).and_then(Value::as_u64);
@@ -1210,11 +1209,26 @@ impl Conversation for ApiConversation {
     }
 }
 
+/// Whether the server itself answered HTTP 429. A rate limit inside a 200 stream also has the number
+/// 429, but in `status`, and that is not an HTTP status.
+pub(crate) fn answered_429(e: &ToolError) -> bool {
+    e.details.as_ref().and_then(|d| d.get(crate::http::HTTP_STATUS_KEY)).and_then(Value::as_u64) == Some(429)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+
     use super::*;
     use crate::model::TurnResult;
     use std::collections::VecDeque;
+
+    #[test]
+    fn only_an_http_429_counts_as_a_rate_limit_refusal() {
+        let refusal = crate::http::status_error("Example", 429, "{}");
+        let in_stream = ToolError::new(ErrorCode::ProgramFailed, "Stream error: slow down").with_details(json!({"status": 429}));
+        assert!(answered_429(&refusal));
+        assert!(!answered_429(&in_stream));
+    }
 
     /// Paths of boolean sub-schemas in `v`.
     fn boolean_subschemas(v: &Value, path: &str, out: &mut Vec<String>) {
