@@ -56,7 +56,8 @@ pub(crate) fn list(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     for (backend, rate) in &live.rates {
         let mut line = rate_words(backend, *rate);
         if let Some(limit) = app.backend_options.get(backend).and_then(|o| o.requests_per_minute).filter(|n| *n > 0) {
-            line = format!("{line} · {}", trf("request spacing: at most {n} per minute", &[("n", &limit.to_string())]));
+            let spacing = trf("request spacing: at most {n} per minute", &[("n", &limit.to_string())]);
+            line = format!("{line} · {spacing}");
         }
         ui.label(line);
     }
