@@ -352,8 +352,8 @@ The AppImage carries the CLI too: run `<AppImage> --cli <command>` (for example
 
 ### FreeBSD
 
-Prebuilt FreeBSD archives require FreeBSD 15.1 or later. They are built against
-FreeBSD 15.1-STABLE; older FreeBSD releases are not supported by these binaries.
+The current minimum supported FreeBSD version is 15.1. Current prebuilt archives
+are built against FreeBSD 15.1-STABLE; older FreeBSD versions are not supported.
 
 | Build | File |
 |---|---|
