@@ -67,12 +67,12 @@ pub struct Recorded {
 pub fn read(root: &Path, days: &[String], mut check: impl FnMut() -> Result<(), ToolError>) -> Result<Recorded, ToolError> {
     let mut found = Recorded::default();
     for day in days.iter().rev() {
-        check()?;
         let Ok(bytes) = std::fs::read(journal::journal_dir(root).join(format!("{day}.jsonl"))) else {
             found.unreadable = found.unreadable.saturating_add(1);
             continue;
         };
         for line in bytes.split(|b| *b == b'\n').rev().filter(|line| !line.trim_ascii().is_empty()) {
+            check()?;
             let Ok(entry) = serde_json::from_slice::<Value>(line) else {
                 found.unreadable = found.unreadable.saturating_add(1);
                 continue;
