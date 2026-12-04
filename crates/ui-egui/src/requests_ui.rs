@@ -106,29 +106,33 @@ struct Announced {
     refusal: String,
     retry: String,
     text: String,
+    /// Whether `text` holds the words of the coming retry.
+    text_has_retry: bool,
 }
 
 impl Announced {
     fn update(&mut self, refusal: Option<String>, retry: Option<String>) {
-        if let Some(refusal) = refusal
-            && self.refusal != refusal
-        {
-            self.text.clone_from(&refusal);
-            self.refusal = refusal;
+        let retry_ended = retry.is_none() && !self.retry.is_empty();
+        let new_refusal = refusal.filter(|r| *r != self.refusal);
+        let new_retry = retry.filter(|r| *r != self.retry);
+        let fresh: Vec<&str> = [new_refusal.as_deref(), new_retry.as_deref()].into_iter().flatten().collect();
+        if !fresh.is_empty() {
+            self.text = fresh.join(" ");
+            self.text_has_retry = new_retry.is_some();
         }
-        match retry {
-            Some(retry) if self.retry != retry => {
-                self.text.clone_from(&retry);
-                self.retry = retry;
+        if let Some(r) = new_refusal {
+            self.refusal = r;
+        }
+        if let Some(r) = new_retry {
+            self.retry = r;
+        }
+        if retry_ended {
+            // A refusal said in this same frame stays.
+            if self.text_has_retry {
+                self.text.clear();
+                self.text_has_retry = false;
             }
-            None if !self.retry.is_empty() => {
-                // A refusal said in this same frame stays.
-                if self.text == self.retry {
-                    self.text.clear();
-                }
-                self.retry.clear();
-            }
-            _ => {}
+            self.retry.clear();
         }
     }
 }
@@ -238,6 +242,21 @@ mod tests {
     #[test]
     fn a_test_of_a_server_with_no_name_yet_is_not_shown_as_blank() {
         assert!(!rate_words("", 1).starts_with(' '));
+    }
+
+    #[test]
+    fn a_refusal_that_comes_with_a_new_retry_is_said_with_it() {
+        let mut said = Announced::default();
+        said.update(Some("refused".into()), Some("coming".into()));
+        assert!(said.text.contains("refused") && said.text.contains("coming"), "{}", said.text);
+    }
+
+    #[test]
+    fn the_retry_words_go_when_the_retry_ends_after_a_joined_announcement() {
+        let mut said = Announced::default();
+        said.update(Some("refused".into()), Some("coming".into()));
+        said.update(Some("refused".into()), None);
+        assert!(!said.text.contains("coming"), "{}", said.text);
     }
 
     #[test]
