@@ -183,12 +183,15 @@ pub fn append(project_root: &Path, kind: &str, entry: Value) {
         Ok(l) => l,
         Err(_) => return,
     };
-    // The record and its newline go in one `write_all` call. It retries short writes, but a failed write
-    // can leave a partial record, and another process can append between its writes. This narrows the
-    // window; it is not a lock.
+    // `write_all` can split a record into several writes, so every writer and reader takes the day
+    // file's lock; another process appending at the same time waits for the whole record. A file
+    // system without locks still gets the record.
     line.push('\n');
     let result = std::fs::create_dir_all(&dir).and_then(|_| {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{date}.jsonl")))?;
+        let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(dir.join(format!("{date}.jsonl")))?;
+        if let Err(e) = f.lock() {
+            log::debug!("journal lock unavailable: {e}");
+        }
         f.write_all(line.as_bytes())
     });
     if let Err(e) = result {
@@ -232,8 +235,19 @@ pub fn read_day(project_root: &Path, day: &str) -> Vec<Value> {
     if !is_day(day) {
         return Vec::new();
     }
-    let text = std::fs::read_to_string(journal_dir(project_root).join(format!("{day}.jsonl"))).unwrap_or_default();
+    let text = read_day_bytes(project_root, day).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
     text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// One day's file, read under a shared lock so that no record is read while [`append`] writes it.
+pub fn read_day_bytes(project_root: &Path, day: &str) -> std::io::Result<Vec<u8>> {
+    let mut f = std::fs::File::open(journal_dir(project_root).join(format!("{day}.jsonl")))?;
+    if let Err(e) = f.lock_shared() {
+        log::debug!("journal lock unavailable: {e}");
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -303,6 +317,23 @@ mod tests {
         assert_eq!(civil(0).0, "1970-01-01");
         assert_eq!(civil(951_782_400).0, "2000-02-29");
         assert_eq!(civil(1_791_763_200).0, "2026-10-12");
+    }
+
+    #[test]
+    fn a_record_waits_for_the_lock_another_writer_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, date, _) = now_utc();
+        std::fs::create_dir_all(journal_dir(dir.path())).unwrap();
+        let path = journal_dir(dir.path()).join(format!("{date}.jsonl"));
+        let held = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&path).unwrap();
+        held.lock().unwrap();
+        let root = dir.path().to_path_buf();
+        let writer = std::thread::spawn(move || append(&root, "note", json!("late")));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "the record went past the lock");
+        held.unlock().unwrap();
+        writer.join().unwrap();
+        assert_eq!(read_day(dir.path(), &date).len(), 1);
     }
 
     #[test]

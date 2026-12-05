@@ -67,7 +67,7 @@ pub struct Recorded {
 pub fn read(root: &Path, days: &[String], mut check: impl FnMut() -> Result<(), ToolError>) -> Result<Recorded, ToolError> {
     let mut found = Recorded::default();
     for day in days.iter().rev() {
-        let Ok(bytes) = std::fs::read(journal::journal_dir(root).join(format!("{day}.jsonl"))) else {
+        let Ok(bytes) = journal::read_day_bytes(root, day) else {
             found.unreadable = found.unreadable.saturating_add(1);
             continue;
         };
