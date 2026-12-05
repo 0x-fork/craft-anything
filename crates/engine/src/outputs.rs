@@ -346,13 +346,16 @@ const WINDOW_CRATES: &[&str] = &[
 
 /// The programs `app`'s Cargo packages declare or Cargo discovers (`src/main.rs`, `src/bin/…`),
 /// best first (see [`built_program`]).
+#[cfg(test)]
 fn cargo_programs(app: &Path) -> Vec<String> {
     cargo_programs_known(app).0
 }
 
-/// [`cargo_programs`], and whether an empty list is known to mean the packages have no program:
-/// every package turned Cargo's automatic bin discovery off and named no bin. Otherwise the names
-/// are unknown, and the caller may look for a program in the project's own target folder.
+/// The programs `app`'s Cargo packages declare or Cargo discovers (`src/main.rs`, `src/bin/…`),
+/// best first (see [`built_program`]), and whether an empty list is known to mean the packages
+/// have no program: every package turned Cargo's automatic bin discovery off and named no bin.
+/// Otherwise the names are unknown, and the caller may look for a program in the project's own
+/// target folder.
 fn cargo_programs_known(app: &Path) -> (Vec<String>, bool) {
     let read = |dir: &Path| -> Option<toml::Table> { std::fs::read_to_string(dir.join("Cargo.toml")).ok()?.parse().ok() };
     let Some(root) = read(app) else { return (Vec::new(), false) };
