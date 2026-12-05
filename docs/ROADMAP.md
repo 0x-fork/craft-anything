@@ -1997,7 +1997,7 @@ Owner: open · Status: in progress
       even when `package.autobins = false`. With a shared or external target directory the
       fallback only searches inside `app`, so Play, pins and checks find no program for a
       `src/bin`-only app. Read those binaries, respect `autobins`, and cover the external-target
-      and autobins cases; commit `9122b0d6`
+      and autobins cases; PR #2717
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-cargo-src-bin-programs
 
 ### R2.8 Clean room means clean room
