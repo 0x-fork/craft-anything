@@ -146,8 +146,12 @@ fn program_in(app: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
         }
         programs.into_iter().max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
     };
-    let wanted = cargo_programs(app);
+    let (wanted, no_program) = cargo_programs_known(app);
     if wanted.is_empty() {
+        // Cargo says the packages have no program: an old binary in the target folder isn't one.
+        if no_program {
+            return None;
+        }
         // A shared target directory holds other projects' programs: without a name, only the
         // project's own target directories may supply one.
         return targets.iter().filter(|target| inside_app(app, target)).find_map(|target| newest(built(target), None));
@@ -343,16 +347,28 @@ const WINDOW_CRATES: &[&str] = &[
 /// The programs `app`'s Cargo packages declare or Cargo discovers (`src/main.rs`, `src/bin/…`),
 /// best first (see [`built_program`]).
 fn cargo_programs(app: &Path) -> Vec<String> {
+    cargo_programs_known(app).0
+}
+
+/// [`cargo_programs`], and whether an empty list is known to mean the packages have no program:
+/// every package turned Cargo's automatic bin discovery off and named no bin. Otherwise the names
+/// are unknown, and the caller may look for a program in the project's own target folder.
+fn cargo_programs_known(app: &Path) -> (Vec<String>, bool) {
     let read = |dir: &Path| -> Option<toml::Table> { std::fs::read_to_string(dir.join("Cargo.toml")).ok()?.parse().ok() };
-    let Some(root) = read(app) else { return Vec::new() };
+    let Some(root) = read(app) else { return (Vec::new(), false) };
+    let mut no_program = true;
+    let mut packages = 0usize;
     // The packages: the root's (if it has one) first, then the workspace members.
     let mut dirs = vec![app.to_path_buf()];
     let members = root.get("workspace").and_then(|w| w.get("members")).and_then(|m| m.as_array()).cloned().unwrap_or_default();
     for m in members.iter().filter_map(|m| m.as_str()) {
         match m.strip_suffix("/*") {
             Some(parent) => {
-                let mut found: Vec<PathBuf> =
-                    std::fs::read_dir(app.join(parent)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("Cargo.toml").is_file()).collect();
+                let mut found: Vec<PathBuf> = Vec::new();
+                match std::fs::read_dir(app.join(parent)) {
+                    Ok(entries) => found.extend(entries.flatten().map(|e| e.path()).filter(|p| p.join("Cargo.toml").is_file())),
+                    Err(_) => no_program = false,
+                }
                 found.sort();
                 dirs.extend(found);
             }
@@ -365,8 +381,12 @@ fn cargo_programs(app: &Path) -> Vec<String> {
     let mut root_bins = Vec::new();
     let mut other = Vec::new();
     for (i, dir) in dirs.iter().enumerate() {
-        let Some(t) = read(dir) else { continue };
+        let Some(t) = read(dir) else {
+            no_program = false;
+            continue;
+        };
         let Some(pkg) = t.get("package").and_then(|p| p.as_table()) else { continue };
+        packages += 1;
         let mut bins: Vec<String> = t
             .get("bin")
             .and_then(|b| b.as_array())
@@ -375,7 +395,8 @@ fn cargo_programs(app: &Path) -> Vec<String> {
         // Cargo discovers `src/main.rs` and `src/bin/*.rs` / `src/bin/*/main.rs` unless the
         // package turns `autobins` off. Only when the manifest names no bin: a declared one is
         // the package's program, and the discovered ones may be tools.
-        if bins.is_empty() && pkg.get("autobins").and_then(toml::Value::as_bool).unwrap_or(true) {
+        let autobins = pkg.get("autobins").and_then(toml::Value::as_bool).unwrap_or(true);
+        if bins.is_empty() && autobins {
             if dir.join("src").join("main.rs").is_file()
                 && let Some(name) = pkg.get("name").and_then(|n| n.as_str())
             {
@@ -402,6 +423,9 @@ fn cargo_programs(app: &Path) -> Vec<String> {
             discovered.dedup();
             bins.extend(discovered);
         }
+        if autobins || !bins.is_empty() {
+            no_program = false;
+        }
         if let Some(d) = pkg.get("default-run").and_then(|d| d.as_str()) {
             default_run.push(d.to_string());
         }
@@ -420,7 +444,7 @@ fn cargo_programs(app: &Path) -> Vec<String> {
             out.push(name);
         }
     }
-    out
+    (out, no_program && packages > 0)
 }
 
 /// The program a child should start when it runs with `app` as its working directory: an
@@ -1465,5 +1489,35 @@ mod target_dir_tests {
         dep_info(&program, &[&app.join("src/main.rs")]);
         let env = CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() };
         assert_eq!(built_program_in(&app, &env), None, "a stale binary Cargo didn't build");
+    }
+
+    /// `autobins = false` means Cargo built no program, so a binary left in the project's own
+    /// target folder isn't started as though it were one.
+    #[test]
+    fn autobins_false_does_not_fall_back_to_an_old_binary_inside_the_project() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nautobins = false\n\n[lib]\npath = \"src/lib.rs\"\n").unwrap();
+        std::fs::write(app.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        assert!(cargo_programs(&app).is_empty(), "autobins off names no bin");
+        let stale = app.join("target").join("debug").join(exe("tool"));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        make_program(&stale);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "an old binary inside the project is still not its program");
+    }
+
+    /// When the manifest can't be read, the names are unknown rather than absent, so the
+    /// project's own target folder may still supply its program.
+    #[test]
+    fn an_unreadable_manifest_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("target").join("debug")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "not a manifest").unwrap();
+        let program = app.join("target").join("debug").join(exe("tool"));
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "the only program in the project's own target folder");
     }
 }
