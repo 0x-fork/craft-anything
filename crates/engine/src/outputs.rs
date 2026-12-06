@@ -353,9 +353,8 @@ struct CargoPrograms {
     /// Every package is known to have no program: Cargo's automatic bin discovery is off and
     /// no `[[bin]]` is declared.
     no_program: bool,
-    /// A `src/bin` folder or workspace member glob could not be read in full: an entry failed,
-    /// the folder held more entries than were read, or its directory couldn't be read, so
-    /// `names` may be missing one.
+    /// The packages or their `src/bin` folders could not be read in full: an entry or manifest
+    /// failed, or a folder held more entries than were read, so `names` may be missing one.
     incomplete: bool,
 }
 
@@ -416,6 +415,7 @@ fn cargo_programs_known(app: &Path) -> CargoPrograms {
     for (i, dir) in dirs.iter().enumerate() {
         let Some(t) = read(dir) else {
             no_program = false;
+            incomplete = true;
             continue;
         };
         let Some(pkg) = t.get("package").and_then(|p| p.as_table()) else { continue };
@@ -1602,6 +1602,24 @@ mod target_dir_tests {
         assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "the member list is unknown, so the app's own program stands in");
         std::fs::create_dir_all(app.join("members")).unwrap();
         assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "a readable empty glob keeps the names complete");
+    }
+
+    /// A workspace member whose manifest can't be read leaves the names incomplete, so a program
+    /// in the project's own target folder may still be its own; a readable member stays complete.
+    #[test]
+    fn an_unreadable_workspace_member_manifest_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"missing\"]\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let program = app.join("target").join("debug").join(exe("built"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "the member's names are unknown, so the app's own program stands in");
+        std::fs::create_dir_all(app.join("missing")).unwrap();
+        std::fs::write(app.join("missing/Cargo.toml"), "[package]\nname = \"member\"\nversion = \"0.1.0\"\n").unwrap();
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "a readable member list keeps the names complete");
     }
 
     /// `autobins = false` turns discovery off: a `src/main.rs` Cargo didn't build isn't a bin.
