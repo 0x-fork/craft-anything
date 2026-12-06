@@ -21,8 +21,8 @@ pub fn site_dir(app: &Path) -> Option<PathBuf> {
 /// often builds several (the app, its CLI, tools), so the project's own Cargo.toml files decide:
 /// its `default-run`, then a program whose package uses a window or game library, then the root
 /// package's; the newest build of that program wins (release or debug) across the target
-/// directories. Only when the manifests name no programs is it the newest executable, from the
-/// first target directory inside `app` that has one.
+/// directories. Only when the manifests name no programs, or Cargo's list of them is incomplete,
+/// is it the newest executable, from the first target directory inside `app` that has one.
 /// Build scripts and dependencies live in subfolders and are skipped, and so are stray copies
 /// (`app.running-123.exe`) of a declared one.
 pub fn built_program(app: &Path) -> Option<PathBuf> {
@@ -127,8 +127,8 @@ fn target_dir_of(run: craft_anything_platform::process::Process) -> Option<PathB
 /// The program `app`'s manifests name (see [`built_program`]): its newest build in `targets`.
 /// A target directory outside `app` (`CARGO_TARGET_DIR`, a shared or parent folder) holds other
 /// projects' programs too, so a program there counts only when Cargo's record of its build names
-/// `app`'s sources ([`built_from`]). With no name, the newest program in a target directory inside
-/// `app`.
+/// `app`'s sources ([`built_from`]). With no name, or with names Cargo may not have listed all of,
+/// the newest program in a target directory inside `app`.
 fn program_in(app: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
     let built = |target: &Path| -> Vec<PathBuf> {
         ["release", "debug"]
@@ -146,17 +146,8 @@ fn program_in(app: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
         }
         programs.into_iter().max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
     };
-    let (wanted, no_program) = cargo_programs_known(app);
-    if wanted.is_empty() {
-        // Cargo says the packages have no program: an old binary in the target folder isn't one.
-        if no_program {
-            return None;
-        }
-        // A shared target directory holds other projects' programs: without a name, only the
-        // project's own target directories may supply one.
-        return targets.iter().filter(|target| inside_app(app, target)).find_map(|target| newest(built(target), None));
-    }
-    wanted.iter().find_map(|name| {
+    let programs = cargo_programs_known(app);
+    let found = programs.names.iter().find_map(|name| {
         let named = |p: &PathBuf| p.file_stem().and_then(|s| s.to_str()) == Some(name.as_str());
         // The name first: a shared folder may hold many projects' programs, and only one with
         // this name needs its record read.
@@ -168,7 +159,14 @@ fn program_in(app: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
             })
             .collect();
         newest(ours, Some(name.as_str()))
-    })
+    });
+    // A shared target directory holds other projects' programs: without a name, or with names
+    // Cargo may not have listed all of, only the project's own target directories may supply
+    // one. A package that turned discovery off names no program, so an old binary there isn't.
+    if !programs.no_program && (programs.names.is_empty() || programs.incomplete) {
+        return found.or_else(|| targets.iter().filter(|target| inside_app(app, target)).find_map(|target| newest(built(target), None)));
+    }
+    found
 }
 
 /// Cargo's dep-info file beside a program it built (`<target>/<profile>/<name>.d`).
@@ -344,22 +342,37 @@ const WINDOW_CRATES: &[&str] = &[
     "softbuffer",
 ];
 
+/// Most `src/bin` entries read from one package: a real project has a handful, and a huge or
+/// hostile tree cannot make discovery unbounded.
+const MAX_SRC_BIN_ENTRIES: usize = 256;
+
+/// What `app`'s Cargo packages build.
+struct CargoPrograms {
+    /// The declared or discovered program names, best first (see [`built_program`]).
+    names: Vec<String>,
+    /// Every package is known to have no program: Cargo's automatic bin discovery is off and
+    /// no `[[bin]]` is declared.
+    no_program: bool,
+    /// A `src/bin` folder held more entries than were read, so `names` may be missing one.
+    incomplete: bool,
+}
+
 /// The programs `app`'s Cargo packages declare or Cargo discovers (`src/main.rs`, `src/bin/…`),
 /// best first (see [`built_program`]).
 #[cfg(test)]
 fn cargo_programs(app: &Path) -> Vec<String> {
-    cargo_programs_known(app).0
+    cargo_programs_known(app).names
 }
 
 /// The programs `app`'s Cargo packages declare or Cargo discovers (`src/main.rs`, `src/bin/…`),
-/// best first (see [`built_program`]), and whether an empty list is known to mean the packages
-/// have no program: every package turned Cargo's automatic bin discovery off and named no bin.
-/// Otherwise the names are unknown, and the caller may look for a program in the project's own
-/// target folder.
-fn cargo_programs_known(app: &Path) -> (Vec<String>, bool) {
+/// best first (see [`built_program`]) and what an empty or partial list means.
+fn cargo_programs_known(app: &Path) -> CargoPrograms {
     let read = |dir: &Path| -> Option<toml::Table> { std::fs::read_to_string(dir.join("Cargo.toml")).ok()?.parse().ok() };
-    let Some(root) = read(app) else { return (Vec::new(), false) };
+    let Some(root) = read(app) else {
+        return CargoPrograms { names: Vec::new(), no_program: false, incomplete: false };
+    };
     let mut no_program = true;
+    let mut incomplete = false;
     let mut packages = 0usize;
     // The packages: the root's (if it has one) first, then the workspace members.
     let mut dirs = vec![app.to_path_buf()];
@@ -407,7 +420,8 @@ fn cargo_programs_known(app: &Path) -> (Vec<String>, bool) {
             }
             let mut discovered = Vec::new();
             let bin_dir = dir.join("src").join("bin");
-            for entry in std::fs::read_dir(&bin_dir).into_iter().flatten().flatten().take(256) {
+            let mut entries = std::fs::read_dir(&bin_dir).into_iter().flatten().flatten();
+            for entry in entries.by_ref().take(MAX_SRC_BIN_ENTRIES) {
                 let path = entry.path();
                 let name = if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
                     path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
@@ -421,6 +435,9 @@ fn cargo_programs_known(app: &Path) -> (Vec<String>, bool) {
                 {
                     discovered.push(name);
                 }
+            }
+            if entries.next().is_some() {
+                incomplete = true;
             }
             discovered.sort();
             discovered.dedup();
@@ -447,7 +464,7 @@ fn cargo_programs_known(app: &Path) -> (Vec<String>, bool) {
             out.push(name);
         }
     }
-    (out, no_program && packages > 0)
+    CargoPrograms { names: out, no_program: no_program && packages > 0, incomplete }
 }
 
 /// The program a child should start when it runs with `app` as its working directory: an
@@ -1472,6 +1489,56 @@ mod target_dir_tests {
         dep_info(&program, &[&app.join("src/bin/game.rs")]);
         let env = CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() };
         assert_eq!(built_program_in(&app, &env), Some(program), "the shared build is the app's");
+    }
+
+    /// A `src/bin` folder larger than the read limit can hide the built program's name. With no
+    /// discovered name built, the project's own target folder still supplies its program, as
+    /// when the names are unknown.
+    #[test]
+    fn truncated_src_bin_discovery_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        for n in 0..=MAX_SRC_BIN_ENTRIES {
+            std::fs::write(app.join("src/bin").join(format!("filler_{n:03}.rs")), "fn main() {}\n").unwrap();
+        }
+        let program = app.join("target").join("debug").join(exe("built"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "a program whose name the read skipped");
+    }
+
+    /// A complete list of names with no build doesn't fall back to an unrelated binary in the
+    /// project's own target folder: the unnamed fallback is for unknown names only.
+    #[test]
+    fn a_complete_discovery_does_not_fall_back_to_an_unrelated_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        let stale = app.join("target").join("debug").join(exe("old"));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        make_program(&stale);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "game wasn't built, so an old binary isn't its program");
+    }
+
+    /// Exactly the read limit is a complete list: nothing was skipped, so an unrelated binary in
+    /// the project's own target folder isn't taken for a program Cargo didn't build.
+    #[test]
+    fn the_src_bin_read_limit_is_exact() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        for n in 0..MAX_SRC_BIN_ENTRIES {
+            std::fs::write(app.join("src/bin").join(format!("filler_{n:03}.rs")), "fn main() {}\n").unwrap();
+        }
+        let stale = app.join("target").join("debug").join(exe("old"));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        make_program(&stale);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "the whole list was read, and none was built");
     }
 
     /// `autobins = false` turns discovery off: a `src/main.rs` Cargo didn't build isn't a bin.
