@@ -342,8 +342,8 @@ const WINDOW_CRATES: &[&str] = &[
     "softbuffer",
 ];
 
-/// Most `src/bin` entries read from one package: a real project has a handful, and a huge or
-/// hostile tree cannot make discovery unbounded.
+/// Most `src/bin` entries examined from one package, failed reads included: a real project has a
+/// handful, and a huge or hostile tree cannot make discovery unbounded.
 const MAX_SRC_BIN_ENTRIES: usize = 256;
 
 /// What `app`'s Cargo packages build.
@@ -353,7 +353,8 @@ struct CargoPrograms {
     /// Every package is known to have no program: Cargo's automatic bin discovery is off and
     /// no `[[bin]]` is declared.
     no_program: bool,
-    /// A `src/bin` folder held more entries than were read, so `names` may be missing one.
+    /// A `src/bin` folder could not be read in full: an entry failed, or it held more entries
+    /// than were read, so `names` may be missing one.
     incomplete: bool,
 }
 
@@ -418,29 +419,10 @@ fn cargo_programs_known(app: &Path) -> CargoPrograms {
             {
                 bins.push(name.to_string());
             }
-            let mut discovered = Vec::new();
             let bin_dir = dir.join("src").join("bin");
-            let mut entries = std::fs::read_dir(&bin_dir).into_iter().flatten().flatten();
-            for entry in entries.by_ref().take(MAX_SRC_BIN_ENTRIES) {
-                let path = entry.path();
-                let name = if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                    path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
-                } else if path.is_dir() && path.join("main.rs").is_file() {
-                    path.file_name().and_then(|s| s.to_str()).map(str::to_string)
-                } else {
-                    None
-                };
-                if let Some(name) = name.filter(|n| !n.starts_with('.'))
-                    && !bins.contains(&name)
-                {
-                    discovered.push(name);
-                }
-            }
-            if entries.next().is_some() {
-                incomplete = true;
-            }
-            discovered.sort();
-            discovered.dedup();
+            let entries = std::fs::read_dir(&bin_dir).into_iter().flatten().map(|entry| entry.map(|entry| entry.path()));
+            let (discovered, complete) = src_bin_names(entries, &bins);
+            incomplete |= !complete;
             bins.extend(discovered);
         }
         if autobins || !bins.is_empty() {
@@ -465,6 +447,38 @@ fn cargo_programs_known(app: &Path) -> CargoPrograms {
         }
     }
     CargoPrograms { names: out, no_program: no_program && packages > 0, incomplete }
+}
+
+/// The bin names among `src/bin` entry paths, sorted, and whether every entry was read. A failed
+/// read or an entry past [`MAX_SRC_BIN_ENTRIES`] leaves it incomplete; a folder that can't be
+/// opened is complete. `skip` holds names already chosen, which aren't repeated.
+fn src_bin_names(mut entries: impl Iterator<Item = std::io::Result<PathBuf>>, skip: &[String]) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut complete = true;
+    for entry in entries.by_ref().take(MAX_SRC_BIN_ENTRIES) {
+        let Ok(path) = entry else {
+            complete = false;
+            continue;
+        };
+        let name = if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+        } else if path.is_dir() && path.join("main.rs").is_file() {
+            path.file_name().and_then(|s| s.to_str()).map(str::to_string)
+        } else {
+            None
+        };
+        if let Some(name) = name.filter(|n| !n.starts_with('.'))
+            && !skip.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    if entries.next().is_some() {
+        complete = false;
+    }
+    names.sort();
+    names.dedup();
+    (names, complete)
 }
 
 /// The program a child should start when it runs with `app` as its working directory: an
@@ -1539,6 +1553,22 @@ mod target_dir_tests {
         std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
         make_program(&stale);
         assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "the whole list was read, and none was built");
+    }
+
+    /// An unreadable `src/bin` entry marks discovery incomplete so the program picker may fall
+    /// back; a missing folder is complete.
+    #[test]
+    fn an_unreadable_src_bin_entry_makes_discovery_incomplete() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        let entries = [Ok(app.join("src/bin/game.rs")), Err(std::io::Error::other("unreadable"))];
+        let (names, complete) = src_bin_names(entries.into_iter(), &[]);
+        assert_eq!(names, ["game"]);
+        assert!(!complete, "a failed entry leaves discovery incomplete");
+        let missing = std::fs::read_dir(app.join("src/bin/none")).into_iter().flatten().map(|entry| entry.map(|entry| entry.path()));
+        assert_eq!(src_bin_names(missing, &[]), (Vec::new(), true), "a missing folder is complete");
     }
 
     /// `autobins = false` turns discovery off: a `src/main.rs` Cargo didn't build isn't a bin.
