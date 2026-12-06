@@ -1201,7 +1201,7 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     if table.truncated {
         lims.push(Limitation::new(
             "truncated",
-            "The table could not be read in full (the entry limit, the value budget or damaged data); some entries or values are missing. The parse_warning limitations say which.",
+            "The table could not be read in full (the entry limit, the 4096-item limit on a bag, the 256-record limit on a library, the value budget or damaged data); some entries or values are missing. parse_warning limitations describe the value budget and damaged-data causes; the three limits leave none.",
         ));
         cov.status = CoverageStatus::Partial;
     }
