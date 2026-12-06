@@ -1184,25 +1184,25 @@ fn names_a_shell(word: &str) -> bool {
     )
 }
 
-/// Whether a command may run a delete. Quotes and escapes can spell one without its text (`r\m`,
-/// `"rm"`), and so can a line continuation (`r\<newline>m`), so the command is read joined too,
-/// and without its comments, whose quotes Bash ignores but the word reading doesn't. Last, every
-/// name in the text counts, whatever quotes, comments or lines it sits in: the word reading can be
-/// fooled about where a word starts, so it can't be what decides that no delete is there.
+/// Whether a command may run a delete. Every whole name in the text counts, with quotes, escapes and
+/// line continuations taken out (`r\m`, `"rm"`, `r\<newline>m`), whatever quotes, comments or lines
+/// it sits in: the word reading can be fooled about where a word starts, so it can't be what decides
+/// that no delete is there. Only whole names count, so `platform` isn't `rm`. The word reading,
+/// joined and without comments too, adds what isn't a name (`find -delete`, an expanded command).
 fn spells_a_delete(command: &str) -> bool {
     let joined = command.replace("\\\n", "");
-    let plain: String = joined.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect();
-    if plain.split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))).any(|name| names_a_delete(name) || name == "-delete") {
+    // cmd doesn't join a continuation, so the text is read both ways.
+    let names = |text: &str| {
+        let plain: String = text.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect();
+        plain.split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))).any(|name| names_a_delete(name) || name == "-delete")
+    };
+    if names(command) || names(&joined) {
         return true;
     }
     // Bash doesn't continue a comment on a backslash, so comments are cut both before and after joining.
     [command, &joined, &without_comments(command), &without_comments(&joined)].into_iter().any(|cmd| {
-        let plain: String = cmd.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
         let words = shell_words_spoken(cmd);
-        DELETES.iter().any(|k| cmd.to_ascii_lowercase().contains(k) || plain.contains(k))
-            || words.iter().any(|word| names_a_delete(&word.text))
-            || spells_a_find_delete(&words)
-            || expands_a_command_beside_an_outside_word(&words)
+        words.iter().any(|word| names_a_delete(&word.text)) || spells_a_find_delete(&words) || expands_a_command_beside_an_outside_word(&words)
     })
 }
 
@@ -2966,7 +2966,10 @@ mod tests {
         ] {
             assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
         }
-        assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": "# don't\necho done"})), vec![ActionKind::Commands]);
+        // Only a whole delete name counts: `platform` in a message over two lines isn't `rm`.
+        for cmd in ["# don't\necho done", "git commit -m \"Fix platform support\n\nKeep Windows paths quoted\""] {
+            assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), vec![ActionKind::Commands], "{cmd}");
+        }
         for tool in ["Shell", "Cmd"] {
             assert!(kinds_of(Some(&w), tool, &json!({"command": "cd\\\ndel Documents"})).contains(&ActionKind::DeleteOutside), "{tool}");
         }
