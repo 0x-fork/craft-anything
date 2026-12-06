@@ -1186,10 +1186,17 @@ fn names_a_shell(word: &str) -> bool {
 
 /// Whether a command may run a delete. Quotes and escapes can spell one without its text (`r\m`,
 /// `"rm"`), and so can a line continuation (`r\<newline>m`), so the command is read joined too,
-/// and without its comments, whose quotes Bash ignores but the word reading doesn't.
+/// and without its comments, whose quotes Bash ignores but the word reading doesn't. Last, every
+/// name in the text counts, whatever quotes, comments or lines it sits in: the word reading can be
+/// fooled about where a word starts, so it can't be what decides that no delete is there.
 fn spells_a_delete(command: &str) -> bool {
     let joined = command.replace("\\\n", "");
-    [command, &joined, &without_comments(&joined)].into_iter().any(|cmd| {
+    let plain: String = joined.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect();
+    if plain.split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))).any(|name| names_a_delete(name) || name == "-delete") {
+        return true;
+    }
+    // Bash doesn't continue a comment on a backslash, so comments are cut both before and after joining.
+    [command, &joined, &without_comments(command), &without_comments(&joined)].into_iter().any(|cmd| {
         let plain: String = cmd.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
         let words = shell_words_spoken(cmd);
         DELETES.iter().any(|k| cmd.to_ascii_lowercase().contains(k) || plain.contains(k))
@@ -1205,15 +1212,19 @@ fn without_comments(command: &str) -> String {
     command.lines().map(|line| comment_at(line).map_or(line, |at| &line[..at])).collect::<Vec<_>>().join("\n")
 }
 
-/// Where a line's comment starts: a `#` at the start or after whitespace.
+/// Where a line's comment starts: a `#` at the start, after whitespace or after an operator
+/// character (`;#`, `&&#`, `(#`, `>#`), where Bash starts a word.
 fn comment_at(line: &str) -> Option<usize> {
-    line.char_indices().find(|&(i, c)| c == '#' && line[..i].chars().next_back().is_none_or(char::is_whitespace)).map(|(i, _)| i)
+    line.char_indices()
+        .find(|&(i, c)| c == '#' && line[..i].chars().next_back().is_none_or(|p| p.is_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')' | '<' | '>')))
+        .map(|(i, _)| i)
 }
 
-/// Whether a comment holds a quote: Bash ignores it, but the word reading opens a quoted word there
-/// that can swallow the commands on the following lines.
-fn has_quote_in_comment(command: &str) -> bool {
-    command.lines().any(|line| comment_at(line).is_some_and(|at| line[at..].contains(['"', '\''])))
+/// Whether the word reading can't be trusted to see every command: a comment (Bash ignores its
+/// quotes, the word reading doesn't), or a quoted word that runs over a line, which is how a quote
+/// in a comment or a here-document swallows the commands after it.
+fn hides_commands(command: &str, words: &[ShellWord]) -> bool {
+    command.lines().any(|line| comment_at(line).is_some()) || words.iter().any(|word| word.quoted && word.text.contains('\n'))
 }
 
 /// Whether a word names a delete command, with quotes and Unix escapes taken out, so `r\m`,
@@ -1329,8 +1340,8 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
     }
     // Bash joins a backslash line continuation, except in a comment, and cmd doesn't; where the
     // command's words and folders land can't be known, so refuse rather than guess. The same goes
-    // for a quote in a comment, which Bash ignores and the word reading doesn't.
-    if has_ambiguous_quote(command) || has_ambiguous_escape(command) || command.contains("\\\n") || has_quote_in_comment(command) {
+    // for any command the word reading may not see whole.
+    if has_ambiguous_quote(command) || has_ambiguous_escape(command) || command.contains("\\\n") || hides_commands(command, &words) {
         return true;
     }
     let temp = std::env::temp_dir();
@@ -2945,6 +2956,13 @@ mod tests {
             // A quote in a comment, which Bash ignores, mustn't hide the delete after it.
             "# '\nrm -rf ~/victim\n# '",
             "# '\nr\\\nm\t-rf\t~/victim\n# '",
+            // A comment doesn't continue on a backslash, and one can start after `;`.
+            "# '\\\nrm\t-rf\t~/victim\n# '",
+            "echo hi;# '\nrm\t-rf\t~/victim\necho x;# '",
+            "echo hi;# '\nrm -rf ~/victim\necho x;# '",
+            // A here-document's quote, which Bash reads as text, mustn't hide the delete after it.
+            "cat <<E\n'\nE\nrm -rf ~/victim\ncat <<E\n'\nE",
+            "cat <<E\n'\nE\nrm.exe\t-rf\t~/victim\ncat <<E\n'\nE",
         ] {
             assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
         }
