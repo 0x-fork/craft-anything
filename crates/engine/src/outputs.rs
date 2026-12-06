@@ -353,8 +353,9 @@ struct CargoPrograms {
     /// Every package is known to have no program: Cargo's automatic bin discovery is off and
     /// no `[[bin]]` is declared.
     no_program: bool,
-    /// A `src/bin` folder could not be read in full: an entry failed, or it held more entries
-    /// than were read, so `names` may be missing one.
+    /// A `src/bin` folder or workspace member glob could not be read in full: an entry failed,
+    /// the folder held more entries than were read, or its directory couldn't be read, so
+    /// `names` may be missing one.
     incomplete: bool,
 }
 
@@ -383,8 +384,23 @@ fn cargo_programs_known(app: &Path) -> CargoPrograms {
             Some(parent) => {
                 let mut found: Vec<PathBuf> = Vec::new();
                 match std::fs::read_dir(app.join(parent)) {
-                    Ok(entries) => found.extend(entries.flatten().map(|e| e.path()).filter(|p| p.join("Cargo.toml").is_file())),
-                    Err(_) => no_program = false,
+                    Ok(entries) => {
+                        for entry in entries {
+                            let Ok(entry) = entry else {
+                                no_program = false;
+                                incomplete = true;
+                                continue;
+                            };
+                            let path = entry.path();
+                            if path.join("Cargo.toml").is_file() {
+                                found.push(path);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        no_program = false;
+                        incomplete = true;
+                    }
                 }
                 found.sort();
                 dirs.extend(found);
@@ -1569,6 +1585,23 @@ mod target_dir_tests {
         assert!(!complete, "a failed entry leaves discovery incomplete");
         let missing = std::fs::read_dir(app.join("src/bin/none")).into_iter().flatten().map(|entry| entry.map(|entry| entry.path()));
         assert_eq!(src_bin_names(missing, &[]), (Vec::new(), true), "a missing folder is complete");
+    }
+
+    /// A workspace member glob that can't be read leaves the names incomplete, so a program in
+    /// the project's own target folder may still be its own; a readable empty glob stays complete.
+    #[test]
+    fn an_unreadable_workspace_member_glob_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"members/*\"]\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let program = app.join("target").join("debug").join(exe("built"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "the member list is unknown, so the app's own program stands in");
+        std::fs::create_dir_all(app.join("members")).unwrap();
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "a readable empty glob keeps the names complete");
     }
 
     /// `autobins = false` turns discovery off: a `src/main.rs` Cargo didn't build isn't a bin.
