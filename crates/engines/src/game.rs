@@ -600,7 +600,11 @@ pub fn inventory(p: &Places) -> Inventory {
     if let Some(cargo) = p.use_path.then(|| craft_anything_platform::which("cargo")).flatten() {
         engines.push(Installed { builder: Builder::Rust, version: String::new(), program: cargo });
     }
-    engines.sort_by(|a, b| (a.builder as u8).cmp(&(b.builder as u8)).then_with(|| version_key(&b.version).cmp(&version_key(&a.version))));
+    // Unity's own editor before a Tuanjie one of any version: a Unity project needs no switch (#2788).
+    let tuanjie = |i: &Installed| i.program.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Tuanjie.exe"));
+    engines.sort_by(|a, b| {
+        (a.builder as u8).cmp(&(b.builder as u8)).then_with(|| tuanjie(a).cmp(&tuanjie(b))).then_with(|| version_key(&b.version).cmp(&version_key(&a.version)))
+    });
     engines.dedup_by(|a, b| a.program == b.program);
     let cpp_tools = cpp_tools(p, engines.iter().find(|i| i.builder == Builder::Unreal));
     let first = |paths: Vec<PathBuf>| paths.into_iter().find(|x| x.exists());
@@ -1257,11 +1261,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let pf = d.path().join("pf");
         touch(&pf, "Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe", b"");
-        let p = Places { program_files: vec![pf], store: d.path().join("store"), ..Default::default() };
+        let p = Places { program_files: vec![pf.clone()], store: d.path().join("store"), ..Default::default() };
         let inv = inventory(&p);
         let best = inv.best(Builder::Unity).unwrap();
         assert_eq!(best.version, "2022.3.62t18");
         assert!(best.program.ends_with("Editor/Tuanjie.exe"));
+        // Beside a Unity editor, Unity's is used even when Tuanjie's version reads as newer.
+        touch(&pf, "Unity/Hub/Editor/2022.3.62f1/Editor/Unity.exe", b"");
+        assert!(inventory(&p).best(Builder::Unity).unwrap().program.ends_with("Editor/Unity.exe"));
     }
 
     #[test]

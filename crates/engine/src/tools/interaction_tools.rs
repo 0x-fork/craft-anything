@@ -331,7 +331,7 @@ fn engine_build(part: &str) -> bool {
     let name = norm.rsplit('/').next().unwrap_or_default();
     let rest = rest.to_ascii_lowercase();
     match name {
-        "unity.exe" | "unity" | "tuanjie.exe" => rest.contains("-batchmode"),
+        "unity.exe" | "unity" | "tuanjie.exe" => rest.split_whitespace().any(|arg| arg == "-batchmode"),
         n if n.starts_with("godot") => rest.contains("--headless") || rest.contains("--path"),
         "runuat.bat" | "runuat.sh" | "build.bat" | "build.sh" => norm.contains("engine/build/batchfiles/"),
         "unrealeditor-cmd.exe" | "unrealeditor-cmd" => true,
@@ -1997,6 +1997,7 @@ mod tests {
         }
         for ask in [
             "\"C:/Unity/Editor/Unity.exe\" -projectPath app",
+            "\"C:/Program Files/Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe\" -logFile app/-batchmode.log",
             "\"D:/Games/Arena/bin_win32/arena_client.exe\"",
             "C:/Program Files/Tool/tool.exe",
             "../elsewhere/tool.exe",
