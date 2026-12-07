@@ -230,10 +230,11 @@ impl Call {
                 input_tokens: None,
                 output_tokens: None,
             };
-            let sent = Instant::now();
             let mut table = table();
+            // Taken under the lock, so each backend's starts stay in time order.
+            let sent = Instant::now();
             let starts = table.starts.entry(record.backend.clone()).or_default();
-            while starts.front().is_some_and(|at| sent.duration_since(*at) >= RATE_WINDOW) {
+            while starts.front().is_some_and(|at| sent.saturating_duration_since(*at) >= RATE_WINDOW) {
                 starts.pop_front();
             }
             starts.push_back(sent);
