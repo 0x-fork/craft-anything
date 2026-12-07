@@ -565,6 +565,8 @@ pub struct ChatStream {
     calls: BTreeMap<u64, CallAcc>,
     pub usage: Usage,
     said: Said,
+    /// The last prompt total the service sent, cached tokens included.
+    prompt_tokens: Option<u64>,
     pub finish: Option<String>,
     pub model: String,
     pub done: bool,
@@ -580,7 +582,7 @@ impl http::Reply for ChatStream {
     }
 
     fn reported(&self) -> Reported {
-        Reported::from_usage(self.usage, self.said)
+        Reported { input: self.prompt_tokens, ..Reported::from_usage(self.usage, self.said) }
     }
 
     fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError> {
@@ -611,18 +613,16 @@ impl ChatStream {
             self.model = m.to_string();
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-            self.said.input |= u.get("prompt_tokens").and_then(Value::as_u64).is_some();
             self.said.output |= u.get("completion_tokens").and_then(Value::as_u64).is_some();
             self.usage.output_tokens = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(self.usage.output_tokens);
-            let cached = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64);
-            if let Some(c) = cached {
+            // A later usage object can leave out either count, and then the earlier one stands.
+            self.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).or(self.prompt_tokens);
+            if let Some(c) = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64) {
                 self.usage.cache_read_tokens = c;
             }
             // prompt_tokens includes the cached ones; input_tokens is the rest, as Anthropic reports
             // it, so the context budget and the cost count cached tokens once (#252).
-            if let Some(p) = u.get("prompt_tokens").and_then(Value::as_u64) {
-                self.usage.input_tokens = p.saturating_sub(cached.unwrap_or(0));
-            }
+            self.usage.input_tokens = self.prompt_tokens.unwrap_or(0).saturating_sub(self.usage.cache_read_tokens);
         }
         let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) else { return Ok(()) };
         let d = choice.get("delta").cloned().unwrap_or(Value::Null);
@@ -1429,6 +1429,30 @@ mod tests {
             r.message.tool_uses(),
             vec![("c1".into(), "core_session_show".into(), json!({"x": 1})), ("c2".into(), "core_targets_list".into(), json!({}))]
         );
+    }
+
+    #[test]
+    fn a_count_that_a_later_usage_object_leaves_out_is_not_added_twice() {
+        let cache = json!({"cached_tokens": 40});
+        // The later object leaves out the cached count, then the prompt total.
+        for objects in [
+            [json!({"prompt_tokens": 100, "prompt_tokens_details": cache}), json!({"prompt_tokens": 110})],
+            [json!({"prompt_tokens": 110}), json!({"prompt_tokens_details": cache})],
+        ] {
+            let mut st = ChatStream::default();
+            for usage in &objects {
+                st.apply(&SseEvent { event: None, data: json!({"choices": [], "usage": usage}).to_string() }, &mut |_| {}).unwrap();
+            }
+            assert_eq!(http::Reply::reported(&st).input, Some(110), "{objects:?}");
+            assert_eq!((st.usage.input_tokens, st.usage.cache_read_tokens), (70, 40), "{objects:?}");
+        }
+        // With no prompt total at all, a change of the cached count makes no input tokens.
+        let mut st = ChatStream::default();
+        for cached in [40, 10] {
+            let usage = json!({"choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": cached}}});
+            st.apply(&SseEvent { event: None, data: usage.to_string() }, &mut |_| {}).unwrap();
+        }
+        assert_eq!((st.usage.input_tokens, http::Reply::reported(&st).input), (0, None));
     }
 
     #[test]
