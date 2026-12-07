@@ -1,10 +1,10 @@
 //! AI work against a stand-in server, then what the live table and `project_ai_requests_show` say.
 
 use super::*;
-use crate::requests::{Live, Progress, live};
+use crate::requests::{Call, Count, Live, Progress, Tag, live};
 use craft_anything_engine::ai_requests::{AiRequest, RequestType};
 use craft_anything_engine::project::{Project, Purpose};
-use craft_anything_engine::{CallOptions, Caller};
+use craft_anything_engine::{CallOptions, Caller, journal};
 use craft_anything_testkit::http::read_request;
 use std::net::TcpStream;
 
@@ -459,6 +459,24 @@ fn request_spacing_is_held_time() {
     let made = replies(&show(&h, json!({})));
     assert_eq!(ms(&made[1], "held_ms"), 0, "the first goes at once: {made:?}");
     assert!(ms(&made[0], "held_ms") > 0, "{made:?}");
+}
+
+#[test]
+fn a_finished_request_is_listed_while_its_journal_record_waits() {
+    let _alone = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = journal::journal_dir(dir.path());
+    std::fs::create_dir_all(&folder).unwrap();
+    let (_, day, _) = journal::now_utc();
+    let other_writer = std::fs::File::create(folder.join(format!("{day}.jsonl"))).unwrap();
+    other_writer.lock().unwrap();
+
+    let tag = Tag { project: Some(dir.path().to_path_buf()), ..Tag::default() };
+    let ended = std::thread::spawn(move || drop(Call::start(Some(Count { backend: "Requests-waiting", model: "m", tag: &tag, stop: None }))));
+    until("listed while the journal write waits", || !live_of("Requests-waiting").is_empty());
+
+    other_writer.unlock().unwrap();
+    ended.join().unwrap();
 }
 
 #[test]

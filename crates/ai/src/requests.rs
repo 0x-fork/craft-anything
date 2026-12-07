@@ -315,12 +315,14 @@ impl Call {
         drop(shown);
         record.result = result;
         record.total_ms = millis(sent.elapsed());
+        // Listed first: the journal write can wait for another writer of the day file.
+        let mut table = table();
+        table.finished.push_front(record.clone());
+        table.finished.truncate(KEPT);
+        drop(table);
         if let Some(root) = project {
             ai_requests::record(&root, &record);
         }
-        let mut table = table();
-        table.finished.push_front(record);
-        table.finished.truncate(KEPT);
     }
 }
 
