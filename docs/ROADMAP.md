@@ -3,7 +3,8 @@
 The shared plan for reaching the product described in the README, for people and agents alike.
 `docs/STATUS.md` says what works today; this file says what comes next, who owns it and what an
 agent may pick up; [roadmap-history.md](roadmap-history.md) keeps what's finished. Rebuilt on
-2026-11-02 from `main` at `2e4afc5`, with v0.3.0 the latest release.
+2026-11-02 from `main` at `2e4afc5`. The release state (R5.1 and the phase table) was refreshed on
+2026-12-07: v0.6.1 is the latest published release and v0.7.0 is a draft.
 
 ## How to use this file
 
@@ -72,7 +73,7 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 
 | Phase | Item | Depends on | Why here |
 |---|---|---|---|
-| 0 Ship | R5.1 The next release | — | The Windows start-up crash and a build-breaking resume bug are fixed on `main` but not released |
+| 0 Ship | R5.1 The next release | — | v0.7.0 is a draft built from `release` (`0f79f1e`); publishing waits for the packaged Deep-build check on macOS and Windows |
 | 0 | R5.2 Keeping contributions moving | — | `main` isn't protected, first-time contributors' CI is held, and a waiting PR fixes a safety bug |
 | 1 Builds that work | R5.3 A builder that can't make progress stops | — | Costs people money or quota on every backend; small |
 | 1 | R5.4 Local models can build | R5.3 *(soft)* | Largest open gap, with no fix anywhere yet |
@@ -94,10 +95,11 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 ## M5 Works for real people
 
 ### R5.1 The next release
-Owner: maintainers · Status: todo
-Two reported failures, the Windows start-up crash (#414) and a builder resuming another's
-session (#471), are fixed on `main` and still broken for everyone on 0.3.0. This is the
-cheapest help we can give anyone, so nothing below should hold it up for long.
+Owner: maintainers · Status: in progress
+The Windows start-up crash (#414) and a builder resuming another's session (#471) shipped in
+v0.4.0; the latest published release is v0.6.1. The workspace version on `main` is 0.7.0 and a
+draft release, v0.7.0, exists. Publishing it is the cheapest help we can still give anyone, so
+nothing below should hold it up for long.
 - [x] #490 merged (`549ae5e`) with the CLI fix the review asked for: a string-or-object input is
       `any`, so a JSON object given to `--left` stays an object (tested both ways). What it reports
       is 0.2.0's, fixed by #93 (`f6725c2`): on Windows the
@@ -105,12 +107,11 @@ cheapest help we can give anyone, so nothing below should hold it up for long.
       approval tool, which Claude Code doesn't list but calls), and a real Deep build reached Ready
       with `core_action_approve` answering five prompts. The reporter was asked for `--version`.
       macOS is still owed (R5.7)
-- [ ] Cut the next release (`docs/releasing.md`). The version is 0.4.0 (#526) and `main` at
-      `fb7ac86` is green, but pushing `release` is refused: its ruleset blocks every update and
-      lists no one who may bypass it. A maintainer who can push it (or adds a bypass) goes next.
-      0.3.0 lacks `0748ef1` (#414: Windows starts DX12 only, the crash behind "it won't open"),
-      `1e8f661` (#471: a builder never continues another builder's session) and `3357daf` (#430:
-      Claude Code's message on stdin)
+- [ ] Cut the next release (`docs/releasing.md`). The v0.7.0 draft was built from `release` at
+      `0f79f1e` (50 assets), and `release` has since diverged from `main`: bring `main` into it,
+      let the draft finish, run the packaged Deep-build check on macOS and on Windows, and only
+      then publish. A full-app test of `main` on Windows 11 passed on 2026-12-06, but it ran from
+      source, not from the packages, so it does not replace that check. macOS is still owed (R5.7)
 - [ ] See that the launcher offers the new version: #74, #104 and #420 installed through it, and
       nothing in this repository says how it picks one
 - [ ] After it ships, close what it fixes: #166, #346, #420, #478. #74, #104 and #222 give no
