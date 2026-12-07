@@ -877,6 +877,20 @@ the omitted marker is absent on the former renderer.
 Checked against the registered tool implementations and rebuild feed writer; no live install,
 launch or preview was run for this documentation correction.
 
+### API request rate and timing (R5.4)
+
+Craft Anything records each HTTP call that it sends to an API backend you set up, and each call
+of a connection test. This includes failed calls, resends, summaries, model lists and context size
+lookups. Searches for local servers, and the model lists in the dialog that adds an AI, get no
+record. A request of a project goes to the project journal, and `project_ai_requests_show` reads
+it. A record holds no prompt text, reply text, header, key, address or error message.
+
+The title bar shows the backend of the newest request, its requests in the last 60 seconds and the
+current delay. The label opens the last 50 finished requests. These figures belong to one window.
+They do not include other apps or other Craft Anything processes, and coding agents send their own
+requests. Tests use stand-in servers and the app without a screen. No live provider run and no
+screen reader test was made.
+
 ## Known limits
 
 - Locks: every mutex but the browser viewer's goes through `platform::sync`. A deadlock on one thread or across
@@ -1028,6 +1042,16 @@ names, sizes and times of `reference/` and `capture/`, the kind, stack, mode, pl
 the project's folder), the next check, the builder's own `rebuild_check` included, takes its
 results instead of building and starting the app again, and the feed says so. A round with any
 failure is never kept, so Try again always looks again. Not run live.
+
+On Windows, a check's own runs of the build (`--screenshot`, the self-test) and a runtime study's
+`native_window_capture` keep the program's windows behind the person's (`Process::behind_other_windows`):
+a PowerShell helper lowers each window of its process tree to the bottom without activating it,
+whatever the build does, so builds made before the `--screenshot` contract asked for it stay out
+of the way too. A program busy starting (its graphics device) can't be moved until it answers, so
+the person's foreground window is raised above it meanwhile. Run on Windows 10 with an eframe app
+that opens normally: on top for one 40 ms sample, against the whole run without the helper; the
+picture was still drawn. A program that takes focus keeps it (behind), and macOS and Linux open
+the window as before.
 
 Scripted API turns and executable CLI stand-ins cover the stop, persistence, fresh requests and
 check recovery. This change has not been verified with a paid model or a live provider. Copying a

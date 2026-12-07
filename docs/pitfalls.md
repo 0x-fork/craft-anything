@@ -582,6 +582,16 @@ at the wrong tree (the cargo commands `ci` runs use the folder they're started i
 worktree its own `CARGO_TARGET_DIR`, and rebuild `xtask` (or delete it from `target/`) after
 sharing one.
 
+**A window moved from outside waits for its program.** A helper lowered each new window of a
+check's program to the bottom, and the window still sat on top for half a second: `SetWindowPos`
+on another program's window waits for that program's UI thread, which was busy starting its
+graphics device while the window already showed. The PowerShell steps around it hid this at first
+(`Get-Process` takes half a second the first time; the console reader's `ReadLineAsync` blocks in
+Windows PowerShell). Time a helper against the real program with a timeline, not a start-to-end
+check; queue moves of another program's window (`SWP_ASYNCWINDOWPOS`) and act on a window whose
+program answers (the person's) when it can't wait; keep a helper's work in compiled code once it's
+ready.
+
 **A helper stopped only by a destructor.** The keep-awake helper was stopped when its guard was
 dropped; closing the desktop app during a build ended the process without dropping it, and the
 PowerShell loop kept the computer awake (its time limit was a week). A helper that outlives a
@@ -905,6 +915,16 @@ ones for another target out so their libraries aren't taken for installed. `targ
 the empty string (macOS, for one), and `target_abi` names the ABI (`""` on most targets, `eabihf`
 or `eabi` on embedded ones, `macabi` for Mac Catalyst); read both as known keys so an ABI-gated
 library counts.
+
+**A Cargo binary layout the program picker didn't read.** The picker knew `[[bin]]` and
+`src/main.rs` but not Cargo's `src/bin/*.rs` or `src/bin/*/main.rs` discovery. With a shared
+target directory the unnamed fallback only looks inside the app, so a `src/bin`-only app had no
+program to start. Read the layout Cargo does, and stop at `autobins = false`; a manifest field
+that turns discovery off must turn it off in the picker too, while an explicit `[[bin]]` still
+counts. A bounded `src/bin` read must report when it stopped early or an entry failed: when none
+of the names it read has a build, the project's own target folder may hold the program whose name
+it didn't read. A workspace member glob or member manifest must report a failed read too: an
+unread member list leaves the names incomplete, so the own-target fallback still applies.
 
 **More than one way to build the engine.** The CLI's `commands` listing built its own engine
 from default settings, so it missed the plugins (and the person's settings) every other command

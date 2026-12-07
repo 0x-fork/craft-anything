@@ -84,6 +84,7 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 | 3 | R2.4 Runtime study, R2.5 Behaviour checks | scripted input (R2.4) before R2.5's sheet check | Makes "ready" mean more for apps and games |
 | 3 | R2.7, R2.8 | — | Small gaps left in finished work |
 | 3 | R2.9 Everyday use, R2.10 Pinned builds | — | Open to anyone at any time; most lines stand alone |
+| 3 | R2.11 Project goals, R2.12 More asset providers | R2.9's build lock (R2.11); R5.3's spending decision (R2.12's limits) | Goals from two wide PRs (#416, #503), taken on a line at a time |
 | 3 | R1.5 | — | Small leftovers |
 | Any | M3: R3.3, R3.9, R3.11 | — | Open lane |
 | Later | R4.1 macOS CLI, R4.2 Managed tier | **decision** | Not before M5 |
@@ -251,9 +252,11 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       change the repository's approval setting
 - [ ] #193 changes the language list that #486 (merged) changed too: it needs a rebase. #468 looks
       redundant with #500: ask its author
-- [ ] **decision** Wide PRs with no roadmap line: #416 (project goals, 34 files, cites an R2.11 that
-      doesn't exist; that id stays free for it) and #503 (two asset providers and spending controls,
-      37 files, cites the finished R1.4). Decide whether we want them before more is built on them
+- [x] **decision** Wide PRs with no roadmap line: #416 (project goals) and #503 (asset providers).
+      Neither is merged as it is; their goals are now R2.11 and R2.12, a line per PR, and each PR
+      got a review saying what would make it mergeable. When a line is picked up, a commit from
+      them that reviews clean may be cherry-picked, its author credited (`Co-authored-by`). Later
+      wide PRs: CONTRIBUTING.md, "Wide pull requests"
 - [ ] **decision** Replies don't reach people who file through the ticket relay (each such ticket
       says so), yet the bot asks them for details. About half the open issues came that way. Get
       replies back to them, or stop asking
@@ -514,7 +517,7 @@ Every round spends the person's money or quota. One that can't do anything shoul
       a limit the person sets. That price is an estimate, so a limit that holds reserves each
       turn's input and output allowance, counts calls in flight, in parallel and retried, and
       settles against what the turn used; a turn whose use isn't known doesn't count as money
-      left. #503's spending controls wait on R5.2's wide-PR decision too
+      left. R2.12's limits per asset type (from #503) wait on this
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
       fired on a local Ollama build (the same built-in loop) after two turns that changed nothing
       in `app/` ("The build stopped after two builder turns changed no files in app/…"); an
@@ -686,6 +689,10 @@ been run live.
       text reads as exactly that type (an integer for an integer field, a float for a number
       field). Optional fields in `anyOf`/`oneOf` alternatives follow their referenced object.
       Everything else stays as sent and gets the existing refusal with its pointer. — PR #1842
+- [x] A number field whose schema is only `anyOf`/`oneOf` alternatives with no `type` beside them
+      (`anyOf: [integer, null]`, common in plugin schemas) takes a number written as text too: such
+      a schema allowed text only when no alternative listed a type, not whenever it had no `type`
+      — claimed: Agapenordev, branch bugfix/r5.4-params-anyof-numbers
 - [ ] Find how each local server is told its context size and set it, or stop with a plain message
       when the prompt won't fit. We assume 24k and send no `num_ctx`, which an OpenAI-style endpoint
       may ignore anyway; LM Studio refused a 12.6k prompt on its 8k default (#73). Ollama 0.40.15
@@ -745,6 +752,11 @@ been run live.
 - [x] Say in the feed when a build is waiting for its turn (#668)
       — claimed: justinjohn0306, branch feature/r5.4-say-when-a-request-waits
 - [ ] A tokens-per-minute limit isn't covered by the request pacing (#668)
+- [x] Show the request rate of an API backend and where the time of each request goes: a title bar
+      label, a list of recent requests, records in the project journal and `project_ai_requests_show`.
+      It measures only (`project_ai_requests_show` reads a project's records; tests against
+      stand-in servers, not run live against a provider)
+      — claimed: KenRylo-One, branch `feature/r5.4-request-timing`; implementation: `a8a27e10`, `454160a7`, `9b0bd4fb`
 - [x] Find LM Studio on another port (#73): the port in its settings file (when it is there) and
       the ports 1235-1239 are probed like the usual servers; OpenCode's own `baseURL`s were already
       read (#83)
@@ -861,8 +873,10 @@ Owner: open · Status: todo
       is not retried, since a sent request may already be billed. A GET cut short the same way is
       simply asked again, since repeating it is safe
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-interrupted-ai-call
-- [ ] The same interrupted-call reading remains in `install.rs`'s download: say interrupted there
+- [x] The same interrupted-call reading remains in `install.rs`'s download: say interrupted there
       too (the MCP client is covered by #2354 and #2206; fal's paid POST and download by #2426)
+      — an interrupted engine download now says so and asks to try again, and a read cut short
+      mid-download is read again
 - [x] Show the provider's own reason: #369 bought $10 of credit and got only "OpenRouter answered
       400: Provider returned error". Find the reason in the response body and show it — PR #542
 - [x] A Claude build failed with 400 "Invalid `signature` in `thinking` block" once the conversation
@@ -905,9 +919,10 @@ Owner: open · Status: todo
       after its picture was made says the picture is saved and paid for, and gives its `app/` path
       as `image` so a retry doesn't pay for another picture
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-fal-generation-timeout
-- [ ] A paid generation that may have been billed isn't counted against the project's asset budget,
+- [x] A paid generation that may have been billed isn't counted against the project's asset budget,
       because cost is recorded only when the file is saved: charge the estimate when the POST may
       have been billed, so the budget matches what fal charged
+      — claimed: Agapenordev, branch bugfix/r5.5-charge-possibly-billed-assets
 - [x] Each build has an engine of its own: sharing the app's session, whose `attach` points
       at whichever project started last, sent a build's files and asset spending to the wrong project
       (`build.parallel` is 2 by default). It takes on settings and project permissions from the
@@ -1976,11 +1991,19 @@ Owner: open · Status: in progress
       not `target_abi`. Read Cargo's ABI values, including the empty one, and cover the active and
       inactive cases; commit `8a797cd3`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-abi
-- [ ] `cfg_value` still treats current Cargo target values it doesn't list as unreadable:
+- [x] `cfg_value` still treats current Cargo target values it doesn't list as unreadable:
       `target_env` has `sim`, `macabi`, `relibc`, `ohos`, `mlibc`, `p1`–`p3`, `nto*` and `v5`;
       `target_vendor` has `espressif`, `uwp`, `win7`, `kmc`, `nintendo`, `mti`, `vex`, `unikraft`,
       `risc0`, `openwrt`, `ibm` and `amd`. Read every value rustc reports for those keys, as
       `target_abi` now does, and cover the active and inactive cases.
+      — claimed: Agapenordev, branch bugfix/r2.7-cargo-target-values
+- [x] The program picker reads `[[bin]]` and `src/main.rs` but not Cargo's auto-discovered
+      `src/bin/<name>.rs` or `src/bin/<name>/main.rs` binaries, and infers a `src/main.rs` binary
+      even when `package.autobins = false`. With a shared or external target directory the
+      fallback only searches inside `app`, so Play, pins and checks find no program for a
+      `src/bin`-only app. Read those binaries, respect `autobins`, and cover the external-target
+      and autobins cases; PR #2717
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-cargo-src-bin-programs
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
@@ -2110,10 +2133,14 @@ Gaps found while using the app for real projects.
       drawing unfocused (Unity's `runInBackground`). Play still opens it in front. It's the builder's
       to do, so a build made before reads it only in a new brief, and nothing checks it was done.
       Not run live — claimed: tanish2k09, branch feature/r2.9-check-window-behind
-- [ ] A runtime study's check also starts the build normally (`native_window_capture`) to picture
+- [x] A runtime study's check also starts the build normally (`native_window_capture`) to picture
       it beside the original, and that start still comes up in front with focus. Starting a program
       without focus needs `STARTUPINFO`'s show mode, which std has only unstable
-      (`CommandExt::show_window`, rust-lang/rust#127544), or a safe window crate to send it back
+      (`CommandExt::show_window`, rust-lang/rust#127544), or a safe window crate to send it back.
+      Builds made before the contract (in-progress and old projects) also still open their check
+      window on top, unfocused, where it catches a stray click: on Windows, send every check's
+      windows behind from our side, whatever the build does
+      — claimed: tanish2k09, branch feature/r2.9-keep-check-windows-behind
 - [x] Keep New project's content column fixed while the vertical scrollbar animates in or out,
       hiding it when there is nothing to scroll, so switching tabs never shifts the page horizontally
       — claimed: Codex, branch bugfix/r2.9-home-scrollbar-gutter
@@ -2730,6 +2757,9 @@ Gaps found while using the app for real projects.
       - claimed: ilijachrchev, branch feature/57-browse-deep-findings
 - [ ] Ask about one row inside a saved record (one function of a saved functions list, one
       string), not only the whole record (#57)
+- [ ] The local builder's core tool list (`LOCAL_BUILDER_CORE`, `crates/ai/src/agent.rs`) names
+      `rebuild_words`, `assets_spent` and `assets_note`, which are functions, not tools. Drop them,
+      and test that every name in the list is a registered tool (found reviewing #503)
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
@@ -2783,6 +2813,50 @@ to the project next.
       macOS 14.8 gives other apps' windows without names, so the pin says "It's already open")
 - [x] How much space pins take in Settings
       — claimed: Afloat16, branch feature/r2.10-pinned-copy-storage
+
+### R2.11 Project goals
+Owner: open · Status: todo
+Give a project a goal that outlasts one build: an objective, constraints and ordered milestones,
+each with the checks that accept it, kept across rebuilds and restarts and checked again when
+work resumes. The goals come from #416, which isn't merged as it is; its review says what in it
+can be reused. A line per PR.
+- [ ] The goal file (`goal.json`, with its own version and schema, in docs/file-formats.md) and
+      the `project_goal_set`, `project_goal_show` and `project_goal_pause` tools, with their
+      headless parity rows. Engine only, no worker. A milestone is accepted by a named check
+      (optionally with a similarity bar) or by an unknown resolved with evidence
+- [ ] Resume: the rebuild worker drives the goal's turns, each check round checks the earlier
+      milestones again, and a fresh baseline can't skip a milestone not yet tried. It holds the
+      project's one build lock (R2.9) for the whole run and lets go only after the builder's last
+      transcript write (the P1 in #416's review)
+- [ ] A request after a goal is complete marks it paused, so it's checked again before it counts
+      as done
+- [ ] Goal stops: a number of cycles, and cycles that make no progress (R5.3's stops). A time
+      limit counts active time, not time waiting for the person's answer; a spending limit
+      follows R5.3's decision
+- [ ] A goal a crash left active doesn't refuse ordinary builds: it shows as interrupted and can
+      be resumed or paused
+- [ ] The CLI `goal` command, then the desktop panel (English only; translations in
+      storytold/craft-i18n)
+
+### R2.12 More asset providers and asset types
+Owner: open · Status: todo
+Let a build make speech, sound effects and music as well as pictures and 3D models, from more
+providers, with the provider and model chosen for each asset type in each project. The goals
+come from #503, which isn't merged as it is; its review says what in it can be reused. A line
+per PR.
+- [ ] Choose the provider and model for each asset type in a project, from each provider's live
+      model list, fal and ComfyUI included. The model list is cached per account, not only per
+      provider and type
+- [ ] Speech, sound-effect and music tools, each result saved with its receipt before the file is
+      published, and never over a file that's already there
+- [ ] A Scenario provider (pictures), its dry run checked against Scenario's documented responses
+- [ ] An ElevenLabs provider (speech, sound effects, music), its credit rates taken from its
+      published prices
+- [ ] Limits for each asset type, in the unit the provider bills (dollars or credits), after
+      R5.3's spending decision. `project_assets_budget` keeps working: it maps onto the new limits,
+      or is deprecated in a step of its own
+- [ ] A failed paid call to Scenario or ElevenLabs is still counted, as fal's is (#2725)
+- [ ] A live run of each provider with a real key (R5.7)
 
 ---
 
@@ -3132,6 +3206,8 @@ Owner: open · Status: in progress
       room, with honest coverage and no pseudo-C at first (#175, third PR); until then
       `image::mode_for` still maps WebAssembly to no mode.
 
+- [x] Triage of a file with no target kind of its own (a squashfs or ext image, an `.xz`, `.bz2` or `.gz` stream, a firmware dump) suggests `firmware_regions_list` beside the raw bytes, since that scan reads all of them; it used to suggest only the raw bytes
+      — claimed: Agapenordev, branch bugfix/r3.11-triage-suggests-firmware-scan
 ### R3.12 Format parser correctness
 
 Owner: open · Status: in progress
@@ -3402,6 +3478,12 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-sqlite-real-affinity
 - [x] Tokenize tight SQLite `CREATE TABLE` identifiers, declared type spans, adjacent column constraints, signed or leading-dot `DEFAULT` clauses (`DEFAULT-5`, `DEFAULT.5`), and semicolon-terminated table options (`STRICT;`, `WITHOUT ROWID;`) without whitespace (#2108). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-tight-type-and-clause-tokens
 - [x] Read `DEFAULT+X'41'` as the blob, and bare `DEFAULT` words with non-ASCII characters or a later `$` as their text, as SQLite does for rows written before the column was added, and skip a byte order mark where a token starts; the `--` after `e` fixture is DDL SQLite creates (#2108 follow-up). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-default-followups
+- [x] Fill an added SQLite column whose DEFAULT wraps its literal in any number of redundant
+      parentheses (`DEFAULT ((5))`, `DEFAULT (((('x'))))`) with that literal, as SQLite reads
+      rows written before the column existed; they showed NULL with the note until this change. A
+      parenthesized expression (`DEFAULT ((5+1))`) and a sign outside the parentheses
+      (`DEFAULT (-(5))`) still show NULL with the note.
+      — claimed: Chr0mium24, branch bugfix/r3.12-evaluate-nested-parentheses-around-a-default
 - [x] A SQLite schema whose `sqlite_schema` b-tree couldn't be read whole (an unreadable child
       page or row, a page of the wrong kind, a walk budget spent) was listed as complete: the
       overview dropped the walk's `incomplete` flag and notes. `schema_truncated` is now set for
