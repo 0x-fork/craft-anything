@@ -171,7 +171,7 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
     if let Some(note) = start_files_note(m) {
         s.push_str(&format!("\n\n{note}"));
     }
-    if craft_anything_platform::in_flatpak() {
+    if cx.sandboxed {
         s.push_str(&format!("\n\n{FLATPAK_NOTE}"));
     }
     if let Some(e) = extra.filter(|e| e.trim() != m.request.trim()) {
