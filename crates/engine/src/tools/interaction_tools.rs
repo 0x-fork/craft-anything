@@ -331,7 +331,8 @@ fn engine_build(part: &str) -> bool {
     let name = norm.rsplit('/').next().unwrap_or_default();
     let rest = rest.to_ascii_lowercase();
     match name {
-        "unity.exe" | "unity" => rest.contains("-batchmode"),
+        // Only words outside quotes: a quoted `"x -batchmode y"` is one argument, not the flag.
+        "unity.exe" | "unity" | "tuanjie.exe" => rest.split('"').step_by(2).flat_map(str::split_whitespace).any(|arg| arg == "-batchmode"),
         n if n.starts_with("godot") => rest.contains("--headless") || rest.contains("--path"),
         "runuat.bat" | "runuat.sh" | "build.bat" | "build.sh" => norm.contains("engine/build/batchfiles/"),
         "unrealeditor-cmd.exe" | "unrealeditor-cmd" => true,
@@ -2037,6 +2038,7 @@ mod tests {
         assert!(matches!(decide_command("app/target/debug/missing.exe", &app), Decision::Ask { .. }));
         for ok in [
             "\"C:\\Program Files\\Unity\\Hub\\Editor\\6000.0.23f1\\Editor\\Unity.exe\" -batchmode -quit -nographics -projectPath app -executeMethod CraftBuild.Build -logFile app/Logs/build.log",
+            "\"C:\\Program Files\\Tuanjie\\Hub\\Editor\\2022.3.62t18\\Editor\\Tuanjie.exe\" -batchmode -quit -nographics -projectPath app -executeMethod CraftBuild.Build -logFile app/Logs/build.log",
             "\"D:/Engines/Godot_v4.4.1-stable_win64.exe\" --headless --path app --quit-after 120",
             "\"C:/Program Files/Epic Games/UE_5.4/Engine/Build/BatchFiles/RunUAT.bat\" BuildCookRun -project=app/Game.uproject",
         ] {
@@ -2044,6 +2046,8 @@ mod tests {
         }
         for ask in [
             "\"C:/Unity/Editor/Unity.exe\" -projectPath app",
+            "\"C:/Program Files/Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe\" -logFile app/-batchmode.log",
+            "\"C:/Program Files/Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe\" -logFile \"app/ -batchmode .log\"",
             "\"D:/Games/Arena/bin_win32/arena_client.exe\"",
             "C:/Program Files/Tool/tool.exe",
             "../elsewhere/tool.exe",
