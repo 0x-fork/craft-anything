@@ -2053,6 +2053,17 @@ Owner: maintainers · Status: in progress
       that loosens nothing of the build's (the remote tool server has no project or inbox). Check
       it before a build once a release has it: version numbers can't tell (`main` says 0.4.0), so
       ask the CLI itself
+- [x] Only the person gives what a build may do. An agent (an MCP client, or a CLI a builder
+      runs with the agent marker `CRAFT_ANYTHING_AGENT` set) can't answer an approval card,
+      though it may still answer the builder's questions; it may read, lower or turn off an
+      existing project's asset spending, never raise the budget or turn generation on; and the
+      CLI ignores `--allow-run` while the marker is set, saying so on stderr. The person answers
+      and loosens these in the app or with the CLI, as before; the idea came from PR #503. Not
+      covered: a builder that clears the marker in its own shell (the open R2.9 item on
+      "commands: allow"), and starting a new project with generation on (the next item)
+- [ ] An agent can't start a project with generated assets on (`rebuild_start`'s
+      `generate_assets`, `rebuild --generate-assets`), and a CLI a builder runs keeps the run's
+      Clean room whatever `--deep` it passes
 
 ### R2.9 Everyday use: typing, projects, settings
 Owner: maintainers · Status: in progress
