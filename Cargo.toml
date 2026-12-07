@@ -52,6 +52,7 @@ craft-sqlite = { git = "https://github.com/storytold/craft-libs", rev = "3276492
 craft-jsonrpc = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
 craft-dds = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
+craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b", default-features = false, features = ["webp"] }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
 thiserror = "2"
